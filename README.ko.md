@@ -22,6 +22,12 @@
 
 📖 **모노그래프 7:** Aleksei Boklag 저 [가중치 공간 및 MoE 아키텍처의 3D 시각화와 투영 (2000–2027)](docs/monograph/weight-viz-3d.en.md), EN·RU 지원([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **모노그래프 8:** Aleksei Boklag 저 [글로벌 AI 프런티어 리뷰 — 11개 언어 19개 클러스터 (2026년 12월–2027)](docs/monograph/frontier-dec2026-2027.ru.md), RU 원문([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **모노그래프 9:** Aleksei Boklag 저 [3D/4D 월드, 게임 엔진 및 시공간 생성 AI (2025–2027)](docs/monograph/worlds-3d-4d.ru.md), RU 원문([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1813](https://github.com/goodmai/basalt/issues/1813) · 분류체계 [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **모노그래프 10:** Aleksei Boklag 저 [재귀적 자기개선, 활성화 스티어링, 어블리터레이션 및 추론 에이전트 양자화 (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md), RU 원문([전체 보기](docs/monograph/README.md)) · 체크리스트 [#1829](https://github.com/goodmai/basalt/issues/1829) · 분류체계 [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

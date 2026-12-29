@@ -26,12 +26,12 @@ public enum ComposeSchema {
     public static let versions = 1 ... 3
 
     public static var sections: [String: [Field]] {
-        baseSections.merging(pilotWaveSections) { _, b in b }.merging(cutsceneSections) { _, b in b }
+        baseSections.merging(pilotWaveSections) { _, b in b }.merging(cutsceneSections) { _, b in b }.merging(v24Monograph10Sections) { _, b in b }
     }
 
     private static let baseSections: [String: [Field]] = [
         "root": [
-            Field("version", .choice(["1", "2", "2.2", "2.3", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
+            Field("version", .choice(["1", "2", "2.2", "2.3", "2.4", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
             Field("budget", .section("budget")), Field("models", .sections("model")), Field("pipeline", .section("pipeline")),
             Field("pipelines", .sections("pipeline")), Field("experimental", .section("experimental")), Field("mcp", .section("mcp")),
             Field("variables", .variables, since: 2), Field("profiles", .sections("profile"), since: 2),
@@ -47,7 +47,7 @@ public enum ComposeSchema {
             Field("vault", .section("vault"), since: 2),
             Field("attestation", .section("attestation"), since: 2),
             Field("pilot_wave", .section("pilot_wave"), since: 3),
-        ],
+        ] + v24Monograph10RootFields,
         "experimental": [
             Field("zero_copy_body", .boolean), Field("ple_on_disk", .boolean), Field("smallm_kernel", .boolean), Field("q3_kernel", .boolean), Field("learned_levels_kernel", .boolean), Field("kv_shared_row", .boolean), Field("kv_unrotated_key", .boolean), Field("speech_analyzer", .boolean),
             Field("image_fallback", .choice(["ocr"])), Field("image_token_budget", .integer), Field("ane_vision_tower", .string),
@@ -353,10 +353,15 @@ extension ComposeSchema {
             var entry = object(fields)
             if name == "root" {
                 entry["if"] = ["required": ["cutscene_graph"]]
-                entry["then"] = ["required": ["version"], "properties": ["version": ["const": "2.3"]]] as [String: Any]
+                entry["then"] = requiresVersion(["2.3"])
+                let monograph = requiresVersion(["2.4", "3"])
+                entry["dependentSchemas"] = Dictionary(uniqueKeysWithValues: v24Monograph10RootFields.map { ($0.name, monograph) })
             }
             if cutsceneSections[name] != nil {
                 entry["required"] = fields.map(\.name).filter { requiresCutsceneField($0, section: name) }
+            }
+            if let required = requiredV24Monograph10Field(in: name) {
+                entry["required"] = [required]
             }
             if name == "benchmarks" {
                 entry["additionalProperties"] = suiteValueSchema(item: "benchmark_task", section: "benchmark_suite")
@@ -374,8 +379,23 @@ extension ComposeSchema {
         ["oneOf": [["type": "array", "items": ["$ref": "#/$defs/\(item)"]], ["$ref": "#/$defs/\(section)"]]]
     }
 
+    private static func versionSchema(_ versions: [String]) -> [String: Any] {
+        let numbers = versions.compactMap { Double($0) }
+        return ["enum": (versions as [Any]) + numbers]
+    }
+
+    private static func requiresVersion(_ versions: [String]) -> [String: Any] {
+        ["required": ["version"], "properties": ["version": versionSchema(versions)]]
+    }
+
     static func object(_ fields: [Field]) -> [String: Any] {
-        ["type": "object", "additionalProperties": false, "properties": Dictionary(uniqueKeysWithValues: fields.map { ($0.name, json($0.kind)) })]
+        let properties = Dictionary(uniqueKeysWithValues: fields.map { field in
+            if field.name == "version", case .choice(let versions) = field.kind {
+                return (field.name, versionSchema(versions))
+            }
+            return (field.name, json(field.kind))
+        })
+        return ["type": "object", "additionalProperties": false, "properties": properties]
     }
 
     static func json(_ kind: Kind) -> [String: Any] {

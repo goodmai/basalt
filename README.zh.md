@@ -22,6 +22,12 @@
 
 📖 **专题论文 7：** [权重空间与 MoE 架构的三维可视化与投影（2000–2027）](docs/monograph/weight-viz-3d.en.md)，作者 Aleksei Boklag，提供英/俄双语版本（[全部版本](docs/monograph/README.md)） · 清单 [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **专题论文 8：** [全球 AI 前沿综述 — 11 种语言 19 大聚类（2026 年 12 月–2027）](docs/monograph/frontier-dec2026-2027.ru.md)，作者 Aleksei Boklag，俄语原文（[全部版本](docs/monograph/README.md)） · 清单 [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **专题论文 9：** [3D/4D 世界、游戏引擎与时空生成中的 AI（2025–2027）](docs/monograph/worlds-3d-4d.ru.md)，作者 Aleksei Boklag，俄语原文（[全部版本](docs/monograph/README.md)） · 清单 [#1813](https://github.com/goodmai/basalt/issues/1813) · 分类体系 [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **专题论文 10：** [递归自我改进、激活引导、消融解除与推理智能体量化（2026–2027）](docs/monograph/rsi-steering-abliteration-quant.ru.md)，作者 Aleksei Boklag，俄语原文（[全部版本](docs/monograph/README.md)） · 清单 [#1829](https://github.com/goodmai/basalt/issues/1829) · 分类体系 [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

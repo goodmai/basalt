@@ -26,6 +26,8 @@
 
 📖 **Монография 9:** [ИИ в 3D/4D-мирах, игровых движках и пространственно-временной генерации (2025–2027)](docs/monograph/worlds-3d-4d.ru.md), автор Алексей Боклаг, RU-оригинал ([все](docs/monograph/README.md)) · чек-лист [#1813](https://github.com/goodmai/basalt/issues/1813) · таксономия [#1312](https://github.com/goodmai/basalt/issues/1312)
 
+📖 **Монография 10:** [Рекурсивное самоулучшение ИИ, инженерия активаций, абилитерация и квантизация рассуждающих агентов (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md), автор Алексей Боклаг, RU-оригинал ([все](docs/monograph/README.md)) · чек-лист [#1829](https://github.com/goodmai/basalt/issues/1829) · таксономия [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Сайт](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Релиз v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://img.shields.io/badge/CI%20Release-passing-brightgreen)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

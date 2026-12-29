@@ -22,6 +22,12 @@
 
 📖 **الدراسة البحثية 7:** [التصور ثلاثي الأبعاد وإسقاطات فضاءات الأوزان ومعماريات MoE ‏(2000–2027)](docs/monograph/weight-viz-3d.en.md) بقلم Aleksei Boklag، بالإنجليزية والروسية ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **الدراسة البحثية 8:** [مراجعة طليعة الذكاء الاصطناعي العالمية — 19 مجموعة عبر 11 لغة (ديسمبر 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md) بقلم Aleksei Boklag، الأصل بالروسية ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **الدراسة البحثية 9:** [الذكاء الاصطناعي في العوالم ثلاثية ورباعية الأبعاد، ومحركات الألعاب والتوليد الزمكاني (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) بقلم Aleksei Boklag، الأصل بالروسية ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1813](https://github.com/goodmai/basalt/issues/1813) · التصنيف [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **الدراسة البحثية 10:** [التحسين الذاتي التكراري، وتوجيه التنشيطات، والإزالة الموجّهة وتكميم وكلاء الاستدلال (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md) بقلم Aleksei Boklag، الأصل بالروسية ([الكل](docs/monograph/README.md)) · قائمة التحقق [#1829](https://github.com/goodmai/basalt/issues/1829) · التصنيف [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![الموقع الإلكتروني](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![الإصدار v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![إصدار CI](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

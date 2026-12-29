@@ -112,6 +112,7 @@ public struct ComposeSpec: Sendable, Equatable {
     public var music: MusicComposeSpec?
     public var video: VideoComposeSpec?
     public var cutsceneGraph: CutsceneVideoComposeSpec?
+    public var monograph10: ComposeMonograph10Spec?
 
     public var unservedMediaModels: Set<String> {
         Set([music?.model, video?.model, cutsceneGraph?.segments.model].compactMap { $0 }.filter { !$0.isEmpty })

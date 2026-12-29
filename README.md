@@ -26,6 +26,8 @@
 
 📖 **Monograph 9:** [AI in 3D/4D worlds, game engines & spatiotemporal generation (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) by Aleksei Boklag, RU source ([all](docs/monograph/README.md)) · checklist [#1813](https://github.com/goodmai/basalt/issues/1813) · taxonomy [#1312](https://github.com/goodmai/basalt/issues/1312)
 
+📖 **Monograph 10:** [Recursive self-improvement, activation steering, abliteration & reasoning-agent quantization (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md) by Aleksei Boklag, RU source ([all](docs/monograph/README.md)) · checklist [#1829](https://github.com/goodmai/basalt/issues/1829) · taxonomy [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
