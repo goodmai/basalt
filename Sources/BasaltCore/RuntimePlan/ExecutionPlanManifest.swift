@@ -301,6 +301,20 @@ public enum ExecutionPlanBuilder {
         profileOverrides: [String: TopologyConfigValue],
         options: ExecutionPlanOptions = ExecutionPlanOptions()
     ) throws(BasaltError) -> ExecutionPlanManifest {
+        try build(
+            topology: topology, config: config, hardware: hardware,
+            profileOverrides: profileOverrides, options: options, nativeKernelStatus: native_kernel_status()
+        )
+    }
+
+    static func build(
+        topology: CheckpointTopology,
+        config: ConfigSnapshot? = nil,
+        hardware: HardwareProfile,
+        profileOverrides: [String: TopologyConfigValue] = [:],
+        options: ExecutionPlanOptions = ExecutionPlanOptions(),
+        nativeKernelStatus: NativeKernelStatusSnapshot
+    ) throws(BasaltError) -> ExecutionPlanManifest {
         var resolvedOptions = options
         try resolvedOptions.applyOverrides(profileOverrides, sourcePath: topology.sourcePath)
         let base = config ?? topology.config
@@ -328,7 +342,7 @@ public enum ExecutionPlanBuilder {
             model: modelSummary, kernels: kernelSummary, uma: umaSummary,
             quantization: quantSummary, speculative: specSummary, performance: perfBounds,
             controlTokens: controlTokens,
-            nativeKernelStatus: native_kernel_status()
+            nativeKernelStatus: nativeKernelStatus
         )
     }
 
