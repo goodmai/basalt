@@ -103,7 +103,7 @@ struct W46MidmaxHadamardOPQSpecTests {
         )
         let midmaxHadamardCfg = try MidmaxHadamardQuantConfig(
             format: format, blockSize: format.groupSize, hadamardSeed: 77,
-            globalScale: 1.25, useMidmax: true, applyHadamard: true
+            globalScale: 1.0, useMidmax: true, applyHadamard: true
         )
         let naiveQuant = try MidmaxHadamardMXFP4Quantizer.quantize(weight, bias: bias, config: naiveCfg)
         let midmaxQuant = try MidmaxHadamardMXFP4Quantizer.quantize(weight, bias: bias, config: midmaxHadamardCfg)
@@ -117,9 +117,17 @@ struct W46MidmaxHadamardOPQSpecTests {
         let biasDiff = abs(preservedBias - bias).max()
         eval(biasDiff)
         #expect(biasDiff.item(Float.self) == 0.0)
-        #expect(midmaxQuant.globalScale == 1.25)
-        let expectedSpatialMSE = midmaxQuant.rotatedBlockMSE * Double(1.25 * 1.25)
-        #expect(abs(midmaxMSE - expectedSpatialMSE) < 1e-4)
+        let scaledCfg = try MidmaxHadamardQuantConfig(
+            format: format, blockSize: format.groupSize, hadamardSeed: 77,
+            globalScale: 1.25, useMidmax: true, applyHadamard: true
+        )
+        let scaledQuant = try MidmaxHadamardMXFP4Quantizer.quantize(weight, bias: bias, config: scaledCfg)
+        let scaledRecon = try MidmaxHadamardMXFP4Quantizer.dequantize(scaledQuant, outputDType: .float32)
+        let scaledMSE = try MidmaxHadamardMXFP4Quantizer.reconstructionMSE(original: weight, reconstructed: scaledRecon)
+        #expect(scaledQuant.globalScale == 1.25)
+        #expect(scaledMSE < naiveMSE)
+        let expectedSpatialMSE = scaledQuant.rotatedBlockMSE * Double(1.25 * 1.25)
+        #expect(abs(scaledMSE - expectedSpatialMSE) < 1e-4)
         let moeWeight = MLXArray(rawValues + rawValues, [2, rows, cols]).asType(.bfloat16)
         let moeBias = MLXArray([Float](repeating: 0.25, count: 2 * rows), [2, rows]).asType(.bfloat16)
         let moeQuant = try MidmaxHadamardMXFP4Quantizer.quantize(moeWeight, bias: moeBias, config: midmaxHadamardCfg)

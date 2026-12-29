@@ -204,7 +204,8 @@ extension W46Neutrino2Sub2BitModulesTests {
         #expect(Self.maxAbsDiff(denseWrapped(x), denseRef) < 1e-4)
         #expect(throws: Neutrino2Sub2BitError.self) { _ = try Neutrino2EoRALinear(base: biasedDense, bias: bias) }
         #expect(throws: Neutrino2Sub2BitError.self) { _ = try Neutrino2EoRALinear(base: fv51, eoraA: eoraA, eoraB: nil) }
-        #expect(throws: Neutrino2Sub2BitError.self) { _ = try Neutrino2EoRALinear(base: fv51, eoraA: eoraA.T, eoraB: eoraB) }
+        #expect(throws: Neutrino2Sub2BitError.self) { _ = try Neutrino2EoRALinear(base: fv51, eoraA: MLXArray.zeros([rank, inDim - 1], dtype: .float32), eoraB: eoraB) }
+        #expect(throws: Neutrino2Sub2BitError.self) { _ = try Neutrino2EoRALinear(base: fv51, eoraA: eoraA, eoraB: eoraB.T) }
     }
 }
 
