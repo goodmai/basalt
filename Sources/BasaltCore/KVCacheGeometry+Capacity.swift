@@ -3,7 +3,7 @@ extension KVCacheGeometry {
         if let lastKV { return lastKV.reservedBytes(tokens: tokens) }
         let count = max(0, tokens.rawValue)
         let windowed = Double(window > 0 ? min(count, window) : count)
-        let exact = kvPrecision == nil ? count : min(count, zones?.maxFullPrecisionTokens ?? 0)
+        let exact = kvPrecision == nil || keepsNativeKVPrecision ? count : min(count, zones?.maxFullPrecisionTokens ?? 0)
         let middle = zones?.keptMiddleTokens(count - exact) ?? (count - exact)
         let precision = zones?.middleStaysFullPrecision == true ? nil : kvPrecision
         let growing = Double(exact) * bytesPerToken(nil) + Double(middle) * bytesPerToken(precision)
@@ -16,14 +16,14 @@ extension KVCacheGeometry {
     }
 
     public func conversionPeakBytes(tokens: TokenCount, kvPrecision: KVPrecision?, zones: KVZones? = nil) -> ByteCount {
-        guard lastKV == nil, kvPrecision != nil, zones == nil else { return bytes(tokens: tokens, kvPrecision: kvPrecision, zones: zones) }
+        guard permitsKVQuantization, kvPrecision != nil, zones == nil else { return bytes(tokens: tokens, kvPrecision: kvPrecision, zones: zones) }
         let quantizedCopy = Double(max(0, tokens.rawValue)) * bytesPerToken(kvPrecision)
         return Self.totalBytes(quantizedCopy, fixed: bytes(tokens: tokens).rawValue)
     }
 
     public func maxPromptTokens(fitting budget: ByteCount, kvPrecision: KVPrecision?, zones: KVZones? = nil) -> TokenCount {
         let unquantized = maxTokens(fitting: budget)
-        guard lastKV == nil, kvPrecision != nil else { return unquantized }
+        guard permitsKVQuantization, kvPrecision != nil else { return unquantized }
         if zones != nil { return maxTokens(fitting: budget, kvPrecision: kvPrecision, zones: zones) }
         var fits = 0
         var tooMany = unquantized.rawValue + 1
@@ -40,7 +40,7 @@ extension KVCacheGeometry {
     ) -> TokenCount {
         if zones != nil { return maxTokens(fitting: budget, kvPrecision: kvPrecision, zones: zones) }
         let unquantized = maxTokens(fitting: budget)
-        guard lastKV == nil, kvPrecision != nil, unquantized.rawValue > quantizedKVStart else { return unquantized }
+        guard permitsKVQuantization, kvPrecision != nil, unquantized.rawValue > quantizedKVStart else { return unquantized }
         let convertedAt = TokenCount(max(promptTokens.rawValue, quantizedKVStart + 1))
         guard conversionPeakBytes(tokens: convertedAt, kvPrecision: kvPrecision) <= budget else { return TokenCount(quantizedKVStart) }
         return maxTokens(fitting: budget, kvPrecision: kvPrecision)
@@ -48,7 +48,7 @@ extension KVCacheGeometry {
 
     public func maxTokens(fitting budget: ByteCount, kvPrecision: KVPrecision? = nil, zones: KVZones?) -> TokenCount {
         let uniform = maxTokens(fitting: budget, kvPrecision: kvPrecision).rawValue
-        guard lastKV == nil, kvPrecision != nil, let zones, uniform < Int(Int32.max) else { return TokenCount(uniform) }
+        guard permitsKVQuantization, kvPrecision != nil, let zones, uniform < Int(Int32.max) else { return TokenCount(uniform) }
         var fits = min(uniform, maxTokens(fitting: budget).rawValue)
         var tooMany = Int(min(Double(uniform) / (1 - zones.evictedMiddleFraction), Double(Int32.max))) + 1
         while tooMany - fits > 1 {

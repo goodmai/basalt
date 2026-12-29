@@ -262,10 +262,10 @@ struct W45HYV4FlashRegistryAndParityTests {
     }
 
     @Test(
-        "KVCacheGeometry recognizes absorbed MLA latent dimensions for hy_v4_flash aliases",
+        "KVCacheGeometry uses the expanded per-tier shapes retained by HYV4FlashAttention",
         arguments: ["hy_v4_flash", "hy-v4-flash", "hunyuan_v4_flash"]
     )
-    func kvCacheGeometryRecognizesAbsorbedMLADimensions(alias: String) throws {
+    func kvCacheGeometryMatchesExpandedDimensions(alias: String) throws {
         let config: [String: Any] = [
             "model_type": alias,
             "num_hidden_layers": 42,
@@ -278,9 +278,9 @@ struct W45HYV4FlashRegistryAndParityTests {
             "v_head_dim": 256,
         ]
         let geom = try #require(KVCacheGeometry(config: config))
-        #expect(geom.keyElementsPerToken == Double(42 * 512))
-        #expect(geom.elementsPerToken == Double(42 * (512 + 64)))
-        #expect(geom.bytes(tokens: TokenCount(1)).rawValue == 42 * (512 + 64) * 2)
+        #expect(geom.keyElementsPerToken == Double(12 * 32 * 256))
+        #expect(geom.elementsPerToken == Double(12 * 32 * 512))
+        #expect(geom.bytes(tokens: TokenCount(1)).rawValue == (12 * 32 + 30 * 64) * 512 * 2)
 
         let hybridWrapper: [String: Any] = [
             "model_type": alias,
@@ -293,6 +293,8 @@ struct W45HYV4FlashRegistryAndParityTests {
                 "qk_nope_head_dim": 16,
                 "qk_rope_head_dim": 16,
                 "v_head_dim": 16,
+                "swa_num_attention_heads": 8,
+                "use_compressed_indexer": true,
                 "index_topk": 8,
                 "index_head_dim": 16,
                 "sliding_window": 8,
@@ -300,8 +302,13 @@ struct W45HYV4FlashRegistryAndParityTests {
             ],
         ]
         let hybridGeom = try #require(KVCacheGeometry(config: hybridWrapper))
-        #expect(hybridGeom.keyElementsPerToken == Double(2 * 64))
-        #expect(hybridGeom.elementsPerToken == Double(2 * (64 + 16 + 16)))
+        #expect(hybridGeom.keyElementsPerToken == Double(2 * 4 * 32))
+        #expect(hybridGeom.elementsPerToken == Double(2 * (4 * 48 + 16 + 6)))
+        #expect(hybridGeom.windowedElementsPerToken == Double(2 * 8 * 48))
+        let bytes = hybridGeom.bytes(tokens: TokenCount(19))
+        #expect(bytes.rawValue == 2 * (19 * 428 + 8 * 768))
+        #expect(hybridGeom.maxTokens(fitting: bytes, kvPrecision: .q4).rawValue == 19)
+        #expect(hybridGeom.conversionPeakBytes(tokens: TokenCount(19), kvPrecision: .q4) == bytes)
         #expect(hybridGeom.window == 8)
     }
 

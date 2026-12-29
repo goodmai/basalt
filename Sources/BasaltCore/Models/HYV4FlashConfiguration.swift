@@ -554,24 +554,6 @@ public enum HYV4FlashGeometryCore {
         )
     }
 
-    public static func kvCacheFootprint(for config: HYV4FlashConfiguration, contextTokens: Int, bytesPerElement: Int = 2, mmapEngram: Bool = true) -> HYV4FlashKVCacheFootprint {
-        let tokens = Int64(max(0, contextTokens)), bpe = Int64(max(1, bytesPerElement))
-        let latentDim = Int64(mlaLatentElementsPerToken(for: config))
-        let dsaCount = config.dsaLayerIndices.count, swaCount = config.swaLayerIndices.count
-        let dsaKV = Int64(dsaCount) * tokens * latentDim * bpe
-        let swaKV = Int64(swaCount) * min(tokens, Int64(max(0, config.slidingWindow))) * latentDim * bpe
-        let idxBytes: Int64 = config.compressedIndexer.map { idx -> Int64 in
-            let ratio = Int64(max(1, idx.compressRatio))
-            return Int64(dsaCount) * (tokens > 0 ? (tokens + ratio - 1) / ratio : 0) * Int64(idx.headDim) * bpe
-        } ?? 0
-        let engramGPU: Int64 = mmapEngram ? 0 : engramResidentBytes(for: config.engram, bytesPerElement: bytesPerElement)
-        return HYV4FlashKVCacheFootprint(
-            contextTokens: max(0, contextTokens), dsaLayerCount: dsaCount, swaLayerCount: swaCount,
-            dsaKVBytes: dsaKV, indexerKeyBytes: idxBytes, swaKVBytes: swaKV,
-            engramGPURAMBytes: engramGPU, totalGPURAMBytes: dsaKV + idxBytes + swaKV + engramGPU
-        )
-    }
-
     public static func engramResidentBytes(for engram: HYV4FlashEngramConfig?, bytesPerElement: Int = 2) -> Int64 {
         guard let engram, !engram.vocabSizesPerHead.isEmpty else { return 0 }
         let bpe = Int64(max(1, bytesPerElement)), perHeadDim = Int64(max(1, engram.nEmbedPerNgram / max(1, engram.nHeadPerNgram)))
@@ -582,16 +564,5 @@ public enum HYV4FlashGeometryCore {
             : count == ngrams * engram.nHeadPerNgram ? Int64(layers)
             : count == ngrams ? Int64(layers * engram.nHeadPerNgram) : 1
         return sumRows * mult * perHeadDim * bpe
-    }
-
-    public static func kvCacheGeometry(for config: HYV4FlashConfiguration) -> KVCacheGeometry {
-        let dsaCount = config.dsaLayerIndices.count, swaCount = config.swaLayerIndices.count
-        let latent = mlaLatentElementsPerToken(for: config)
-        let idxPerTok = config.compressedIndexer.map { $0.headDim / max(1, $0.compressRatio) } ?? 0
-        let groupSize = KVCacheGeometry.quantizedGroupSize(keyDim: config.kvLoraRank, valueDim: config.qkRopeHeadDim) ?? KVCacheGeometry.defaultQuantizedGroupSize
-        return KVCacheGeometry(
-            elementsPerToken: Double(dsaCount * (latent + idxPerTok)), keyElementsPerToken: Double(dsaCount * config.kvLoraRank),
-            windowedElementsPerToken: Double(swaCount * latent), window: config.slidingWindow, fixedStateBytes: 0, quantizedGroupSize: groupSize
-        )
     }
 }

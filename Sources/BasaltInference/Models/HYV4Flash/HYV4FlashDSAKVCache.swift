@@ -23,7 +23,7 @@ package final class HYV4FlashDSAKVCache: KVCache {
         let batch = keys.dim(0)
         let length = keys.dim(1)
         let axes = positions.ndim == 3 && positions.dim(0) > 3 ? positions[..<3] : positions
-        let triplets = broadcast(axes, to: [3, batch, length]).transposed(1, 2, 0)
+        let triplets = broadcast(axes.asType(.int32), to: [3, batch, length]).transposed(1, 2, 0)
         let (history, ids) = index.update(
             keys: keys.expandedDimensions(axis: 1),
             values: triplets.expandedDimensions(axis: 1)

@@ -375,7 +375,7 @@ extension W45HYV4FlashConfigurationTests {
         #expect(throws: BasaltError.self) { _ = try badVision.validated() }
     }
 
-    @Test("HYV4FlashGeometryCore computes 12-layer MLA DSA, 30-layer rotating SWA cap, and 0 GPU RAM MMap Engram")
+    @Test("HYV4FlashGeometryCore prices expanded DSA, per-token index and capped SWA, and 0 GPU RAM MMap Engram")
     func computesKVGeometryAndLayerTierSummary() throws {
         let cfg = try HYV4FlashConfiguration {
             $0.compressedIndexer = HYV4FlashCompressedIndexerConfig()
@@ -391,16 +391,16 @@ extension W45HYV4FlashConfigurationTests {
         #expect(HYV4FlashGeometryCore.mlaLatentElementsPerToken(for: cfg) == 576)
 
         let shortFP = HYV4FlashGeometryCore.kvCacheFootprint(for: cfg, contextTokens: 256, bytesPerElement: 2, mmapEngram: true)
-        #expect(shortFP.dsaKVBytes == Int64(12) * 256 * 576 * 2)
-        #expect(shortFP.indexerKeyBytes == Int64(12) * 64 * 128 * 2)
-        #expect(shortFP.swaKVBytes == Int64(30) * 256 * 576 * 2)
+        #expect(shortFP.dsaKVBytes == Int64(12) * 256 * 32 * 512 * 2)
+        #expect(shortFP.indexerKeyBytes == Int64(12) * 256 * (128 * 2 + 12))
+        #expect(shortFP.swaKVBytes == Int64(30) * 256 * 64 * 512 * 2)
         #expect(shortFP.engramGPURAMBytes == 0)
         #expect(shortFP.totalGPURAMBytes == shortFP.dsaKVBytes + shortFP.indexerKeyBytes + shortFP.swaKVBytes)
 
         let oneMFP = HYV4FlashGeometryCore.kvCacheFootprint(for: cfg, contextTokens: 1_048_576, bytesPerElement: 2, mmapEngram: true)
-        #expect(oneMFP.dsaKVBytes == Int64(12) * 1_048_576 * 576 * 2)
-        #expect(oneMFP.swaKVBytes == Int64(30) * 512 * 576 * 2)
-        #expect(oneMFP.indexerKeyBytes == Int64(12) * 262_144 * 128 * 2)
+        #expect(oneMFP.dsaKVBytes == Int64(12) * 1_048_576 * 32 * 512 * 2)
+        #expect(oneMFP.swaKVBytes == Int64(30) * 512 * 64 * 512 * 2)
+        #expect(oneMFP.indexerKeyBytes == Int64(12) * 1_048_576 * (128 * 2 + 12))
         #expect(oneMFP.engramGPURAMBytes == 0)
 
         let residentEngram = HYV4FlashGeometryCore.kvCacheFootprint(for: cfg, contextTokens: 512, bytesPerElement: 2, mmapEngram: false)
@@ -410,8 +410,11 @@ extension W45HYV4FlashConfigurationTests {
         let geometry = HYV4FlashGeometryCore.kvCacheGeometry(for: cfg)
         #expect(geometry.window == 512)
         #expect(geometry.fixedStateBytes == 0)
-        #expect(geometry.elementsPerToken == Double(12 * (576 + 32)))
-        #expect(geometry.keyElementsPerToken == Double(12 * 512))
-        #expect(geometry.windowedElementsPerToken == Double(30 * 576))
+        #expect(geometry.elementsPerToken == Double(12 * (32 * 512 + 128 + 6)))
+        #expect(geometry.keyElementsPerToken == Double(12 * 32 * 256))
+        #expect(geometry.windowedElementsPerToken == Double(30 * 64 * 512))
+        #expect(geometry.bytes(tokens: TokenCount(1_048_576)).rawValue == oneMFP.totalGPURAMBytes)
+        #expect(geometry.bytes(tokens: TokenCount(32_768), kvPrecision: .q4).rawValue == 13_996_916_736)
+        #expect(HYV4FlashGeometryCore.kvCacheFootprint(for: cfg, contextTokens: .max).totalGPURAMBytes == .max)
     }
 }

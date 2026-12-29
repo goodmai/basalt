@@ -289,6 +289,11 @@ struct W45HYV4FlashModelTests {
             )
             decodedSteps.append(stepLogits)
         }
+        let retained = cache.map { $0.state.map(\.nbytes).reduce(0, +) }
+        let footprint = HYV4FlashGeometryCore.kvCacheFootprint(for: model.config, contextTokens: 8, bytesPerElement: 4)
+        #expect(Int64(retained.reduce(0, +)) == footprint.totalGPURAMBytes)
+        #expect(Int64(retained[0] + retained[2]) == footprint.dsaKVBytes + footprint.indexerKeyBytes)
+        #expect(Int64(retained[1] + retained[3]) == footprint.swaKVBytes)
         let stitched = concatenated([prefillLogits] + decodedSteps, axis: 1)
         eval(stitched)
         #expect(HYV4FlashModelTestFixtures.maxAbsDiff(stitched, uncachedLogits) < 1e-4)
