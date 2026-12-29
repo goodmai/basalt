@@ -22,6 +22,12 @@
 
 📖 **Monografia 7:** [Taswira ya 3D na makadirio ya nafasi za uzito na miundo ya MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) na Aleksei Boklag, katika EN na RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **Monografia 8:** [Mapitio ya Kimataifa ya Mipaka ya AI — makundi 19 katika lugha 11 (Des 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md) na Aleksei Boklag, chanzo RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **Monografia 9:** [AI katika ulimwengu wa 3D/4D, injini za michezo na uundaji wa nafasi-wakati (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) na Aleksei Boklag, chanzo RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1813](https://github.com/goodmai/basalt/issues/1813) · uainishaji [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **Monografia 10:** [Uboreshaji wa kibinafsi wa kujirudia, uelekezaji wa uamilishaji, abliteration na upunguzaji biti wa mawakala wa kufikiri (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md) na Aleksei Boklag, chanzo RU ([zote](docs/monograph/README.md)) · orodha hakiki [#1829](https://github.com/goodmai/basalt/issues/1829) · uainishaji [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

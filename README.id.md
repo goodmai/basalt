@@ -22,6 +22,12 @@
 
 📖 **Monograf 7:** [Visualisasi 3D dan proyeksi ruang bobot serta arsitektur MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) oleh Aleksei Boklag, dalam EN & RU ([semua](docs/monograph/README.md)) · daftar periksa [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **Monograf 8:** [Tinjauan Frontier AI Global — 19 klaster dalam 11 bahasa (Des 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md) oleh Aleksei Boklag, sumber RU ([semua](docs/monograph/README.md)) · daftar periksa [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **Monograf 9:** [AI di dunia 3D/4D, mesin gim & generasi ruang-waktu (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) oleh Aleksei Boklag, sumber RU ([semua](docs/monograph/README.md)) · daftar periksa [#1813](https://github.com/goodmai/basalt/issues/1813) · taksonomi [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **Monograf 10:** [Perbaikan diri rekursif, pengemudian aktivasi, abliterasi & kuantisasi agen penalaran (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md) oleh Aleksei Boklag, sumber RU ([semua](docs/monograph/README.md)) · daftar periksa [#1829](https://github.com/goodmai/basalt/issues/1829) · taksonomi [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

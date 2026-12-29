@@ -22,6 +22,12 @@
 
 📖 **Monografia 7:** [Visualização 3D e projeções de espaços de pesos e arquiteturas MoE (2000–2027)](docs/monograph/weight-viz-3d.en.md) por Aleksei Boklag, em EN e RU ([todos](docs/monograph/README.md)) · checklist [#1429](https://github.com/goodmai/basalt/issues/1429)
 
+📖 **Monografia 8:** [Revisão Global de Fronteira de IA — 19 clusters em 11 idiomas (dez. 2026–2027)](docs/monograph/frontier-dec2026-2027.ru.md) por Aleksei Boklag, fonte RU ([todos](docs/monograph/README.md)) · checklist [#1714](https://github.com/goodmai/basalt/issues/1714)
+
+📖 **Monografia 9:** [IA em mundos 3D/4D, motores de jogos e geração espaço-temporal (2025–2027)](docs/monograph/worlds-3d-4d.ru.md) por Aleksei Boklag, fonte RU ([todos](docs/monograph/README.md)) · checklist [#1813](https://github.com/goodmai/basalt/issues/1813) · taxonomia [#1312](https://github.com/goodmai/basalt/issues/1312)
+
+📖 **Monografia 10:** [Autoaperfeiçoamento recursivo, direcionamento de ativações, abliteração e quantização de agentes de raciocínio (2026–2027)](docs/monograph/rsi-steering-abliteration-quant.ru.md) por Aleksei Boklag, fonte RU ([todos](docs/monograph/README.md)) · checklist [#1829](https://github.com/goodmai/basalt/issues/1829) · taxonomia [#1312](https://github.com/goodmai/basalt/issues/1312)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

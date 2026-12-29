@@ -22,6 +22,12 @@
 
 📖 **モノグラフ 7:** [重み空間と MoE アーキテクチャの 3D 可視化と射影（2000–2027）](docs/monograph/weight-viz-3d.en.md)（Aleksei Boklag 著、EN・RU 対応（[一覧](docs/monograph/README.md)） · チェックリスト [#1429](https://github.com/goodmai/basalt/issues/1429)）
 
+📖 **モノグラフ 8:** [グローバル AI フロンティアレビュー — 11 言語・19 クラスタ（2026 年 12 月–2027）](docs/monograph/frontier-dec2026-2027.ru.md)（Aleksei Boklag 著、RU 原典（[一覧](docs/monograph/README.md)） · チェックリスト [#1714](https://github.com/goodmai/basalt/issues/1714)）
+
+📖 **モノグラフ 9:** [3D/4D ワールド・ゲームエンジン・時空間生成における AI（2025–2027）](docs/monograph/worlds-3d-4d.ru.md)（Aleksei Boklag 著、RU 原典（[一覧](docs/monograph/README.md)） · チェックリスト [#1813](https://github.com/goodmai/basalt/issues/1813) · 分類 [#1312](https://github.com/goodmai/basalt/issues/1312)）
+
+📖 **モノグラフ 10:** [再帰的自己改善、活性化ステアリング、アブリテレーションおよび推論エージェント量子化（2026–2027）](docs/monograph/rsi-steering-abliteration-quant.ru.md)（Aleksei Boklag 著、RU 原典（[一覧](docs/monograph/README.md)） · チェックリスト [#1829](https://github.com/goodmai/basalt/issues/1829) · 分類 [#1312](https://github.com/goodmai/basalt/issues/1312)）
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.24.0](https://img.shields.io/badge/release-v0.24.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.24.0)
 [![CI Release](https://img.shields.io/badge/actions-release-0A84FF.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
