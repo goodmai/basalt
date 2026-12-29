@@ -272,6 +272,40 @@ struct GGUFGlimmerFastKernelsTests {
     }
 }
 
+extension GGUFGlimmerFastKernelsTests {
+    @Test("Apple9 prefill preserves GGUF weights and BF16 inputs outside the half range",
+          arguments: GGUFGlimmerTestHelpers.targetTypes, [DType.float32, .bfloat16, .float16])
+    func apple9PreservesFullRange(type: GGMLType, dtype: DType) throws {
+        guard Device.defaultDevice() == .gpu, GGUFGlimmerFastKernels.isApple9OrNewer() else { return }
+        let rows = 33
+        let outputs = 35
+        let columns = type.block.elements
+        for wideInput in [false, true] where !wideInput || dtype != .float16 {
+            let bytes = GGUFKernelTests.blocks(
+                type, count: outputs, seed: 1790, scale: wideInput ? 1.0 / 4_096 : 16_384
+            )
+            let packed = GGUFKernelTests.packed(bytes, rows: outputs)
+            let weights = GGUFKernelTests.dense(bytes, type, rows: outputs, columns: columns)
+            if !wideInput {
+                try #require(abs(weights).max().item(Float.self) > 65_504)
+            }
+            var values = [Float](repeating: 0, count: rows * columns)
+            for row in 0 ..< rows {
+                values[row * columns + row % columns] = wideInput ? 119_808 : 1.0 / 2_048
+            }
+            let x = MLXArray(values, [rows, columns]).asType(dtype)
+            let expected = MLX.matmul(x.asType(.float32), weights.T).asType(dtype)
+            let (y, hits) = GGUFGlimmerFastKernels.withTelemetryScope(registry: NativeKernelStatusRegistry()) {
+                GGUFGlimmerFastKernels.linear(x, packed: packed, type: type)
+            }
+            try #require(hits.apple9PrefillHits == 1 && hits.fallbackHits == 0)
+            try #require(y.shape == expected.shape && y.dtype == dtype)
+            #expect(isFinite(y).all().item(Bool.self))
+            #expect(abs(y - expected).max().item(Float.self) == 0)
+        }
+    }
+}
+
 extension GGUFGlimmerTestHelpers {
     static func make256ConfigJSON() -> String {
         """

@@ -12,9 +12,6 @@ enum GGUFGlimmerFastMSL {
 
         constant float gguf_g_iq4nl[16] = {\(iq4nl)};
 
-        template <bool B, typename T1, typename T2> struct gguf_g_if { using type = T2; };
-        template <typename T1, typename T2> struct gguf_g_if<true, T1, T2> { using type = T1; };
-
         inline uint gguf_g_u16(device const uchar* b, ulong o) {
             return uint(b[o]) | (uint(b[o + 1ul]) << 8u);
         }
@@ -414,16 +411,14 @@ enum GGUFGlimmerFastMSL {
         const uint gpr = uint(K >> 5ul);
         if (M == 0ul || N == 0ul || gpr == 0u) return;
         constexpr uint SUB = uint(BE) / 32u;
-        using MatEl = typename gguf_g_if<HALF_MMA, half, float>::type;
-        using MatTile = typename gguf_g_if<HALF_MMA, simdgroup_half8x8, simdgroup_float8x8>::type;
-        constexpr uint STRIDE = HALF_MMA ? 40u : 36u;
+        constexpr uint STRIDE = 36u;
         const ulong row_bytes = (K / ulong(BE)) * ulong(BB);
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = simdgroup_index_in_threadgroup;
         const ulong rb = ulong(threadgroup_position_in_grid.x) * 32ul;
         const ulong tb = ulong(threadgroup_position_in_grid.y) * 32ul;
-        threadgroup MatEl xs[32u * STRIDE];
-        threadgroup MatEl ws[32u * STRIDE];
+        threadgroup float xs[32u * STRIDE];
+        threadgroup float ws[32u * STRIDE];
         threadgroup float ys[32u * 32u];
         static_assert(sizeof(xs) + sizeof(ws) + sizeof(ys) <= 32768, "TG > 32KB");
         const uint sg_t = (sg >> 1u) * 16u;
@@ -446,12 +441,11 @@ enum GGUFGlimmerFastMSL {
                 if (tg < M) {
                     const ulong x_off = tg * K + ulong(g) * 32ul + ulong(c4);
                     for (uint q = 0u; q < 4u; ++q) {
-                        const float xv = float(x[x_off + ulong(q)]);
-                        xs[dst + q] = HALF_MMA ? MatEl(metal::clamp(xv, -65504.0f, 65504.0f)) : MatEl(xv);
+                        xs[dst + q] = float(x[x_off + ulong(q)]);
                     }
                 } else {
                     for (uint q = 0u; q < 4u; ++q) {
-                        xs[dst + q] = MatEl(0.0f);
+                        xs[dst + q] = 0.0f;
                     }
                 }
             }
@@ -462,17 +456,17 @@ enum GGUFGlimmerFastMSL {
                 float y8[8];
                 gguf_g_decode8<Q>(w + w_row * row_bytes + blk_off, sub_idx, chunk, y8);
                 for (uint q = 0u; q < 8u; ++q) {
-                    ws[w_dst + q] = HALF_MMA ? MatEl(metal::clamp(y8[q], -65504.0f, 65504.0f)) : MatEl(y8[q]);
+                    ws[w_dst + q] = y8[q];
                 }
             } else {
                 for (uint q = 0u; q < 8u; ++q) {
-                    ws[w_dst + q] = MatEl(0.0f);
+                    ws[w_dst + q] = 0.0f;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint ks = 0u; ks < 32u; ks += 8u) {
-                MatTile a_mat[2];
-                MatTile b_mat[2];
+                simdgroup_float8x8 a_mat[2];
+                simdgroup_float8x8 b_mat[2];
                 for (uint ti = 0u; ti < 2u; ++ti) {
                     simdgroup_load(a_mat[ti], xs + (sg_t + ti * 8u) * STRIDE + ks, ulong(STRIDE), ulong2(0ul, 0ul), false);
                 }
