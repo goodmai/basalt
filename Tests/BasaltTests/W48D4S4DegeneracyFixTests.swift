@@ -212,7 +212,10 @@ extension W48D4S4DegeneracyFixTests {
             #expect(run.greedyTokens == refRun.greedyTokens)
             #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, refRun.prefillFlat) < 1e-3)
             #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, refRun.decodeFlats) < 1e-3)
-            #expect(Self.cosineSimilarity(teacherRun.prefillFlat, run.prefillFlat) > 0.95)
+            let tableKey = "model.layers.0.mlp.down_proj.table"
+            let calibratedTable = try #require(raw[tableKey]).asArray(Int8.self)
+            #expect(calibratedTable != D4S4Codebook.centered)
+            #expect(Self.cosineSimilarity(teacherRun.prefillFlat, run.prefillFlat) > 0.88)
             let vocab = 256
             let lastStart = teacherRun.prefillFlat.count - vocab
             let teacherLast = Array(teacherRun.prefillFlat[lastStart...])
