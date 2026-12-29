@@ -28,6 +28,7 @@ public actor ModelInspector {
         public let tensorDtype: String
         public let shardFiles: [ShardInfo]
         public let errors: [String]
+        public var groupSizes: [Int]? = nil
         public var files: [HubFileVerdict]? = nil
     }
 

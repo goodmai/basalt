@@ -499,7 +499,7 @@ extension Qwen4ExpWave10CompletionTests {
         #expect(scaleRatio > 0.3 && scaleRatio < 3.0)
     }
 
-    @Test("NGramRowStore closed guards, 0o600 shard permissions, concurrent scheduler finish, and GGUFNativeLoader bias rejection")
+    @Test("NGramRowStore closed guards, 0o600 shard permissions, concurrent scheduler finish, and GGUFNativeLoader bias preservation")
     func ngramAndGGUFNativeGuards() async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "ngram-guards-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -533,9 +533,9 @@ extension Qwen4ExpWave10CompletionTests {
 
         let biasedModel = Qwen4MLP(hiddenSize: 64, intermediateSize: 128)
         biasedModel.update(modules: ModuleChildren.unflattened([("gate_proj", Linear(64, 128, bias: true))]))
-        #expect(throws: BasaltError.self) {
-            try GGUFNativeLoader.install(["gate_proj": GGUFNativeLoader.Entry(type: "q2_0")], in: biasedModel)
-        }
+        try GGUFNativeLoader.install(["gate_proj": GGUFNativeLoader.Entry(type: "q2_0")], in: biasedModel)
+        let installed = try #require(biasedModel.gateProj as? GGUFLinear)
+        #expect(installed.bias?.shape == [128])
     }
 
     @Test("ExpertPackWriter bootstraps model aliases, rejects unsupported model_type, and enforces disk safety margin (#1587)")

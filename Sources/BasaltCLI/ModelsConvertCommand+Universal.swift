@@ -144,24 +144,32 @@ extension ConvertSubcommand {
         }
     }
 
+    func resolvedContainerFormat() throws -> ModelContainerFormat {
+        let loweredOut = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferred: ModelContainerFormat? = if loweredOut.hasSuffix(".bslt") {
+            .bslt
+        } else if loweredOut.hasSuffix(".strata") {
+            .strata
+        } else {
+            nil
+        }
+        if let inferred, container != .safetensors, container != inferred {
+            throw ValidationError("--container \(container.rawValue) conflicts with --out suffix '.\(inferred.rawValue)'")
+        }
+        return inferred ?? container
+    }
+
     private func validateHiFloat4Flags(target: QuantizationTarget) throws {
+        let effectiveContainer = try resolvedContainerFormat()
+        if !target.supports(container: effectiveContainer) {
+            throw ValidationError("--to \(target.specString) does not support container format '\(effectiveContainer.rawValue)'; use safetensors output")
+        }
         switch target {
-        case .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant:
-            if container != .safetensors {
-                throw ValidationError("--to \(target.specString) requires safetensors output format")
-            }
+        case .tfq, .fp8, .mxfp8, .mxfp6, .ggufKQuant, .hiFloat4:
             if experimentalMacaqRefine {
                 throw ValidationError("--experimental-macaq-refine is not supported for target '\(target.specString)'")
             }
-            return
         default: break
-        }
-        guard target == .hiFloat4 else { return }
-        if container != .safetensors {
-            throw ValidationError("--to hifloat4 requires safetensors output format")
-        }
-        if experimentalMacaqRefine {
-            throw ValidationError("--experimental-macaq-refine is not supported for target 'hifloat4'")
         }
     }
 
@@ -227,14 +235,7 @@ extension ConvertSubcommand {
         lamq.apply(to: &req)
         req.expertPack = expertPack
         req.textOnly = textOnly
-        let loweredOut = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if loweredOut.hasSuffix(".bslt") {
-            req.containerFormat = .bslt
-        } else if loweredOut.hasSuffix(".strata") {
-            req.containerFormat = .strata
-        } else {
-            req.containerFormat = container
-        }
+        req.containerFormat = (try? resolvedContainerFormat()) ?? container
         return req
     }
 

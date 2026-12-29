@@ -39,6 +39,12 @@ public enum MACaQVQLayout: String, Codable, Sendable, Equatable, CaseIterable {
         }
     }
 
+    package var indexBitWidth: Int { bitsPerCodeWord / vectorDim }
+
+    package func acceptsIndexBitWidth(_ bits: Int) -> Bool {
+        bits == indexBitWidth || bits == 4
+    }
+
     public var idealIndexBitsPerWeight: Double {
         Double(bitsPerCodeWord) / Double(vectorDim)
     }

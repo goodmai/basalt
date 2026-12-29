@@ -150,7 +150,8 @@ extension UniversalModelConverter {
         } else {
             resolvedRequest.adapter = nil
         }
-        let existedBefore = FileManager.default.fileExists(atPath: outputURL.path)
+        let cleanup = try shouldCleanPartialOutput(
+            request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL)
         var stagingURL: URL?
         defer { if let stagingURL { try? FileManager.default.removeItem(at: stagingURL) } }
         do {
@@ -164,9 +165,7 @@ extension UniversalModelConverter {
                     request: resolvedRequest, innerResult: innerResult, onProgress: onProgress)
             }
         } catch {
-            if !existedBefore, outputURL != sourceURL {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
+            if cleanup { try? FileManager.default.removeItem(at: outputURL) }
             throw error
         }
     }

@@ -12,14 +12,21 @@ extension UniversalModelConverter {
         innerResult: ModelConversionResult,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) throws -> ModelConversionResult {
+        guard request.target.supportsBSLTContainer, let targetScheme = bsltScheme(for: request.target) else {
+            throw BasaltError.invalidRequestStructure(
+                details: "convert: target '\(request.target.specString)' does not support container format 'bslt'; use safetensors output")
+        }
+        try validatePackagedOutputDestination(outputURL, container: .bslt)
         onProgress(.init(phase: "packaging_bslt", completed: 4, total: 4, message: "Writing 16 KiB page-aligned .bslt artifact"))
         let arrays = try loadAllStagedArrays(in: stagedDir)
         let sortedNames = arrays.keys.sorted()
         let indexByName = Dictionary(uniqueKeysWithValues: sortedNames.enumerated().map { ($0.element, $0.offset) })
         let configData = try? Data(contentsOf: stagedDir.appending(component: "config.json"))
         let configJSON = configData.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
-        let (quantDescriptors, tensorAssignments) = buildQuantDescriptors(
-            sortedNames: sortedNames, indexByName: indexByName, arrays: arrays, config: configJSON, request: request)
+        let packContext = QuantPackContext(
+            indexByName: indexByName, arrays: arrays, config: configJSON,
+            request: request, targetScheme: targetScheme)
+        let (quantDescriptors, tensorAssignments) = buildQuantDescriptors(sortedNames: sortedNames, context: packContext)
         var tensorInputs: [BSLTTensorInput] = []
         tensorInputs.reserveCapacity(sortedNames.count)
         for name in sortedNames {
@@ -57,6 +64,7 @@ extension UniversalModelConverter {
     }
 
     private static func prepareBSLTDestination(from stagedDir: URL, to outputURL: URL) throws -> URL {
+        try validatePackagedOutputDestination(outputURL, container: .bslt)
         if outputURL.pathExtension.lowercased() == "bslt" {
             return outputURL
         }
@@ -127,16 +135,13 @@ extension UniversalModelConverter {
         let arrays: [String: MLXArray]
         let config: [String: Any]
         let request: ModelConversionRequest
+        let targetScheme: BSLTQuantScheme
     }
 
     private static func buildQuantDescriptors(
         sortedNames: [String],
-        indexByName: [String: Int],
-        arrays: [String: MLXArray],
-        config: [String: Any],
-        request: ModelConversionRequest
+        context: QuantPackContext
     ) -> ([BSLTQuantDescriptor], [String: TensorAssignment]) {
-        let ctx = QuantPackContext(indexByName: indexByName, arrays: arrays, config: config, request: request)
         var bases: Set<String> = []
         for name in sortedNames {
             bases.insert(layerBasePrefix(for: name))
@@ -144,11 +149,11 @@ extension UniversalModelConverter {
         var descriptors: [BSLTQuantDescriptor] = []
         var assignments: [String: TensorAssignment] = [:]
         for base in bases.sorted() {
-            guard let weightIdx = indexByName["\(base).weight"] ?? indexByName[base] else { continue }
-            let weightKey = indexByName["\(base).weight"] != nil ? "\(base).weight" : base
-            guard let weightArr = arrays[weightKey] else { continue }
+            guard let weightIdx = context.indexByName["\(base).weight"] ?? context.indexByName[base] else { continue }
+            let weightKey = context.indexByName["\(base).weight"] != nil ? "\(base).weight" : base
+            guard let weightArr = context.arrays[weightKey] else { continue }
             let resolved = resolveSchemeDescriptor(
-                base: base, weightKey: weightKey, weightIndex: weightIdx, weightArray: weightArr, context: ctx)
+                base: base, weightKey: weightKey, weightIndex: weightIdx, weightArray: weightArr, context: context)
             let qIdx = UInt32(descriptors.count)
             descriptors.append(resolved.descriptor)
             for (tensorName, flags) in resolved.members {
@@ -236,14 +241,14 @@ extension UniversalModelConverter {
             return (s, UInt64(pre), nil, 0, expertCount)
         }
         if isMoE { return (.moeExpertPacked, nil, nil, 0, expertCount) }
-        return (defaultScheme(for: context.request.target), nil, nil, 0, 0)
+        return (context.targetScheme, nil, nil, 0, 0)
     }
 }
 
 extension UniversalModelConverter {
-    private static func defaultScheme(for target: QuantizationTarget) -> BSLTQuantScheme {
+    package static func bsltScheme(for target: QuantizationTarget) -> BSLTQuantScheme? {
         switch target {
-        case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE: .dense
+        case .denseBF16, .denseFP16: .dense
         case .affine, .mixed: .affine
         case .mxfp4: .mxfp4
         case .nvfp4: .nvfp4
@@ -254,7 +259,10 @@ extension UniversalModelConverter {
         case .macaqMXFP4: .macaqMXFP4
         case .flatQuant: .flatQuant
         case .lirQuant: .lirQuant
-        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4, .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6: .affine
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .ggufKQuant, .d4s4, .gaugeRoPE, .tucker3dGaugeRoPE,
+             .lamqTrellis, .lamqRowTrellis05, .lamqLloydMax, .lamqNested4,
+             .strataSK, .hiFloat4, .tfq, .fp8, .mxfp8, .mxfp6:
+            nil
         }
     }
 

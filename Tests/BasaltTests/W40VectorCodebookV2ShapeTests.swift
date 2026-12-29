@@ -30,6 +30,18 @@ struct W40VectorCodebookV2ShapeTests {
     }
 
     @Test(arguments: MACaQVQLayout.allCases)
+    func exportUsesIndexWidth(layout: MACaQVQLayout) throws {
+        let shape = layout.codebookShape(entries: layout.defaultCodebookSize)
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        let table = Device.withDefaultDevice(.cpu) { MLXArray.ones(shape, dtype: .bfloat16) }
+        VectorCodebookMetal.applyV2SpecMetadata(&spec, layout: layout, codebook: table)
+        #expect(spec.bits == layout.bitsPerCodeWord / layout.vectorDim)
+        try MACaQNativeLoader.validateSpec(spec, path: "linear")
+        spec.bits = 4
+        try MACaQNativeLoader.validateSpec(spec, path: "legacy")
+    }
+
+    @Test(arguments: MACaQVQLayout.allCases)
     func invalidContractionAndExpertExtent(layout: MACaQVQLayout) throws {
         let words = try layout.physicalWordsPerRow(columns: 64)
         let entries = layout.expectedCodebookEntries.lowerBound

@@ -278,6 +278,8 @@ extension W40MACaQV2UniversalParityTests {
         let detR2 = try UniversalSourceReader.detect(at: r2Dir)
         #expect(detR2.format.contains("residual_2x8") && detR2.requiresCanonicalDecode)
         try await Self.assertV2ContainerReloadParity(at: r2Dir)
+        let r2Report = await ModelInspector().inspect(modelIdOrPath: r2Dir.path)
+        #expect(r2Report.intact && r2Report.detectedBitWidth == 4)
 
         var s8Req = ModelConversionRequest(
             source: r2Dir.path, outputId: "local/tiny-s8",
@@ -289,6 +291,8 @@ extension W40MACaQV2UniversalParityTests {
         let detS8 = try UniversalSourceReader.detect(at: s8Dir)
         #expect(detS8.format.contains("sign4_u8") && detS8.requiresCanonicalDecode)
         try await Self.assertV2ContainerReloadParity(at: s8Dir)
+        let s8Report = await ModelInspector().inspect(modelIdOrPath: s8Dir.path)
+        #expect(s8Report.intact && s8Report.detectedBitWidth == 3)
 
         let denseReq = ModelConversionRequest(
             source: s8Dir.path, outputId: "local/tiny-bf16", target: .denseBF16, stream: false)
