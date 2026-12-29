@@ -72,7 +72,8 @@ extension GGUFGlimmerFastMSL {
         const ulong K = ulong(uint(x_shape[1]));
         const ulong blocks = K >> 8ul;
         if (M == 0ul || N == 0ul || blocks == 0ul) return;
-        static_assert(MR == 8 || MR == 16, "expected matrix verify tile");
+        static_assert(MR == 8 || MR == 16 || MR == 32, "unexpected matrix tile");
+        const ulong rowStart = ulong(threadgroup_position_in_grid.y) * ulong(MR);
         constexpr uint BN = 64u;
         constexpr uint S = 36u;
         constexpr uint NT = 2u;
@@ -84,7 +85,7 @@ extension GGUFGlimmerFastMSL {
         const uint chunk = (tid & 1u) * 16u;
         const bool valid_w = (rb + ulong(wr)) < N;
         const ulong nb = (valid_w ? (rb + ulong(wr)) : 0ul) * blocks;
-        const uint xr = tid >> 3u;
+        const uint xBase = tid >> 3u;
         const uint xo = (tid & 7u) * 4u;
         alignas(16) threadgroup float xs[MR * S];
         alignas(16) threadgroup float ws[BN * S];
@@ -143,10 +144,11 @@ extension GGUFGlimmerFastMSL {
                     *(threadgroup float4*)(ws + wdst + 8u)  = z4;
                     *(threadgroup float4*)(ws + wdst + 12u) = z4;
                 }
-                if (xr < MR) {
+                for (uint xr = xBase; xr < MR; xr += 16u) {
                     const uint xdst = xr * S + xo;
-                    if (ulong(xr) < M) {
-                        const ulong xp = ulong(xr) * K + k0 + ulong(xo);
+                    const ulong row = rowStart + ulong(xr);
+                    if (row < M) {
+                        const ulong xp = row * K + k0 + ulong(xo);
                         *(threadgroup float4*)(xs + xdst) = gguf_g_load_f4(x, xp);
                     } else {
                         *(threadgroup float4*)(xs + xdst) = float4(0.0f);
@@ -189,7 +191,7 @@ extension GGUFGlimmerFastMSL {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < MR * BN; i += 128u) {
-            const ulong y = ulong(i / BN);
+            const ulong y = rowStart + ulong(i / BN);
             const ulong col = rb + ulong(i % BN);
             if (y < M && col < N) out[y * N + col] = T(ys[i]);
         }

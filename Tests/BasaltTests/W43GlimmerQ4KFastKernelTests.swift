@@ -312,9 +312,9 @@ struct W43GlimmerQ4KFastKernelTests {
 }
 
 extension W43GlimmerQ4KFastKernelTests {
-    @Test("Q4_K verify preserves exact BF16 cancellation and finite products beyond half weight range",
+    @Test("Q4_K verify and prefill preserve exact BF16 cancellation and finite products beyond half weight range",
           arguments: [DType.float16, .bfloat16, .float32])
-    func verifyPreservesFP32Tiles(dtype: DType) throws {
+    func verifyAndPrefillPreserveFP32Tiles(dtype: DType) throws {
         guard Device.defaultDevice() == .gpu, GGUFGlimmerFastKernels.isApple9OrNewer() else { return }
         let outputs = 260
         let columns = 256
@@ -330,23 +330,27 @@ extension W43GlimmerQ4KFastKernelTests {
             let bytes = cancellation ? unit : wide
             let packed = GGUFKernelTests.packed(bytes, rows: outputs)
             let dense = GGUFKernelTests.dense(bytes, .q4K, rows: outputs, columns: columns)
-            var values = [Float](repeating: 0, count: 16 * columns)
-            if cancellation {
-                values[0] = 119_808
-                values[1] = -1_024
-                values[2] = -118_784
-            } else {
-                values[0] = 1.0 / 64
+            var values = [Float](repeating: 0, count: 65 * columns)
+            for row in 0 ..< 65 {
+                let start = row * columns
+                if cancellation && [0, 16, 32, 63].contains(row) {
+                    values[start] = 119_808
+                    values[start + 1] = -1_024
+                    values[start + 2] = -118_784
+                } else {
+                    values[start] = Float(row + 1) / 256
+                }
             }
-            let input = MLXArray(values, [16, columns]).asType(dtype)
+            let input = MLXArray(values, [65, columns]).asType(dtype)
             let reference = MLX.matmul(input.asType(.float32), dense.T)
-            try #require(reference[0, 0].item(Float.self) == (cancellation ? 0 : 1_890))
-            for m in [5, 8, 9, 16] {
+            try #require(reference[0, 0].item(Float.self) == (cancellation ? 0 : 472.5))
+            for m in [5, 8, 9, 16, 17, 31, 32, 33, 65] {
                 let x = input[0 ..< m, 0...]
                 let (actual, telemetry) = GGUFGlimmerFastKernels.withTelemetryScope(registry: NativeKernelStatusRegistry()) {
                     GGUFGlimmerFastKernels.linear(x, packed: packed, type: .q4K)
                 }
-                try #require(telemetry.q4KMatrixHits == 1)
+                try #require(telemetry.q4KMatrixHits == (m <= 16 ? 1 : 0))
+                try #require(telemetry.apple9PrefillHits == (m > 16 ? 1 : 0))
                 try #require(actual.shape == [m, outputs] && actual.dtype == dtype)
                 let expected = reference[0 ..< m, 0...].asType(dtype)
                 #expect(isFinite(actual).all().item(Bool.self))

@@ -288,6 +288,9 @@ extension GGUFGlimmerFastKernels {
     ) -> MLXArray {
         recordNativeHit(type)
         record { $0.apple9PrefillHits += 1 }
+        if type == .q4K {
+            return runQ4KMatrix(x2d, packed, dims)
+        }
         let nTiles = (dims.outputs + 31) / 32
         let mTiles = (dims.rows + 31) / 32
         return apple9PrefillKernel(
@@ -349,15 +352,24 @@ extension GGUFGlimmerFastKernels {
                 outputDTypes: [x.dtype]
             )[0]
         }
-        let tileN = 64
         record { state in
             state.q4KVerifyHits += 1
             state.q4KMatrixHits += 1
         }
+        return runQ4KMatrix(x, weights, dims)
+    }
+
+    private static func runQ4KMatrix(
+        _ x: MLXArray, _ weights: MLXArray, _ dims: ValidatedDims
+    ) -> MLXArray {
+        let m = dims.rows
+        let n = dims.outputs
+        let tileN = 64
+        let mr = m <= 8 ? 8 : (m <= 16 ? 16 : 32)
         return q4KMatrixKernel(
             [x, weights],
-            template: [("T", x.dtype), ("MR", m <= 8 ? 8 : 16)],
-            grid: (128 * ((n + tileN - 1) / tileN), 1, 1),
+            template: [("T", x.dtype), ("MR", mr)],
+            grid: (128 * ((n + tileN - 1) / tileN), (m + mr - 1) / mr, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[m, n]],
             outputDTypes: [x.dtype]
