@@ -6,6 +6,10 @@ import MLXLMCommon
 import MLXNN
 
 extension CaleNativeLoader {
+    public static func isCaleCheckpointDirectory(_ directory: URL) -> Bool {
+        recognizedManifest(in: directory) != nil
+    }
+
     static func rawCoreType(at directory: URL) throws(BasaltError) -> String? {
         guard !FileManager.default.fileExists(atPath: directory.appending(component: "config.json").path),
               isCaleCheckpointDirectory(directory) else { return nil }

@@ -39,6 +39,45 @@ struct PromptCacheDiskCoreTests {
         #expect(fingerprint.finalize() == "599aa1215ef524e6855758d5e0bc1869ed822e6248dd484e17140e6efc141f19")
     }
 
+    @Test("CALE model and adapter probes track the selected manifest", TrainingScratch(),
+          arguments: ["core_meta.json", "cartridge_meta.json", "u17d.manifest.json"])
+    func caleManifestIdentity(_ name: String) throws {
+        let directory = try TrainingScratch.make()
+        let manifest = directory.appending(path: name)
+        let before = PromptCacheDiskStore.fingerprint(modelDirectory: directory)
+        let format = name == "cartridge_meta.json" ? "cale_cartridge_mlx_v1" : "cale_cold_standalone_rcm_bf16_v2"
+        try Data(#"{"format":"\#(format)","num_hidden_layers":36}"#.utf8).write(to: manifest)
+        try #require(CaleNativeLoader.isCaleCheckpointDirectory(directory))
+        let first = PromptCacheDiskStore.fingerprint(modelDirectory: directory)
+        let adapter = ModelProbe.fingerprint(modelDirectory: directory, adapterNamespace: "test")
+        #expect(first != before)
+        #expect(ModelProbe.fingerprint(modelDirectory: directory) == first)
+        try Data(#"{"format":"\#(format)","num_hidden_layers":37}"#.utf8).write(to: manifest)
+        #expect(PromptCacheDiskStore.fingerprint(modelDirectory: directory) != first)
+        #expect(ModelProbe.fingerprint(modelDirectory: directory, adapterNamespace: "test") != adapter)
+    }
+
+    @Test("Unrelated, shadowed and uncontained manifests do not enter the cache key", TrainingScratch())
+    func ignoredManifests() throws {
+        let directory = try TrainingScratch.make()
+        let before = PromptCacheDiskStore.fingerprint(modelDirectory: directory)
+        let manifest = directory.appending(path: "other.manifest.json")
+        try Data(#"{"format":"other"}"#.utf8).write(to: manifest)
+        #expect(PromptCacheDiskStore.fingerprint(modelDirectory: directory) == before)
+        let external = try TrainingScratch.make().appending(path: "core_meta.json")
+        let data = Data(#"{"format":"cale_standalone_mlx_v1"}"#.utf8)
+        try data.write(to: external)
+        let core = directory.appending(path: "core_meta.json")
+        try FileManager.default.createSymbolicLink(at: core, withDestinationURL: external)
+        #expect(PromptCacheDiskStore.fingerprint(modelDirectory: directory) == before)
+        try FileManager.default.removeItem(at: core)
+        try data.write(to: core)
+        let selected = PromptCacheDiskStore.fingerprint(modelDirectory: directory)
+        #expect(selected != before)
+        try data.write(to: manifest)
+        #expect(PromptCacheDiskStore.fingerprint(modelDirectory: directory) == selected)
+    }
+
     @Test("The manifest written into a file decodes back from its safetensors header")
     func manifestRoundTrip() throws {
         let written = Manifest.encode(fingerprint: "fp", model: "m", namespace: "ns", tokens: [1, 2, 3], servesAnyPrefix: true)
