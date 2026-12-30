@@ -1,5 +1,6 @@
 import MLX
 import MLXLMCommon
+import MLXNN
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -8,8 +9,6 @@ import Testing
 struct W41Qwen4RepeatBoundaryTests {
     @Test("Packed repeats retain the cold suffix split even with enough space for promotion")
     func repeats() async throws {
-        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 1 << 26, hybridAnchors: 8))
-        await engine.setHeadroomProbe { (ByteCount(16 << 30), ByteCount(1 << 30)) }
         let container = try TinyModel.container(.qwen4Moe, processor: SuffixedInputProcessor())
         try await container.perform { context in
             let model = try #require(context.model as? Qwen4ExpModel)
@@ -17,6 +16,64 @@ struct W41Qwen4RepeatBoundaryTests {
             try Self.packSharedGate(model)
             #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
         }
+        try await checkRepeats(container)
+    }
+
+    @Test("Affine Qwen4 MoE text and VL repeats keep the template prefix and cold token trace", arguments: [false, true])
+    func affineRepeats(vision: Bool) async throws {
+        let container: ModelContainer
+        if vision {
+            let model = try Qwen4TestFixtures.makeMoeVL()
+            #expect(!HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
+            try Self.installAffineGate(model.model.languageModel)
+            #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
+            container = ModelContainer(context: ModelContext(
+                configuration: ModelConfiguration(id: "affine-vl-repeat"), model: model,
+                processor: SuffixedInputProcessor(), tokenizer: ByteTokenizer()))
+        } else {
+            container = try TinyModel.container(.qwen4Moe, processor: SuffixedInputProcessor())
+            try await container.perform { context in
+                let model = try #require(context.model as? Qwen4ExpModel)
+                try Self.installAffineGate(model.model)
+                #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
+            }
+        }
+        try await checkRepeats(container)
+    }
+
+    @Test("Quantizing only the vision merger or output head leaves prefix promotion enabled")
+    func visionAndHeadOnly() throws {
+        let model = try Qwen4TestFixtures.makeMoeVL()
+        let vision = model.model.visual.merger.linearFC1
+        let head = try #require(model.lmHead)
+        try FlintModel.applyLeafModuleUpdatesChecked([
+            ("model.visual.merger.linear_fc1", QuantizedLinear(vision, groupSize: 64, bits: 4, mode: .affine)),
+            ("lm_head", QuantizedLinear(head, groupSize: 64, bits: 4, mode: .affine)),
+        ], in: model)
+        #expect(!HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
+    }
+
+    @Test("Switched affine experts use the same geometry guard", arguments: [64, 32])
+    func switchedExperts(group: Int) throws {
+        let model = try #require(TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
+        let path = "model.layers.0.mlp.switch_mlp.gate_proj"
+        let gate = try #require(model.namedModules().first(where: { $0.0 == path })?.1 as? SwitchLinear)
+        let packed = QuantizedSwitchLinear(gate, groupSize: group, bits: 4, mode: .affine)
+        try FlintModel.applyLeafModuleUpdatesChecked([(path, packed)], in: model)
+        #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model) == (group == 64))
+    }
+
+    private static func installAffineGate(_ text: Qwen4ExpTextModel) throws {
+        let layer = try #require(text.layers.first?.mlp as? Qwen4ExpSparseMoeBlock)
+        let gate = try #require(layer.sharedExpert?.gateProj)
+        let quantized = QuantizedLinear(gate, groupSize: 64, bits: 4, mode: .affine)
+        try FlintModel.applyLeafModuleUpdatesChecked([("layers.0.mlp.shared_expert.gate_proj", quantized)], in: text)
+        eval(text)
+    }
+
+    private func checkRepeats(_ container: ModelContainer) async throws {
+        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 1 << 26, hybridAnchors: 8))
+        await engine.setHeadroomProbe { (ByteCount(16 << 30), ByteCount(1 << 30)) }
         await engine.attach(container)
         let request = greedy(Conversation.firstTurn, key: "packed-repeat", maxTokens: 10).with { $0.logprobs = true }
         let cold = try await engine.generate(request: request)
