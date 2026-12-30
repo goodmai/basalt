@@ -71,6 +71,7 @@ struct CaleCartridgeRollbackRecord: Sendable {
     let previousFence: String?
     let qwen4Layers: [Int: CaleLayerBackup]
     let denseParameters: [String: DetachedTensorSnapshot]
+    let previousReadout: MicroJevCartridge?
 }
 
 public struct CaleCartridgeApplyReceipt: Sendable, Equatable {
@@ -236,6 +237,9 @@ private extension MLXInferenceEngine {
            let layout = try CaleNativeLoader.cartridgeLayout(for: ctx.fileURL, under: ctx.checkpointRoot) {
             return try installBucketedCartridge(qwen4: qwen4, layout: layout, ctx: ctx)
         }
+        guard ctx.entry.manifestSHA256 == nil else {
+            throw .modelConfigurationInvalid(path: ctx.fileURL.path, reason: "Missing Micro-Jev cartridge layout")
+        }
         return try installParameterCartridge(ctx, on: model)
     }
 
@@ -244,6 +248,8 @@ private extension MLXInferenceEngine {
         layout: CaleLoadedLayout,
         ctx: CartridgeSwapContext
     ) throws(BasaltError) -> CartridgeInstallOutcome {
+        try layout.verifyReadout(for: ctx.entry)
+        let previousReadout = qwen4.activeMicroJev
         let directory = layout.manifestURL.deletingLastPathComponent()
         let payload = try CaleNativeLoader.loadBucketedLayers(from: directory, layout: layout, scope: .cartridge)
         var backups: [Int: CaleLayerBackup] = [:]
@@ -278,7 +284,7 @@ private extension MLXInferenceEngine {
         let summary = try qwen4.applyCalePayload(payload, scope: .cartridge)
         let rollback = CaleCartridgeRollbackRecord(
             token: ctx.token, previousAlias: ctx.previousAlias, previousFence: ctx.previousFence,
-            qwen4Layers: backups, denseParameters: [:]
+            qwen4Layers: backups, denseParameters: [:], previousReadout: previousReadout
         )
         return CartridgeInstallOutcome(kind: "bucketed_moe", updatedCount: summary.attachedLayerIndices.count, rollback: rollback)
     }
@@ -322,11 +328,12 @@ private extension MLXInferenceEngine {
             updates.append((key, replacement))
         }
         eval(updates.map(\.1))
+        let previousReadout = (model as? Qwen4ExpModel)?.activeMicroJev
         model.update(parameters: ModuleParameters.unflattened(updates))
         model.invalidateCompiledTraces()
         let rollback = CaleCartridgeRollbackRecord(
             token: ctx.token, previousAlias: ctx.previousAlias, previousFence: ctx.previousFence,
-            qwen4Layers: [:], denseParameters: backups
+            qwen4Layers: [:], denseParameters: backups, previousReadout: previousReadout
         )
         return CartridgeInstallOutcome(kind: "resident_parameters", updatedCount: updates.count, rollback: rollback)
     }
@@ -364,6 +371,7 @@ private extension MLXInferenceEngine {
                     if idx > 0 { qwen4.model.layers[idx - 1].compiledDecode.nextVerifyGate = nil }
                 }
             }
+            qwen4.activeMicroJev = record.previousReadout
             qwen4.invalidateCompiledTraces()
             return
         }
@@ -371,6 +379,7 @@ private extension MLXInferenceEngine {
         let updates = record.denseParameters.map { ($0.key, $0.value.materialize()) }
         eval(updates.map(\.1))
         model.update(parameters: ModuleParameters.unflattened(updates))
+        (model as? Qwen4ExpModel)?.activeMicroJev = record.previousReadout
         model.invalidateCompiledTraces()
     }
 }
@@ -448,26 +457,35 @@ extension MLXInferenceEngine {
 extension MLXInferenceEngine {
     public func scoreMicroJev(_ request: MicroJevLiveScoreRequest) async throws(BasaltError) -> MicroJevLiveScoreReport {
         let started = ContinuousClock.now
+        try checkAdapterIdle()
+        let epoch = modelEpoch
+        let revision = modelFacts.weightRevision
         let attachedHead = modelFacts.microJevHead
         let modelName = modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription).lastPathComponent
         guard let container else { throw .modelNotLoaded }
-        let (rawLogits, scoringPath) = try await Self.labRun(container, "micro-jev scoring") { context in
+        let (rawLogits, readout) = try await Self.labRun(container, "micro-jev scoring") { context in
             try Self.computeMicroJevLogits(request: request, head: attachedHead, context: context)
+        }
+        try checkAdapterIdle()
+        guard modelEpoch == epoch, self.container === container, modelFacts.weightRevision == revision,
+              modelFacts.microJevHead == attachedHead else {
+            throw .inferenceError("Micro-Jev model or readout changed during scoring")
         }
         let elapsed = ContinuousClock.now - started
         let elapsedMs = max(0.0, Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) / 1e15)
         let withinBudget = request.latencyBudgetMs.isFinite && request.latencyBudgetMs > 0 && elapsedMs <= request.latencyBudgetMs
         var decision = MicroJevClassifierCore.classify(
-            choiceLogits: rawLogits.map(Double.init),
+            choiceLogits: rawLogits,
             profile: request.profile,
             calibration: request.calibration,
             threshold: request.threshold,
             latencyMs: elapsedMs
         )
+        readout.enforceBinding(on: &decision)
         decision.telemetry.exceededLatencyBudget = !withinBudget
         let timing = MicroJevLiveScoreTiming(elapsedMs: elapsedMs, latencyBudgetMs: request.latencyBudgetMs, withinLatencyBudget: withinBudget)
         return MicroJevLiveScoreReport(
-            decision: decision, timing: timing, runtimeError: nil, scoringPath: scoringPath, modelId: modelName
+            decision: decision, timing: timing, runtimeError: nil, scoringPath: readout.path, modelId: modelName
         )
     }
 
@@ -475,28 +493,47 @@ extension MLXInferenceEngine {
         request: MicroJevLiveScoreRequest,
         head: MicroJevLinearHead?,
         context: ModelContext
-    ) throws(BasaltError) -> (logits: [Float], path: String) {
-        if let head, head.outputDim == request.profile.labels.count {
+    ) throws(BasaltError) -> (logits: [Double], readout: MicroJevReadout) {
+        if let model = context.model as? Qwen4ExpModel, let spec = model.activeMicroJev {
+            guard spec.supports(request.profile) else {
+                throw .invalidRequestStructure(details: "Micro-Jev cartridge does not support requested profile or label order")
+            }
+            let tokens = try spec.inputTokens(for: request.input, tokenizer: context.tokenizer, vocabularySize: model.vocabularySize)
+            let raw = try choiceLogits(tokens: tokens, ids: spec.choiceTokenIDs, model: model)
+            return (try spec.calibratedLogits(raw), .cartridge(spec))
+        }
+        if let head, head.matches(request.profile) {
             let tokens = MultiHeadDecisionEngine.encodeState(request.input, tokenizer: context.tokenizer)
             let hidden: MLXArray
             do { hidden = try MultiHeadDecisionEngine.lastHidden(context.model, tokens: tokens) }
             catch let err as BasaltError { throw err }
             catch { throw .inferenceError("micro-jev hidden readout failed: \(error.localizedDescription)") }
-            return (try head.project(hidden), "linear_head")
+            return (try head.project(hidden).map(Double.init), .linear(labels: head.labels))
         }
         let choiceIDs = try resolveChoiceTokenIDs(labels: request.profile.labels, tokenizer: context.tokenizer, model: context.model)
         let prompt = buildMicroJevPrompt(input: request.input, profile: request.profile, symbols: choiceIDs.symbols)
         let tokens = encodeMicroJevPrompt(prompt, tokenizer: context.tokenizer)
+        let raw = try choiceLogits(tokens: tokens, ids: choiceIDs.ids, model: context.model)
+        return (raw.map(Double.init), .letter)
+    }
+
+    static func choiceLogits(
+        tokens: [Int], ids: [Int], model: any LanguageModel
+    ) throws(BasaltError) -> [Float] {
         guard !tokens.isEmpty else { throw .invalidRequestStructure(details: "micro-jev prompt tokenized to empty sequence") }
         let cache: [any KVCache]
-        do { cache = try context.model.newCache(parameters: nil) }
+        do { cache = try model.newCache(parameters: nil) }
         catch { throw .inferenceError("micro-jev cache init failed: \(error.localizedDescription)") }
         let input = LMInput.Text(tokens: MLXArray(tokens.map(Int32.init)).reshaped(1, -1))
-        let output = context.model(input, cache: cache, state: nil)
+        let output = model(input, cache: cache, state: nil)
+        guard output.logits.ndim == 3, output.logits.dim(0) == 1, output.logits.dim(1) > 0,
+              ids.allSatisfy({ (0 ..< output.logits.dim(-1)).contains($0) && Int32(exactly: $0) != nil }) else {
+            throw .inferenceError("Micro-Jev choice outside model output")
+        }
         let last = output.logits[0, -1].asType(.float32)
-        let selected = last[MLXArray(choiceIDs.ids.map(Int32.init))]
+        let selected = last[MLXArray(ids.map(Int32.init))]
         MLX.eval(selected)
-        return (selected.asArray(Float.self), "letter_readout")
+        return selected.asArray(Float.self)
     }
 
     private static func resolveChoiceTokenIDs(

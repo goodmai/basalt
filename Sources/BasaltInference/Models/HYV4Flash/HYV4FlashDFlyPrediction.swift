@@ -55,6 +55,13 @@ package final class HYV4FlashDFlyConfidenceHead: Module {
 }
 
 extension HYV4FlashDFly21Drafter {
+    package func projectBaseLogits(_ hidden: MLXArray, fallback: (MLXArray) -> MLXArray) -> MLXArray {
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return fallback(hidden)
+    }
+
     package func predict(
         baseLogits: MLXArray,
         hidden: MLXArray,

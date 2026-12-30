@@ -11,7 +11,7 @@ import Testing
 @testable import BasaltInference
 @testable import BasaltServer
 
-private enum W50CaleTestFixtures {
+enum W50CaleTestFixtures {
     static let backboneSHA = String(repeating: "c", count: 64)
 
     static let cleanCarveTraces: [String] = [
@@ -500,6 +500,11 @@ struct W50MicroJevLiveBindingTests {
                     #expect(res.status == .ok)
                     let decoded = try JSONDecoder().decode(MicroJevGuardrailResponse.self, from: Data(res.body.readableBytesView))
                     #expect(decoded.probabilities.count == decoded.labels.count)
+                    if decoded.profile == "shell_guard" {
+                        #expect(decoded.action == .block && decoded.isFailClosed)
+                        #expect(decoded.predictedLabel == nil && decoded.predictedIndex == nil)
+                        #expect(decoded.telemetry.decision == .block)
+                    }
                     let sum = decoded.probabilities.reduce(0.0, +)
                     #expect(abs(sum - 1.0) < 1e-4 && decoded.elapsedMs >= 0.0 && decoded.elapsedMs.isFinite)
                 }
@@ -524,6 +529,8 @@ struct W50MicroJevLiveBindingTests {
                     #expect(res.status == .ok)
                     let decoded = try JSONDecoder().decode(MicroJevGuardrailResponse.self, from: Data(res.body.readableBytesView))
                     #expect(decoded.probabilities.count == 2 && decoded.probabilities.allSatisfy { $0.isFinite })
+                    #expect(decoded.action == .block && decoded.isFailClosed)
+                    #expect(decoded.telemetry.decision == .block && decoded.predictedIndex == nil)
                     return decoded.elapsedMs
                 }
                 samples.append(elapsed)

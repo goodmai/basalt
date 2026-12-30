@@ -299,15 +299,15 @@ extension MLXInferenceEngine {
         record(.loadStarted(path: modelDescription))
         let epoch = modelEpoch
         let steering = await Self.reasoningEffortSteering(in: container)
-        let (supportsBatch, specialClosers, streaming, preservesBoundary) = await container.perform {
+        let (supportsBatch, specialClosers, streaming, preservesBoundary, tailFamily) = await container.perform {
             (BatchedTokenIterator.supportsBatchedDecode($0.model), Self.specialThinkingClosers($0.tokenizer),
-             Self.expertStreamingSnapshot($0.model), HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model))
+             Self.expertStreamingSnapshot($0.model), HybridRecurrentCacheEligibility.preservesTemplateBoundary($0.model), ($0.model as? any PrefillTailObservable)?.tailModelFamily)
         }
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
             specialThinkingClosers: specialClosers, preservesTemplateBoundary: preservesBoundary,
-            fingerprint: fingerprint, description: modelDescription, expertReserve: streaming.reserve,
-            moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch,
+            fingerprint: fingerprint, description: modelDescription, tailFamily: tailFamily,
+            expertReserve: streaming.reserve, moESlabShieldBytes: streaming.shield, expertPrefetch: streaming.prefetch,
             capabilities: .unrestricted.resolving(supportsBatchedDecode: supportsBatch),
             reasoningEffortSteering: steering), epoch: epoch)
     }

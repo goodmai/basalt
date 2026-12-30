@@ -2,6 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXVLM
 
 public struct PrefillTailRuntimeConfig: Sendable, Codable, Equatable {
     public var enabled: Bool
@@ -340,4 +341,24 @@ extension MLXInferenceEngine {
             schedule: schedule
         )
     }
+}
+
+extension MLXVLM::LFM2VL: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .ssmLinearHybrid }
+}
+
+extension MLXVLM::LFM3VL: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .ssmLinearHybrid }
+}
+
+extension MLXVLM::LFM3Audio: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .ssmLinearHybrid }
+}
+
+extension MLXVLM::LFM3Omni: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .ssmLinearHybrid }
+}
+
+extension MLXVLM::Gemma3: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
 }

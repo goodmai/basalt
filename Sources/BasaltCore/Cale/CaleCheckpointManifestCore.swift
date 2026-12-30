@@ -128,6 +128,7 @@ public struct CaleCheckpointManifest: Sendable, Codable, Equatable {
     public var tensorByteOffsets: [String: UInt64]
     public var expectedFileByteSize: UInt64?
     package var rawCore: CaleRawCoreSpec?
+    package var microJev: MicroJevCartridge?
     public init(format: CaleFormatKind, weightFiles: [String], topology: CaleModelTopology, pleEnabled: Bool = false, pleStore: CalePLEStoreSpec? = nil, layers: [CaleLayerBucketSpec] = []) { self.format = format; self.rawFormat = format.rawValue; self.weightFiles = weightFiles; self.topology = topology; self.pleEnabled = pleEnabled; self.pleStore = pleStore; self.layers = layers; self.tensorByteOffsets = [:] }
 }
 
@@ -384,10 +385,13 @@ extension CaleCheckpointManifestCore {
             let stats: Stats?; let remap: Remap?; let activeMaskShapes, activeShapes: [[Int]]?; let active: [[[Bool]]]?
             enum CodingKeys: String, CodingKey { case nBuckets = "n_buckets", guFmt = "gu_fmt", dnFmt = "dn_fmt", stats, remap, active, bucketWidths = "bucket_widths", bucketExperts = "bucket_experts", activeMaskShapes = "active_mask_shapes", activeShapes = "active_shapes", numExperts = "num_experts" }
         }
+        let kind: String?
+        let jev: MicroJevCartridge?
         let format, alias, file, quantization: String?; let moeShards, layerTypes: [String]?; let expectedFileByteSize: UInt64?; let pleEnabled: Bool?
         let numHiddenLayers, numExperts, hiddenSize: Int?; let keptOrigLayers, dropLayers: [Int]?; let spec: Spec?; let textConfig: TextConfig?
         let layers: [String: Layer]?; let coreKinds: [String: String]?; let coreLayerParams, tensorByteOffsets: [String: UInt64]?
         enum CodingKeys: String, CodingKey {
+            case kind, jev
             case format, alias, file, quantization, spec, layers, moeShards = "moe_shards", pleEnabled = "ple_enabled", expectedFileByteSize = "expected_file_bytes"
             case numHiddenLayers = "num_hidden_layers", numExperts = "num_experts", hiddenSize = "hidden_size", layerTypes = "layer_types", keptOrigLayers = "kept_orig_layers", dropLayers = "drop_layers", textConfig = "text_config", coreKinds = "core_kinds", coreLayerParams = "core_layer_params", tensorByteOffsets = "tensor_byte_offsets"
         }
@@ -411,6 +415,12 @@ extension CaleCheckpointManifestCore {
         let files = format == .coldStandaloneRCMBF16v2 ? (raw.file.map { [$0] } ?? []) : (raw.moeShards ?? [])
         let topology = CaleModelTopology(numHiddenLayers: numLayers, numExperts: raw.textConfig?.numExperts ?? raw.numExperts, hiddenSize: raw.textConfig?.hiddenSize ?? raw.hiddenSize, layerTypes: raw.textConfig?.layerTypes ?? raw.layerTypes ?? [], keptOrigLayers: kept, dropLayers: drop)
         var manifest = CaleCheckpointManifest(format: format, weightFiles: files, topology: topology, pleEnabled: raw.pleEnabled ?? (pleStore != nil), pleStore: pleStore, layers: layers)
+        if let jev = raw.jev {
+            guard raw.kind == "micro_jev", format == .cartridgeMLXv1 else {
+                throw .invalidJSON("Micro-Jev requires a cartridge with kind micro_jev and jev metadata")
+            }
+            manifest.microJev = jev
+        }
         manifest.rawFormat = rawFormat; manifest.alias = raw.alias; manifest.tensorByteOffsets = raw.tensorByteOffsets ?? [:]; manifest.expectedFileByteSize = raw.expectedFileByteSize
         if format == .coldStandaloneRCMBF16v2 {
             manifest.rawCore = try CaleRawCoreSpec.parse(data, topology: topology, kinds: raw.coreKinds, counts: raw.coreLayerParams, bucketed: raw.layers != nil)

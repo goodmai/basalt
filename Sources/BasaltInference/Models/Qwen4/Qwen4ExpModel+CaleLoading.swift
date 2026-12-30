@@ -11,11 +11,15 @@ enum CaleLoadScope: Sendable {
 
 extension CaleNativeLoader {
     static func cartridgeLayout(for verifiedFile: URL, under root: URL) throws(BasaltError) -> CaleLoadedLayout? {
-        let parent = verifiedFile.deletingLastPathComponent()
-        for directory in parent.path == root.path ? [parent] : [parent, root] {
+        let canonicalFile = verifiedFile.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let parent = canonicalFile.deletingLastPathComponent()
+        for directory in parent.path == canonicalRoot.path ? [parent] : [parent, canonicalRoot] {
             guard isCaleCheckpointDirectory(directory) else { continue }
             let layout = try inspectLayout(at: directory)
-            guard layout.weightFileURLs.contains(where: { $0.path == verifiedFile.path }) else { continue }
+            guard layout.weightFileURLs.contains(where: {
+                $0.resolvingSymlinksInPath().standardizedFileURL.path == canonicalFile.path
+            }) else { continue }
             guard layout.weightFileURLs.count == 1, !layout.manifest.layers.isEmpty else {
                 throw .modelConfigurationInvalid(
                     path: verifiedFile.path,
@@ -159,6 +163,9 @@ public extension Qwen4ExpModel {
         }
         try validateCaleSchedule(schedule, manifest: payload.layout.manifest)
         let sortedLayerIndices = payload.bucketedLayers.keys.sorted()
+        if payload.layout.manifest.microJev != nil, sortedLayerIndices != Array(model.layers.indices) {
+            throw .modelConfigurationInvalid(path: payload.layout.manifestURL.path, reason: "Micro-Jev requires every expert layer")
+        }
         var replacements: [(index: Int, block: CaleQwen4SparseMoeBlock)] = []
         replacements.reserveCapacity(sortedLayerIndices.count)
         for compactIdx in sortedLayerIndices {
@@ -184,6 +191,7 @@ public extension Qwen4ExpModel {
         if let attachIdx = plePlan.attachIndex, let pleStore = payload.pleRowStore {
             attachNGramRowStore(pleStore, layerIdx: attachIdx)
         }
+        activeMicroJev = payload.layout.manifest.microJev
         invalidateCompiledTraces()
         return CaleAttachmentSummary(
             format: payload.layout.format,
@@ -204,6 +212,7 @@ public extension Qwen4ExpModel {
             bucketed: bucketed, compactIndex: compactIndex,
             liveMask: liveExpertMask, sharedDelta: sharedExpertDownDelta
         ))
+        activeMicroJev = nil
         model.layers[compactIndex].update(modules: ModuleChildren(values: ["mlp": .value(block)]))
         if compactIndex > 0 { model.layers[compactIndex - 1].compiledDecode.nextVerifyGate = nil }
         invalidateCompiledTraces()

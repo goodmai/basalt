@@ -25,6 +25,23 @@ public struct CaleLoadedLayout: Sendable, Equatable {
     public let schedule: CaleQwen4LayerSchedule
     public let pleStoreDescriptor: CalePLEStoreDescriptor?
     public internal(set) var rawCore: CaleRawCoreLayout?
+    private(set) var manifestSHA256: String?
+
+    func withManifestDigest(_ data: Data) -> Self {
+        guard manifest.microJev != nil else { return self }
+        var layout = self
+        layout.manifestSHA256 = CanonicalManifestDigest.sha256Hex(of: data)
+        return layout
+    }
+
+    func verifyReadout(for entry: CaleCartridgeEntry) throws(BasaltError) {
+        guard manifest.microJev != nil || entry.manifestSHA256 != nil else { return }
+        guard entry.kind == .microJev, manifest.microJev != nil,
+              let expected = entry.manifestSHA256, expected.lowercased() == manifestSHA256 else {
+            throw .modelConfigurationInvalid(path: entry.relativePath, reason: "Micro-Jev requires the matching manifest_sha256")
+        }
+    }
+
     public var format: CaleFormatKind { manifest.format }
     public var manifestURL: URL { files.manifestURL }
     public var backboneURL: URL? { files.backboneURL }

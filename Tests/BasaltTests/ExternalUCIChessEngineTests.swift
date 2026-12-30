@@ -299,6 +299,29 @@ extension ExternalUCIChessEngineTests {
         await transport.close()
     }
 
+    @Test("A live engine closing stdin reports a write error and is reaped on close")
+    func engineClosesInputBeforeExiting() async throws {
+        let dir = try makeTempDir(prefix: "uci-closed-input")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fifo = dir.appending(path: "gate").path
+        try #require(Darwin.mkfifo(fifo, 0o600) == 0)
+        let policy = UCIChessSandboxPolicy(allowedRoots: ["/bin"], shutdownGracePeriod: .milliseconds(25))
+        let script = #"trap '' TERM; exec 0<&-; echo ready; exec 0<"$1""#
+        let transport = UCIChessProcessTransport(
+            executablePath: "/bin/sh", arguments: ["-c", script, "uci", fifo], policy: policy)
+        try await transport.start()
+        defer { await transport.close() }
+        let pid = await transport.processIdentifier
+        try #require(pid > 0)
+        try #require(try await transport.nextLine(timeout: .seconds(2)) == "ready")
+        await #expect(throws: UCIChessError.processExited(-1, stderr: "")) {
+            try await transport.sendLine("uci")
+        }
+        #expect(Darwin.kill(pid, 0) == 0)
+        await transport.close()
+        #expect(Darwin.kill(pid, 0) == -1)
+    }
+
     @Test("Subprocess transport escalates timeout to -pgid SIGTERM and SIGKILL cleanup")
     func realSubprocessTransportTimeoutAndKillEscalation() async throws {
         let dir = try makeTempDir(prefix: "uci-kill")

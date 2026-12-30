@@ -188,7 +188,7 @@ package struct MicroJevGuardrailResponse: Codable, Sendable, Equatable {
     ) {
         self.action = decision.action
         self.profile = decision.profile.name
-        self.labels = decision.profile.labels
+        self.labels = decision.labels
         self.predictedLabel = decision.predictedLabel
         self.topCandidateLabel = decision.topCandidateLabel
         self.predictedIndex = decision.predictedIndex

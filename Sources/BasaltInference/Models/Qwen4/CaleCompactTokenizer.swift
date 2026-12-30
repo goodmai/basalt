@@ -6,7 +6,12 @@ struct CaleCompactTokenizer: MLXLMCommon.Tokenizer {
     private struct Donor: Decodable {
         struct Kind: Decodable { let type: String }
         struct Added: Decodable { let id: Int }
-        let model, decoder: Kind
+        struct Model: Decodable {
+            let type: String
+            let vocab: [String: Int]?
+        }
+        let model: Model
+        let decoder: Kind
         let added_tokens: [Added]
     }
 
@@ -19,14 +24,21 @@ struct CaleCompactTokenizer: MLXLMCommon.Tokenizer {
     private let kept: Set<Int>
     private var nodes = [Node()]
 
-    static func addedIDs(_ data: Data, path: String) throws(BasaltError) -> Set<Int> {
+    static func addedIDs(_ data: Data, path: String, vocabularySize: Int? = nil) throws(BasaltError) -> Set<Int> {
         guard let donor = try? JSONDecoder().decode(Donor.self, from: data),
               donor.model.type == "BPE", donor.decoder.type == "ByteLevel" else {
-            throw .modelConfigurationInvalid(path: path, reason: "CALE raw core requires byte-level BPE")
+            throw .modelConfigurationInvalid(path: path, reason: "CALE requires byte-level BPE")
         }
         let ids = Set(donor.added_tokens.map(\.id))
         guard ids.count == donor.added_tokens.count, ids.allSatisfy({ $0 >= 256 }) else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid CALE added token IDs")
+        }
+        if let vocabularySize {
+            guard let vocab = donor.model.vocab, !vocab.isEmpty,
+                  vocab.values.allSatisfy({ (0 ..< vocabularySize).contains($0) }),
+                  ids.allSatisfy({ $0 < vocabularySize }) else {
+                throw .modelConfigurationInvalid(path: path, reason: "CALE donor token outside the backbone vocabulary")
+            }
         }
         return ids
     }

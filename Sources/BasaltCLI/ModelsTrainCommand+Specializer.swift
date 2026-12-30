@@ -353,7 +353,8 @@ extension TrainSubcommand {
     static func executeSpecializedPipeline(
         engine: MLXInferenceEngine,
         input: SpecializerGPUInput,
-        ctx: SpecializerRunContext
+        ctx: SpecializerRunContext,
+        sampler: @escaping UMAOracleTrainingHook.Sampler = UMAOracleTrainingHook.systemSampler
     ) async throws -> SpecializerStageReceipts {
         let (split, trainEDA, plan) = try await prepareSplitAndPlan(input: input, engine: engine)
         let prov = SpecializerRunProvenance(
@@ -373,7 +374,8 @@ extension TrainSubcommand {
             preserveOnSuccess: { published in published == input.stagingDir.path }
         ) {
             let report = try await engine.trainPreSplitSpecializer(
-                input.request, train: split.train, validation: split.validation, systemPromptOverride: plan.systemPromptOverride
+                input.request, train: split.train, validation: split.validation,
+                systemPromptOverride: plan.systemPromptOverride, sampler: sampler
             )
             let valOutcome = try SpecializerCLIRunner.validateTrainingOutcome(report)
             try SpecializerCLIRunner.lockValidationSelection(

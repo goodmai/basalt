@@ -201,8 +201,7 @@ private final class UCIChessPipeBox: Sendable {
         var pendingLines: [String] = []
         var stderrBytes = Data()
         var stdoutEOF = false
-        var terminated = false
-        var terminationStatus: Int32 = 0
+        var terminationStatus: Int32?
         var nextWaiterId: UInt64 = 1
         var lineWaiters: [(id: UInt64, cont: CheckedContinuation<String?, any Error>)] = []
         var cancelledLineWaiters: Set<UInt64> = []
@@ -278,7 +277,6 @@ private final class UCIChessPipeBox: Sendable {
     func finishProcess(status: Int32) {
         var exitCont: CheckedContinuation<Int32, Never>?
         state.withLock { s in
-            s.terminated = true
             s.terminationStatus = status
             exitCont = s.exitWaiter?.cont
             s.exitWaiter = nil
@@ -286,8 +284,8 @@ private final class UCIChessPipeBox: Sendable {
         exitCont?.resume(returning: status)
     }
 
-    func isTerminated() -> Bool {
-        state.withLock { $0.terminated }
+    var terminationStatus: Int32? {
+        state.withLock { $0.terminationStatus }
     }
 
     func reserveWaiterId() -> UInt64 {
@@ -334,7 +332,7 @@ private final class UCIChessPipeBox: Sendable {
         await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 let immediate: Int32? = state.withLock { s in
-                    if s.terminated { return s.terminationStatus }
+                    if let status = s.terminationStatus { return status }
                     if s.cancelledExitWaiters.remove(waiterId) != nil { return -1 }
                     s.exitWaiter = (waiterId, cont)
                     return nil
@@ -346,7 +344,7 @@ private final class UCIChessPipeBox: Sendable {
         }
     }
 
-    func cancelExitWaiter(id: UInt64) {
+    private func cancelExitWaiter(id: UInt64) {
         let toCancel: CheckedContinuation<Int32, Never>? = state.withLock { s in
             if let waiter = s.exitWaiter, waiter.id == id {
                 s.exitWaiter = nil
@@ -448,13 +446,13 @@ public actor UCIChessProcessTransport: UCIChessLineTransport {
     public func sendLine(_ line: String) async throws {
         guard !closed else { throw UCIChessError.closed }
         if process == nil { try await start() }
-        guard let stdinHandle, let box, !box.isTerminated() else {
-            throw UCIChessError.processExited(process?.terminationStatus ?? -1, stderr: box?.stderrText() ?? "")
+        guard let stdinHandle, let box, box.terminationStatus == nil else {
+            throw UCIChessError.processExited(box?.terminationStatus ?? -1, stderr: box?.stderrText() ?? "")
         }
         do {
             try stdinHandle.write(contentsOf: Data((line + "\n").utf8))
         } catch {
-            throw UCIChessError.processExited(process?.terminationStatus ?? -1, stderr: box.stderrText())
+            throw UCIChessError.processExited(box.terminationStatus ?? -1, stderr: box.stderrText())
         }
     }
 
@@ -480,7 +478,7 @@ public actor UCIChessProcessTransport: UCIChessLineTransport {
         await withTaskCancellationShield {
             guard !closed else { return }
             closed = true
-            if let stdinHandle, let box, !box.isTerminated() {
+            if let stdinHandle, let box, box.terminationStatus == nil {
                 try? stdinHandle.write(contentsOf: Data("quit\n".utf8))
             }
             try? stdinHandle?.close()
@@ -498,27 +496,27 @@ public actor UCIChessProcessTransport: UCIChessLineTransport {
     }
 
     private func terminateAndReap() async {
-        guard let box, pid > 0, !box.isTerminated() else { return }
+        guard let box, pid > 0, box.terminationStatus == nil else { return }
         Self.signalGroup(pid: pid, ownGroup: processGroupOwned, signal: SIGTERM)
+        await waitForExit(box)
+        guard box.terminationStatus == nil else { return }
+        Self.signalGroup(pid: pid, ownGroup: processGroupOwned, signal: SIGKILL)
+        await waitForExit(box)
+    }
+
+    private func waitForExit(_ box: UCIChessPipeBox) async {
         let waiterId = box.reserveWaiterId()
         let sleeper = sleepFor
         let grace = policy.shutdownGracePeriod
-        let exited = await withTaskGroup(of: Bool.self) { group in
+        await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 _ = await box.awaitExit(waiterId: waiterId)
-                return true
             }
             group.addTask {
                 try? await sleeper(grace)
-                box.cancelExitWaiter(id: waiterId)
-                return false
             }
-            let first = await group.next() ?? false
+            _ = await group.next()
             group.cancelAll()
-            return first
-        }
-        if !exited, !box.isTerminated() {
-            Self.signalGroup(pid: pid, ownGroup: processGroupOwned, signal: SIGKILL)
         }
     }
 }

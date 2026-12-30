@@ -25,9 +25,9 @@ public enum CaleNativeLoader: Sendable {
         let (manifestData, manifestURL) = try readContainedBytes(relativePath: name, rootCanonical: rootCan, maxBytes: CaleCheckpointManifestCore.maxManifestBytes)
         let pleData = try readOptionalContainedBytes(relativePath: CalePLEStoreDescriptor.defaultFilename, rootCanonical: rootCan, maxBytes: CaleCheckpointManifestCore.maxPLEStoreBytes)?.data
         let (manifest, pleDesc) = try parseManifestAndPLE(manifestData: manifestData, pleData: pleData, rootURL: rootURL, rootCanonical: rootCan)
-        var verified: [VerifiedShard] = []
-        verified.reserveCapacity(manifest.weightFiles.count)
-        for rel in manifest.weightFiles { verified.append(try withPinnedSafetensors(relativePath: rel, rootCanonical: rootCan, load: false, manifest: manifest).info) }
+        let verified = try manifest.weightFiles.map { rel throws(BasaltError) in
+            try withPinnedSafetensors(relativePath: rel, rootCanonical: rootCan, load: false, manifest: manifest).info
+        }
         try validateManifestByteOffsets(manifest: manifest, shards: verified, path: manifestURL.path)
         let backboneURL = try resolveBackboneURL(format: manifest.format, weightURLs: verified.map(\.url), rootCanonical: rootCan)
         let config = try readOptionalConfiguration(rootCanonical: rootCan)
@@ -35,7 +35,7 @@ public enum CaleNativeLoader: Sendable {
         let files = CaleCheckpointFiles(manifestURL: manifestURL, backboneURL: backboneURL, weightFileURLs: verified.map(\.url), hasConfigJSON: config != nil)
         var layout = CaleLoadedLayout(manifest: manifest, files: files, schedule: schedule, pleStoreDescriptor: pleDesc)
         layout.rawCore = verified.first?.rawCore
-        return layout
+        return layout.withManifestDigest(manifestData)
     }
 
     public static func loadBucketedLayers(from directory: URL, layout: CaleLoadedLayout) throws(BasaltError) -> CaleLoadedPayload {

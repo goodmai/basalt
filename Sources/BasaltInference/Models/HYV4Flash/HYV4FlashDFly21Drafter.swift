@@ -407,6 +407,7 @@ package final class HYV4FlashDFly21Drafter: Module {
     @ModuleInfo(key: "final_norm") package var finalNorm: RMSNorm
     @ModuleInfo(key: "confidence_head") package var confidenceHead: HYV4FlashDFlyConfidenceHead
     @ModuleInfo(key: "logit_correction") package var logitCorrection: HYV4FlashDFlyLogitCorrection?
+    @ModuleInfo(key: "lm_head") package var lmHead: Linear?
 
     package init(config: HYV4FlashConfiguration) {
         let resolvedDFly = config.dflyConfig ?? HYV4FlashDFlyConfig()
@@ -440,6 +441,9 @@ package final class HYV4FlashDFly21Drafter: Module {
         self._logitCorrection.wrappedValue = correction
         let extra = resolvedDFly.confidenceHeadWithLC ? correction?.rank ?? 0 : 0
         self._confidenceHead.wrappedValue = HYV4FlashDFlyConfidenceHead(width: config.hiddenSize + extra)
+        if resolvedDFly.hasOwnLMHead {
+            self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        }
     }
 }
 

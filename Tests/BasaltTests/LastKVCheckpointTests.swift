@@ -27,7 +27,7 @@ struct LastKVCheckpointTests {
         #expect(await MLXInferenceEngine.loadableModelTypes(among: [type]) == [type])
         let capabilities = try #require(ModelCapabilities.of(modelType: type))
         #expect(capabilities.allows(.promptCacheReuse))
-        #expect(!capabilities.allows(.kvQuantization))
+        #expect(capabilities.allows(.kvQuantization))
         let container = try await loadModelContainer(from: directory, using: ByteTokenizerLoader())
         try await container.perform { (context: ModelContext) throws -> Void in
             let model = try #require(context.model as? LastKVModel)
@@ -39,6 +39,8 @@ struct LastKVCheckpointTests {
 
     private static func compare(_ model: LastKVModel, cuts: [Int], reference: Reference) throws {
         let cache = try model.newCache(parameters: nil)
+        let sequence = try #require(try model.sequenceCache(cache))
+        #expect(!sequence.isDeepQuantized)
         var start = 0
         for length in cuts {
             let end = start + length

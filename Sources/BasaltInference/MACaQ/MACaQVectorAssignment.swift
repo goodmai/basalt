@@ -20,23 +20,24 @@ enum MACaQVectorAssignment {
         )[0]
     }
 
-    static func nearestResidual(
+    static func residual(
         weighted: MLXArray, primary: MLXArray, primaryPenalty: MLXArray,
-        secondary: MLXArray, secondaryPenalty: MLXArray
-    ) -> (primary: MLXArray, secondary: MLXArray)? {
+        secondary: MLXArray, secondaryPenalty: MLXArray, codebook: MLXArray
+    ) -> (codes: MLXArray, unit: MLXArray)? {
         guard Device.defaultDevice() == .gpu, !VectorCodebookMetal.envDisabled,
               weighted.ndim == 2, weighted.dim(1) == 4, weighted.dtype == .float32,
+              codebook.shape == [2, 256, 4], codebook.dtype == .float32,
               valid(primary, primaryPenalty, columns: 1), valid(secondary, secondaryPenalty, columns: 1) else {
             return nil
         }
         let count = weighted.dim(0)
         guard count > 0, count <= Int(Int32.max) / 4 - 7 else { return nil }
         let result = residualKernel(
-            [weighted, primary, primaryPenalty, secondary, secondaryPenalty, MLXArray([UInt32(count)])],
+            [weighted, primary, primaryPenalty, secondary, secondaryPenalty, codebook, MLXArray([UInt32(count)])],
             grid: (((count + 7) / 8) * 32, 1, 1),
             threadGroup: (128, 1, 1),
-            outputShapes: [[count, 1], [count, 1]],
-            outputDTypes: [.int32, .int32]
+            outputShapes: [[count, 1], [count, 4]],
+            outputDTypes: [.uint32, .float32]
         )
         return (result[0], result[1])
     }
@@ -78,9 +79,9 @@ enum MACaQVectorAssignment {
     )
 
     private static let residualKernel = MLXFast.metalKernel(
-        name: "basalt_macaq_residual256x4",
-        inputNames: ["weighted", "tableA", "biasA", "tableB", "biasB", "dims"],
-        outputNames: ["codesA", "codesB"],
+        name: "basalt_macaq_residual_unit256x4",
+        inputNames: ["weighted", "tableA", "biasA", "tableB", "biasB", "codebook", "dims"],
+        outputNames: ["codes", "unit"],
         source: residualSource,
         header: header,
         ensureRowContiguous: true
@@ -163,18 +164,25 @@ enum MACaQVectorAssignment {
     private static let residualSource = """
     \(lanes)
     const uint offset = 0u;
+    uint primary = 0u;
+    uint secondary = 0u;
     for (uint stage = 0; stage < 4u; ++stage) {
         const auto table = (stage & 1u) ? tableB : tableA;
         const auto bias = (stage & 1u) ? biasB : biasA;
         \(search)
-        if (i < dims[0] && j == 0) {
-            if (stage == 2u) codesA[i] = int(index);
-            if (stage == 3u) codesB[i] = int(index);
-        }
+        if (stage == 2u) primary = index;
+        if (stage == 3u) secondary = index;
         if (stage < 3u && j < 4u) {
             q.thread_elements()[0] = x0 - table[index * 4u + j];
             q.thread_elements()[1] = x1 - table[index * 4u + j + 1u];
         }
+    }
+    if (i < dims[0] && j == 0u) codes[i] = primary | (secondary << 8u);
+    if (i < dims[0] && j < 4u) {
+        const uint a = primary * 4u + j;
+        const uint b = (256u + secondary) * 4u + j;
+        unit[i * 4u + j] = codebook[a] + codebook[b];
+        unit[i * 4u + j + 1u] = codebook[a + 1u] + codebook[b + 1u];
     }
     """
 }

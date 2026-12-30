@@ -441,7 +441,7 @@ struct W49MicroJevLinearHeadMLXTests {
             -1.0, 2.0, 0.5, -0.75,
         ]
         let bias: [Float] = [0.5, -0.25]
-        let head = try MicroJevLinearHead(inputDim: 4, outputDim: 2, weights: weights, bias: bias)
+        let head = try MicroJevLinearHead(inputDim: 4, outputDim: 2, weights: weights, bias: bias, labels: MicroJevProfile.shellGuard.labels)
         let encodedHead = try JSONEncoder().encode(head)
         let decodedHead = try JSONDecoder().decode(MicroJevLinearHead.self, from: encodedHead)
         #expect(decodedHead == head)
