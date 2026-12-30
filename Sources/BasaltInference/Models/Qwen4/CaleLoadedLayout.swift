@@ -1,0 +1,54 @@
+import BasaltCore
+import Foundation
+import MLX
+
+extension CaleQwen4LayerSchedule {
+    var matchesRaw3B: Bool {
+        dropLayers == [3, 16, 24, 30] && fullAttentionCompactIndices.isEmpty
+            && indexedAttentionCompactIndices == [6, 10, 14, 17, 21, 24, 27, 31, 35]
+    }
+}
+
+public struct CaleCheckpointFiles: Sendable, Equatable {
+    public let manifestURL: URL
+    public let backboneURL: URL?
+    public let weightFileURLs: [URL]
+    public let hasConfigJSON: Bool
+    public init(manifestURL: URL, backboneURL: URL? = nil, weightFileURLs: [URL], hasConfigJSON: Bool = false) {
+        (self.manifestURL, self.backboneURL, self.weightFileURLs, self.hasConfigJSON) = (manifestURL, backboneURL, weightFileURLs, hasConfigJSON)
+    }
+}
+
+public struct CaleLoadedLayout: Sendable, Equatable {
+    public let manifest: CaleCheckpointManifest
+    public let files: CaleCheckpointFiles
+    public let schedule: CaleQwen4LayerSchedule
+    public let pleStoreDescriptor: CalePLEStoreDescriptor?
+    public internal(set) var rawCore: CaleRawCoreLayout?
+    public var format: CaleFormatKind { manifest.format }
+    public var manifestURL: URL { files.manifestURL }
+    public var backboneURL: URL? { files.backboneURL }
+    public var weightFileURLs: [URL] { files.weightFileURLs }
+    public var hasConfigJSON: Bool { files.hasConfigJSON }
+    public var pleEnabled: Bool { schedule.pleEnabled }
+    public init(manifest: CaleCheckpointManifest, files: CaleCheckpointFiles, schedule: CaleQwen4LayerSchedule, pleStoreDescriptor: CalePLEStoreDescriptor? = nil) {
+        (self.manifest, self.files, self.schedule, self.pleStoreDescriptor) = (manifest, files, schedule, pleStoreDescriptor)
+    }
+}
+
+public struct CaleLoadedPayload {
+    public let layout: CaleLoadedLayout
+    public let bucketedLayers: [Int: BucketedRaggedSwitchGLU]
+    public let liveExpertMasks: [Int: MLXArray]
+    public let sharedExpertDownDeltas: [Int: MLXArray]
+    public let pleRowStore: NGramRowStore?
+    public let backboneWeights: [String: MLXArray]
+    public init(
+        layout: CaleLoadedLayout, bucketedLayers: [Int: BucketedRaggedSwitchGLU], liveExpertMasks: [Int: MLXArray] = [:],
+        sharedExpertDownDeltas: [Int: MLXArray] = [:], pleRowStore: NGramRowStore? = nil, backboneWeights: [String: MLXArray] = [:]
+    ) {
+        (self.layout, self.bucketedLayers, self.liveExpertMasks) = (layout, bucketedLayers, liveExpertMasks)
+        (self.sharedExpertDownDeltas, self.pleRowStore, self.backboneWeights) = (sharedExpertDownDeltas, pleRowStore, backboneWeights)
+    }
+    public func close() { pleRowStore?.close() }
+}

@@ -4,49 +4,6 @@ import Foundation
 import MLX
 import MLXNN
 
-public struct CaleCheckpointFiles: Sendable, Equatable {
-    public let manifestURL: URL
-    public let backboneURL: URL?
-    public let weightFileURLs: [URL]
-    public let hasConfigJSON: Bool
-    public init(manifestURL: URL, backboneURL: URL? = nil, weightFileURLs: [URL], hasConfigJSON: Bool = false) {
-        (self.manifestURL, self.backboneURL, self.weightFileURLs, self.hasConfigJSON) = (manifestURL, backboneURL, weightFileURLs, hasConfigJSON)
-    }
-}
-
-public struct CaleLoadedLayout: Sendable, Equatable {
-    public let manifest: CaleCheckpointManifest
-    public let files: CaleCheckpointFiles
-    public let schedule: CaleQwen4LayerSchedule
-    public let pleStoreDescriptor: CalePLEStoreDescriptor?
-    public var format: CaleFormatKind { manifest.format }
-    public var manifestURL: URL { files.manifestURL }
-    public var backboneURL: URL? { files.backboneURL }
-    public var weightFileURLs: [URL] { files.weightFileURLs }
-    public var hasConfigJSON: Bool { files.hasConfigJSON }
-    public var pleEnabled: Bool { schedule.pleEnabled }
-    public init(manifest: CaleCheckpointManifest, files: CaleCheckpointFiles, schedule: CaleQwen4LayerSchedule, pleStoreDescriptor: CalePLEStoreDescriptor? = nil) {
-        (self.manifest, self.files, self.schedule, self.pleStoreDescriptor) = (manifest, files, schedule, pleStoreDescriptor)
-    }
-}
-
-public struct CaleLoadedPayload {
-    public let layout: CaleLoadedLayout
-    public let bucketedLayers: [Int: BucketedRaggedSwitchGLU]
-    public let liveExpertMasks: [Int: MLXArray]
-    public let sharedExpertDownDeltas: [Int: MLXArray]
-    public let pleRowStore: NGramRowStore?
-    public let backboneWeights: [String: MLXArray]
-    public init(
-        layout: CaleLoadedLayout, bucketedLayers: [Int: BucketedRaggedSwitchGLU], liveExpertMasks: [Int: MLXArray] = [:],
-        sharedExpertDownDeltas: [Int: MLXArray] = [:], pleRowStore: NGramRowStore? = nil, backboneWeights: [String: MLXArray] = [:]
-    ) {
-        (self.layout, self.bucketedLayers, self.liveExpertMasks) = (layout, bucketedLayers, liveExpertMasks)
-        (self.sharedExpertDownDeltas, self.pleRowStore, self.backboneWeights) = (sharedExpertDownDeltas, pleRowStore, backboneWeights)
-    }
-    public func close() { pleRowStore?.close() }
-}
-
 public enum CaleNativeLoader: Sendable {
     public static let maxConfigBytes = 4 * 1_048_576
     public static let maxShardBytes: UInt64 = 16 * 1_073_741_824
@@ -70,16 +27,19 @@ public enum CaleNativeLoader: Sendable {
         let (manifest, pleDesc) = try parseManifestAndPLE(manifestData: manifestData, pleData: pleData, rootURL: rootURL, rootCanonical: rootCan)
         var verified: [VerifiedShard] = []
         verified.reserveCapacity(manifest.weightFiles.count)
-        for rel in manifest.weightFiles { verified.append(try withPinnedSafetensors(relativePath: rel, rootCanonical: rootCan, load: false).info) }
+        for rel in manifest.weightFiles { verified.append(try withPinnedSafetensors(relativePath: rel, rootCanonical: rootCan, load: false, manifest: manifest).info) }
         try validateManifestByteOffsets(manifest: manifest, shards: verified, path: manifestURL.path)
         let backboneURL = try resolveBackboneURL(format: manifest.format, weightURLs: verified.map(\.url), rootCanonical: rootCan)
         let config = try readOptionalConfiguration(rootCanonical: rootCan)
         let schedule = try resolveSchedule(manifest: manifest, config: config, pleDescriptor: pleDesc)
         let files = CaleCheckpointFiles(manifestURL: manifestURL, backboneURL: backboneURL, weightFileURLs: verified.map(\.url), hasConfigJSON: config != nil)
-        return CaleLoadedLayout(manifest: manifest, files: files, schedule: schedule, pleStoreDescriptor: pleDesc)
+        var layout = CaleLoadedLayout(manifest: manifest, files: files, schedule: schedule, pleStoreDescriptor: pleDesc)
+        layout.rawCore = verified.first?.rawCore
+        return layout
     }
 
     public static func loadBucketedLayers(from directory: URL, layout: CaleLoadedLayout) throws(BasaltError) -> CaleLoadedPayload {
+        guard layout.manifest.rawCore == nil, layout.rawCore == nil else { throw invalid(layout.manifestURL.path, "Raw Cale core requires the standalone runtime, not bucket replacements") }
         let rootCan = try canonicalRoot(directory), rootURL = URL(fileURLWithPath: rootCan, isDirectory: true)
         let merged = try loadMergedWeightShards(urls: layout.weightFileURLs, rootCanonical: rootCan)
         var layers: [Int: BucketedRaggedSwitchGLU] = [:], liveMasks: [Int: MLXArray] = [:], sharedDeltas: [Int: MLXArray] = [:], consumed: Set<String> = []
@@ -112,7 +72,7 @@ private extension CaleNativeLoader {
         let dev: dev_t, ino: ino_t, size: Int64, mtimeSec: Int, mtimeNsec: Int
         init(_ st: Darwin.stat) { (dev, ino, size, mtimeSec, mtimeNsec) = (st.st_dev, st.st_ino, st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec) }
     }
-    struct VerifiedShard { let url: URL; let shard: SafetensorsShard; let stamp: FileStamp }
+    struct VerifiedShard { let url: URL; let rawCore: CaleRawCoreLayout?; let stamp: FileStamp }
 
     static func invalid(_ path: String, _ reason: String) -> BasaltError { .modelConfigurationInvalid(path: path, reason: reason) }
     static func corrupt(_ path: String, _ reason: String) -> BasaltError { .weightsCorrupted(path: path, reason: reason) }
@@ -160,18 +120,23 @@ private extension CaleNativeLoader {
         return try readContainedBytes(relativePath: relativePath, rootCanonical: rootCanonical, maxBytes: maxBytes)
     }
 
-    static func withPinnedSafetensors(relativePath: String, rootCanonical: String, load: Bool) throws(BasaltError) -> (info: VerifiedShard, arrays: [String: MLXArray]) {
+    static func withPinnedSafetensors(relativePath: String, rootCanonical: String, load: Bool, manifest: CaleCheckpointManifest? = nil, standalone: CaleLoadedLayout? = nil) throws(BasaltError) -> (info: VerifiedShard, arrays: [String: MLXArray]) {
         let fd = try openContainedDescriptor(relativePath: relativePath, rootCanonical: rootCanonical)
         let before = FileStamp(try fd.stat()), url = URL(fileURLWithPath: rootPrefix(rootCanonical) + relativePath)
-        let shard = try SafetensorsShard(url: url, handle: FileHandle(fileDescriptor: fd.rawValue, closeOnDealloc: false), size: before.size, checkPayload: true)
+        let handle = FileHandle(fileDescriptor: fd.rawValue, closeOnDealloc: false)
+        let shard = try SafetensorsShard(url: url, handle: handle, size: before.size, checkPayload: true)
+        let rawCore = try CaleRawCoreLayout.inspect(manifest: manifest, shard: shard, handle: handle)
         var loaded: [String: MLXArray] = [:]
-        if load {
+        if let standalone {
+            guard let rawCore, rawCore == standalone.rawCore else { throw corrupt(url.path, "Raw Cale maps changed during load") }
+            loaded = try CaleRawWeights.read(shard: shard, handle: handle, layout: standalone, load: load)
+        } else if load {
             do { loaded = try MLX.loadArrays(url: url) }
             catch { fd.close(); throw corrupt(url.path, "failed to load safetensors: \(error.localizedDescription)") }
         }
         let after = FileStamp(try fd.stat()); fd.close()
         guard before == after else { throw corrupt(url.path, "safetensors shard modified during access") }
-        return (VerifiedShard(url: url, shard: shard, stamp: before), loaded)
+        return (VerifiedShard(url: url, rawCore: rawCore, stamp: before), loaded)
     }
 
     static func loadPinnedSafetensors(url: URL, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
@@ -188,6 +153,36 @@ private extension CaleNativeLoader {
             }
         }
         return merged
+    }
+}
+
+extension CaleNativeLoader {
+    package static func inspectRaw3B(at directory: URL) throws(BasaltError) -> CaleRawCoreLayout {
+        try raw3B(at: directory, load: false).layout
+    }
+
+    static func raw3B(at directory: URL, load: Bool) throws(BasaltError) -> (layout: CaleRawCoreLayout, weights: CaleRawWeights) {
+        let root = try canonicalRoot(directory)
+        let layout = try inspectLayout(at: URL(fileURLWithPath: root, isDirectory: true))
+        let topology = layout.manifest.topology
+        guard let raw = layout.rawCore, layout.manifest.rawCore?.supports3B == true, raw.matches3B,
+              layout.format == .coldStandaloneRCMBF16v2, !layout.hasConfigJSON, !layout.pleEnabled,
+              topology.hiddenSize == 2048, topology.numExperts == 256, topology.numHiddenLayers == 36,
+              layout.schedule.matchesRaw3B,
+              layout.manifest.weightFiles.count == 1, let name = layout.manifest.weightFiles.first else {
+            throw invalid(root, "Expected the standalone 36-layer Cale 3B BF16 raw core with its original manifest")
+        }
+        let result = try withPinnedSafetensors(relativePath: name, rootCanonical: root, load: load, manifest: layout.manifest, standalone: layout)
+        return (raw, CaleRawWeights(arrays: result.arrays))
+    }
+
+    static func donorData(at directory: URL) throws(BasaltError) -> Data {
+        let root = try canonicalRoot(directory)
+        let data = try readContainedBytes(relativePath: "tokenizer.json", rootCanonical: root, maxBytes: 32 * 1_048_576).data
+        guard CanonicalManifestDigest.sha256Hex(of: data) == "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e" else {
+            throw invalid(root, "Expected the Qwen4-35B-A3B tokenizer from mlx-community/Qwen4-35B-A3B-4bit at 8f55c017")
+        }
+        return data
     }
 }
 

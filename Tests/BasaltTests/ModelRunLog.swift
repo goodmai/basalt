@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import Synchronization
 import BasaltBench
+import BasaltInference
 @testable import BasaltCore
 
 public struct GPULockGuard: ~Copyable, Sendable {
@@ -53,7 +54,7 @@ final class ModelRunLog: Sendable {
         return (repo, revision)
     }
 
-    init(_ runner: String, modelPath: String, replayID: UUID? = nil, allowNanoExperts: Bool = false) async throws {
+    init(_ runner: String, modelPath: String, replayID: UUID? = nil, allowNanoExperts: Bool = false, caleRaw3B: Bool = false) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         let day = Date().ISO8601Format(.iso8601.year().month().day())
@@ -65,6 +66,12 @@ final class ModelRunLog: Sendable {
         let revision: String
         (model, revision) = Self.replayIdentity(for: snapshot, id: replayID)
         record("start", "commit \(Self.output("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"])) revision \(revision) machine \(SystemProfiler.detectChipModel()) \(ProcessInfo.processInfo.physicalMemory >> 30) GB pid \(getpid())")
+        if caleRaw3B {
+            let raw = try CaleNativeLoader.inspectRaw3B(at: snapshot)
+            record("inspect", "Cale 3B 3a3acaf3 BF16 \(raw.layers.count) layers and \(raw.compactToOriginal.count) tokens")
+            try acquireGPU()
+            return
+        }
         let report = await ModelInspector().inspect(
             modelIdOrPath: snapshot.path, verifyingWith: nil, allowNanoExperts: allowNanoExperts
         )
