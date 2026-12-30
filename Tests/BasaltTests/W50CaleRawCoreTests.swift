@@ -288,3 +288,78 @@ struct W50CaleRawCoreTests {
         return (experts, sum.asType(x.dtype).asType(.float32))
     }
 }
+
+extension W50CaleRawCoreTests {
+    @Test(arguments: [1, 7])
+    func rawAttentionRoundingOnCPU(steps: Int) throws {
+        try Device.withDefaultDevice(.cpu) {
+            let directory = try W49CaleFixture.makeTempDir(tag: "raw-rounding")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            _ = try RawCoreFixture.make(in: directory)
+            let model = try Qwen4ExpModel.loadCale(from: directory).model
+            model.train(false)
+            let linear = try #require(model.model.layers.first?.linearAttn)
+            let full = try #require(model.model.layers.last?.selfAttn)
+            try verifyRawConvolution(linear, steps: steps)
+            try verifyRawFullAttention(full, rotary: model.model.rotaryEmb, steps: steps)
+        }
+    }
+
+    private func verifyRawConvolution(_ linear: Qwen4GatedDeltaNet, steps: Int) throws {
+        let prior = linear.convKernelSize - 1
+        let input = W49CaleFixture.deterministicMatrix(
+            rows: steps + prior, cols: linear.convDim, scale: 1.7, seed: 201, dtype: .bfloat16
+        ).expandedDimensions(axis: 0)
+        let actual = linear.computeConvAndQKV(
+            qkv: input[0..., prior..., 0...], convState: input[0..., ..<prior, 0...],
+            batch: 1, seqLen: steps, dtype: .bfloat16
+        )
+        let kernel = linear.conv1d.weight.squeezed(axis: 2).T.asType(.float32)
+        let raw = steps == 1
+            ? (input.asType(.float32) * kernel).sum(axis: 1, keepDims: true)
+            : linear.conv1d(input).asType(.float32)
+        let parts = MLX.split(silu(raw).asType(.bfloat16), indices: [linear.keyDim, 2 * linear.keyDim], axis: -1)
+        func unit(_ part: MLXArray) -> MLXArray {
+            let f = part.reshaped(1, steps, linear.numKHeads, linear.headKDim).asType(.float32)
+            return (f * rsqrt((f * f).sum(axis: -1, keepDims: true) + 1e-6)).asType(.bfloat16)
+        }
+        let query = unit(parts[0]) * (1 / Float(linear.headKDim).squareRoot())
+        try withError { eval(actual.q, actual.k, actual.v, actual.nextState) }
+        #expect(actual.q.dtype == .bfloat16)
+        #expect(actual.q.asArray(Float.self) == query.asArray(Float.self))
+        #expect(actual.k.asArray(Float.self) == unit(parts[1]).asArray(Float.self))
+        #expect(actual.v.asArray(Float.self) == parts[2].asArray(Float.self))
+        #expect(actual.nextState.asArray(Float.self) == input[0..., steps..., 0...].asArray(Float.self))
+    }
+
+    private func verifyRawFullAttention(_ full: Qwen4Attention, rotary: Qwen4RotaryEmbedding, steps: Int) throws {
+        let x = W49CaleFixture.deterministicMatrix(
+            rows: steps, cols: 64, scale: 2.3, seed: 313, dtype: .bfloat16
+        ).expandedDimensions(axis: 0)
+        let positions = MLXArray(23 ..< 23 + steps).asType(.int32).reshaped(1, steps)
+        let phase = rotary.cosSin(positions: positions, dtype: .float32)
+        let width = full.headDim
+        let (q, gate) = full.qProj(x).reshaped(1, steps, full.numHeads, 2 * width).split(axis: -1)
+        let k = full.kProj(x).reshaped(1, steps, full.numKVHeads, width)
+        let v = full.vProj(x).reshaped(1, steps, full.numKVHeads, width).swappedAxes(1, 2)
+        func rotate(_ input: MLXArray) -> MLXArray {
+            let heads = input.swappedAxes(1, 2)
+            let prefix = heads[.ellipsis, ..<rotary.rotaryDim].asType(.float32)
+            let rotated = prefix * phase.cos + Qwen4RotaryEmbedding.rotateHalf(prefix) * phase.sin
+            return concatenated([rotated.asType(.bfloat16), heads[.ellipsis, rotary.rotaryDim...]], axis: -1)
+        }
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: rotate(full.qNorm(q)), keys: rotate(full.kNorm(k)), values: v,
+            scale: full.scale, mask: steps == 1 ? .none : .causal
+        )
+        let gated = attended.swappedAxes(1, 2).asType(.float32) * sigmoid(gate.asType(.float32))
+        let expected = full.oProj(gated.asType(.bfloat16).reshaped(1, steps, full.numHeads * width))
+        let actual = try withError {
+            let result = full(x, cos: phase.cos, sin: phase.sin, cache: nil)
+            eval(result, expected)
+            return result
+        }
+        try #require(actual.shape == expected.shape && actual.dtype == expected.dtype)
+        #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
+    }
+}

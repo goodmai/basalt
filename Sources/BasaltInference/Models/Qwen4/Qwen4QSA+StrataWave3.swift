@@ -169,6 +169,10 @@ extension Qwen4Attention {
         let b = inp.hiddenStates.dim(0)
         let s = inp.hiddenStates.dim(1)
         let out = attended.transposed(0, 2, 1, 3).reshaped(b, s, numHeads * headDim)
+        if indexer == nil, out.dtype == .bfloat16, Device.defaultDevice() == .cpu {
+            let gated = out.asType(.float32) * sigmoid(inp.gate.asType(.float32))
+            return oProj(gated.asType(out.dtype))
+        }
         let gated = training ? (out * sigmoid(inp.gate)) : compiledQwen4MulSigmoid(out, inp.gate)
         return oProj(gated)
     }

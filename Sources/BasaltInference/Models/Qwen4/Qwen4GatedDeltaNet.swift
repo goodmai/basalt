@@ -353,12 +353,27 @@ extension Qwen4GatedDeltaNet {
         let qRaw = parts[0].reshaped(b, s, numKHeads, headKDim)
         let kRaw = parts[1].reshaped(b, s, numKHeads, headKDim)
         let v = parts[2].reshaped(b, s, numVHeads, headVDim)
+        if usesCaleRounding(dtype) {
+            let q = Self.l2Norm(qRaw).asType(dtype) * (1 / Float(headKDim).squareRoot())
+            return (q, Self.l2Norm(kRaw).asType(dtype), v, newConvState)
+        }
         let qScale = pow(Float(headKDim), -0.5)
         let qNorm = Qwen4FusedOps.l2NormScaledGPU(qRaw, scale: qScale, outDType: dtype)
             ?? (Self.l2Norm(qRaw) * qScale).asType(dtype)
         let kNorm = Qwen4FusedOps.l2NormScaledGPU(kRaw, scale: 1.0, outDType: dtype)
             ?? Self.l2Norm(kRaw).asType(dtype)
         return (qNorm, kNorm, v, newConvState)
+    }
+
+    private func usesCaleRounding(_ dtype: DType) -> Bool {
+        dtype == .bfloat16 && inProjZ is CaleFactorizedLinear && Device.defaultDevice() == .cpu
+    }
+
+    private func activatedConv(_ input: MLXArray) -> MLXArray {
+        if usesCaleRounding(input.dtype) {
+            return CaleRawWeights.activateDepthwise(input, weight: conv1d.weight)
+        }
+        return silu(conv1d(input))
     }
 
     private func applyConv(
@@ -369,7 +384,7 @@ extension Qwen4GatedDeltaNet {
     ) -> (out: MLXArray, nextState: MLXArray) {
         let stateLen = max(0, convKernelSize - 1)
         guard stateLen > 0 else {
-            let out = silu(conv1d(qkv))
+            let out = activatedConv(qkv)
             return (out, MLXArray.zeros([batch, 0, convDim], dtype: dtype))
         }
         if !training, qkv.dim(1) == 1, conv1d.bias == nil, conv1d.groups == convDim,
@@ -383,7 +398,7 @@ extension Qwen4GatedDeltaNet {
         let prior = convState ?? MLXArray.zeros([batch, stateLen, convDim], dtype: dtype)
         let combined = concatenated([prior, qkv], axis: 1)
         let nextState = contiguous(combined[0..., (combined.dim(1) - stateLen)..., 0...])
-        let out = silu(conv1d(combined))
+        let out = activatedConv(combined)
         return (out, nextState)
     }
 
