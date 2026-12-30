@@ -193,9 +193,9 @@ private extension MACaQVQHessianRefiner {
             for lv in 0 ..< nVec {
                 let (gVec, gCol0, gCol1) = ((bStart / d) + lv, bStart + lv * d, bStart + (lv + 1) * d)
                 let wVec = wBlk[0..., 0 ..< d]
-                let sub = assignWhitenedForLayout(weight: wVec, scales: curScale, codebook: cbF, spec: spec, gVec: gVec)
-                blockCodes.append(rawCodesFromAssignment(sub, layout: spec.layout))
-                let qVec = reconstructedUnit(assigned: sub, codebook: cbF, layout: spec.layout, rows: rows, cols: d) * curScale.asType(.float32)
+                let sub = assignLDLQVector(weight: wVec, scales: curScale, codebook: cbF, spec: spec, gVec: gVec)
+                blockCodes.append(sub.codes)
+                let qVec = sub.unit * curScale.asType(.float32)
                 let eVec = matmul(wVec - qVec, spec.factor.vecInv[gVec])
                 errVecs.append(eVec)
                 if lv + 1 < nVec { wBlk = wBlk[0..., d...] - matmul(eVec, spec.factor.uF32[gCol0 ..< gCol1, gCol1 ..< bEnd]) }
@@ -209,6 +209,27 @@ private extension MACaQVQHessianRefiner {
         let (rawCodes, scales) = (concatenated(blockCodes, axis: 1), concatenated(groupScales, axis: 1))
         eval(rawCodes, scales)
         return (rawCodes, scales)
+    }
+}
+
+private extension MACaQVQHessianRefiner {
+    private static func assignLDLQVector(
+        weight: MLXArray, scales: MLXArray, codebook: MLXArray, spec: LDLQChunkSpec, gVec: Int
+    ) -> (codes: MLXArray, unit: MLXArray) {
+        if spec.layout == .sign4U8 {
+            let scale = scales.asType(.float32)
+            let normalized = weight / which(abs(scale) .> Float(1e-12), scale, Float(1))
+            if let result = MACaQVectorAssignment.signed4(
+                normalized: normalized, codebook: codebook, diagonal: spec.factor.vecEffDiag[gVec]
+            ) {
+                return result
+            }
+        }
+        let a = assignWhitenedForLayout(weight: weight, scales: scales, codebook: codebook, spec: spec, gVec: gVec)
+        return (
+            rawCodesFromAssignment(a, layout: spec.layout),
+            reconstructedUnit(assigned: a, codebook: codebook, layout: spec.layout, rows: weight.dim(0), cols: weight.dim(1))
+        )
     }
 
     private static func assignWhitenedForLayout(
@@ -225,6 +246,11 @@ private extension MACaQVQHessianRefiner {
         if spec.layout == .residual2x8 {
             let (cb0W, sq0, cb1W, sq1) = resolveResidualWhitened(
                 codebook: codebook, invFactor: invFactor, whitened: spec.whitened, gVec: gVec)
+            if let ids = MACaQVectorAssignment.nearestResidual(
+                weighted: normW, primary: cb0W, primaryPenalty: sq0, secondary: cb1W, secondaryPenalty: sq1
+            ) {
+                return LayoutAssignment(primary: ids.primary, secondary: ids.secondary, negMask: nil, signFactors: nil)
+            }
             var c0 = nearestWhitenedPrecomputed(xW: normW, codebookW: cb0W, sq: sq0)
             var c1 = nearestWhitenedPrecomputed(xW: normW - cb0W.take(c0, axis: 0), codebookW: cb1W, sq: sq1)
             c0 = nearestWhitenedPrecomputed(xW: normW - cb1W.take(c1, axis: 0), codebookW: cb0W, sq: sq0)

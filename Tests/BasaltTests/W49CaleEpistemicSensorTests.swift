@@ -426,9 +426,11 @@ extension W49CaleEpistemicSensorTests {
         CaleEpistemicController().add(to: router.group("/v1"))
         let app = Application(router: router)
 
+        let probe = #"{"layer_index":0,"kept_energy":1.0,"removed_energy":0.2}"#
         let badPayloads = [
             "{not valid json",
-            #"{"probes":[],"probes":[]}"#,
+            #"{"probes":[\#(probe)],"probes":[\#(probe)]}"#,
+            #"{"probes":[{"layer_index":0,"kept_energy":1.0,"removed_energy":0.2,"removed_energy":0.2}]}"#,
             #"{"probes":[]}"#,
             #"{"probes":[{"layer_index":0,"kept_energy":-1.0,"removed_energy":0.2}]}"#,
             #"{"probes":[{"layer_index":0,"kept_energy":1.0,"removed_energy":0.2},{"layer_index":0,"kept_energy":2.0,"removed_energy":0.2}]}"#,
@@ -439,6 +441,14 @@ extension W49CaleEpistemicSensorTests {
         try await app.test(.router) { client in
             var headers = HTTPFields()
             headers[.contentType] = "application/json"
+            try await client.execute(
+                uri: CaleEpistemicController.fullPath,
+                method: .post,
+                headers: headers,
+                body: ByteBuffer(string: #"{"probes":[\#(probe)]}"#)
+            ) { res in
+                #expect(res.status == .ok)
+            }
             for bad in badPayloads {
                 try await client.execute(
                     uri: CaleEpistemicController.fullPath,
