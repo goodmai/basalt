@@ -5,6 +5,28 @@ import BasaltCore
 
 @Suite("Server credential handoff (#1858)")
 struct ServeAccessDiagnosticsTests {
+    @Test("The launcher consumes its credential and preview flags on either side of the target", arguments: [false, true])
+    func launchOptionOrder(targetFirst: Bool) throws {
+        let marker = UUID().uuidString
+        let flags = ["--dry-run", "--skip-probe", "--api-key", marker]
+        let target = ["claude"]
+        let tail = ["--agent-flag", "example"]
+        let options = targetFirst ? target + flags : flags + target
+        let command = try LaunchCommand.parse(options + tail)
+        #expect(command.dryRun)
+        #expect(command.skipProbe)
+        #expect(command.apiKey == marker)
+        #expect(command.agentArguments == tail)
+    }
+
+    @Test("An explicit separator protects colliding agent options")
+    func launchOptionSeparator() throws {
+        let child = ["--model", "agent-model", "-p", "prompt", "--", "more"]
+        let command = try LaunchCommand.parse(["codex", "--model", "basalt-model", "--"] + child)
+        #expect(command.model == "basalt-model")
+        #expect(command.agentArguments == child)
+    }
+
     @Test("The agent preview omits both environment values and opaque forwarded arguments")
     func launcherPreview() {
         let marker = UUID().uuidString

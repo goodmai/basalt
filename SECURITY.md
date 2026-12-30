@@ -91,3 +91,4 @@ Review parser warnings, custom logging wrappers, error descriptions, cross-funct
 - Keep `BASALT_STRICT_AUTH=1` in shared environments and never disable `Origin` checks on browser-reachable local ports.
 - Verify dependency and repository hygiene locally with `./scripts/security_audit.sh`.
 - With `serve --auto-generate-key`, the startup diagnostic names an owner-only temporary file (mode `0600`). Read the value locally and keep it out of logs. Normal shutdown removes the file. After a crash, remove the leftover file. Set `BASALT_API_KEY` for a stable key across restarts. The `launch --dry-run` preview shows environment names and argument counts only.
+- Prefer `BASALT_API_KEY` over a command-line key to avoid shell history. In `basalt launch claude --dry-run --skip-probe -- -p example`, Basalt handles the preview flags and reserves `-p example` for the agent. Keep credentials out of the agent arguments following `--`.

@@ -35,13 +35,17 @@ struct LaunchCommand: AsyncParsableCommand {
     @Flag(name: .customLong("skip-probe"), help: "Skip live TCP + HTTP /health readiness check")
     var skipProbe: Bool = false
 
-    @Argument(parsing: .captureForPassthrough, help: "Additional arguments forwarded to the coding agent")
+    @Argument(parsing: .allUnrecognized, help: "Agent arguments. Start them with -- to pass options that share names with Basalt flags.")
     var passthrough: [String] = []
+
+    var agentArguments: [String] {
+        passthrough.first == "--" ? Array(passthrough.dropFirst()) : passthrough
+    }
 
     func validate() throws {
         guard CodingAgentTarget(rawValue: agent.lowercased()) != nil else {
             let allowed = CodingAgentTarget.allCases.map(\.rawValue).joined(separator: ", ")
-            throw ValidationError("Unknown agent '\(agent)'. Supported targets: \(allowed)")
+            throw ValidationError("Unknown agent. Supported targets: \(allowed)")
         }
         if let port, !(1 ... 65_535).contains(port) {
             throw ValidationError("--port must be in 1...65535, got \(port)")
@@ -83,7 +87,7 @@ struct LaunchCommand: AsyncParsableCommand {
             defaultModel: selectedModel,
             catalogModels: cachedModels
         )
-        let plan = LauncherPlan.build(target: target, endpoint: endpoint, extraArgs: passthrough)
+        let plan = LauncherPlan.build(target: target, endpoint: endpoint, extraArgs: agentArguments)
         let catalogURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".basalt/launchers/\(target.rawValue).json")
         try LauncherPlan.writeProtectedCatalog(plan.catalogJSON, to: catalogURL)
