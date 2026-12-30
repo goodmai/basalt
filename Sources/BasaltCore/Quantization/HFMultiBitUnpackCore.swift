@@ -446,22 +446,20 @@ public enum HFMultiBitConfigParser {
         ).withZeroPointSigned(parseBool(quant["zero_point_signed"] ?? quant["signed_zp"]) ?? false)
     }
 
-    private static func parseCompressedTensors(_ quant: [String: Any], path: String) throws(BasaltError) -> HFMultiBitConfig {
-        let format = (quant["format"] as? String)?.lowercased() ?? "pack-quantized"
-        let weights = extractWeightsConfig(quant)
-        let bits = parseInt(weights?["num_bits"] ?? quant["bits"]) ?? 4
-        try HFMultiBitUnpackCore.validateBits(bits, path: path)
-        let strategy = (weights?["strategy"] as? String)?.lowercased() ?? "group"
-        let rawGroup = parseInt(weights?["group_size"] ?? quant["group_size"]) ?? 128
-        let groupSize = (strategy == "channel" || strategy == "tensor") ? -1 : rawGroup
+    static func parseCompressedTensors(_ quant: [String: Any], path: String) throws(BasaltError) -> HFMultiBitConfig {
+        guard let format = ((quant["format"] ?? "pack-quantized") as? String)?.lowercased(),
+              ["pack-quantized", "int-quantized", "gptq"].contains(format) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Unsupported compressed-tensors format requires per-group decoding; expected an integer layout")
+        }
+        let weights = try compressedWeights(quant, format: format, path: path)
+        try HFMultiBitUnpackCore.validateBits(weights.bits, path: path)
         return HFMultiBitConfig(
             method: .compressedTensors,
-            bits: bits,
-            groupSize: groupSize,
-            symmetric: parseBool(weights?["symmetric"]) ?? true,
-            activationOrder: false,
+            bits: weights.bits,
+            groupSize: weights.strategy == "group" ? weights.groupSize : -1,
+            symmetric: weights.symmetric,
             layout: HFInt4LayoutDescriptor.resolve(method: .compressedTensors, packingFormat: format, ignoredModules: parseIgnored(quant))
-        ).withZeroPointSigned(parseBool(weights?["zero_point_signed"] ?? quant["signed_zp"]) ?? false)
+        ).withZeroPointSigned(weights.signedZeroPoint)
     }
 
     private static func parseAutoRound(_ quant: [String: Any], path: String) throws(BasaltError) -> HFMultiBitConfig {
@@ -478,14 +476,71 @@ public enum HFMultiBitConfigParser {
         ).withZeroPointSigned(parseBool(quant["zero_point_signed"] ?? quant["signed_zp"]) ?? false)
     }
 
-    private static func extractWeightsConfig(_ quant: [String: Any]) -> [String: Any]? {
-        guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
-        for key in groups.keys.sorted() {
-            if let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] {
-                return weights
-            }
+    private static func compressedWeights(
+        _ quant: [String: Any], format: String, path: String
+    ) throws(BasaltError) -> CompressedLayout {
+        let raw = quant["config_groups"] ?? [:]
+        guard let groups = raw as? [String: Any] else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors config_groups")
         }
-        return nil
+        var layout: CompressedLayout?
+        for key in groups.keys.sorted() {
+            guard let group = groups[key] as? [String: Any] else {
+                throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors group")
+            }
+            guard let current = try compressedGroup(group, format: format, quant: quant, path: path) else { continue }
+            guard layout == nil || layout == current else {
+                throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight layouts require per-group decoding")
+            }
+            layout = current
+        }
+        if let layout { return layout }
+        return try compressedLayout([:], quant: quant, path: path)
+    }
+
+    private static func compressedGroup(
+        _ group: [String: Any], format: String, quant: [String: Any], path: String
+    ) throws(BasaltError) -> CompressedLayout? {
+        guard group["config_groups"] == nil,
+              !group.values.contains(where: { ($0 as? [String: Any])?["weights"] != nil }) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid or nested compressed-tensors group requires per-group decoding")
+        }
+        guard let value = group["weights"], !(value is NSNull) else { return nil }
+        guard let weights = value as? [String: Any],
+              ((group["format"] ?? format) as? String)?.lowercased() == format else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors weights or packing format")
+        }
+        return try compressedLayout(weights, quant: quant, path: path)
+    }
+
+    private struct CompressedLayout: Equatable {
+        let bits: Int
+        let strategy: String
+        let groupSize: Int
+        let symmetric: Bool
+        let signedZeroPoint: Bool
+    }
+
+    private static func compressedLayout(
+        _ weights: [String: Any], quant: [String: Any], path: String
+    ) throws(BasaltError) -> CompressedLayout {
+        guard let strategy = ((weights["strategy"] ?? "group") as? String)?.lowercased(),
+              weights["type"] == nil || (weights["type"] as? String)?.lowercased() == "int",
+              ["group", "channel", "tensor"].contains(strategy),
+              weights["block_structure"] == nil || weights["block_structure"] is NSNull else {
+            throw .modelConfigurationInvalid(path: path, reason: "Expected integer compressed-tensors weights without block scaling")
+        }
+        let rawGroup = weights["group_size"] ?? quant["group_size"] ?? 128
+        let group = strategy != "group" && rawGroup is NSNull ? 128 : rawGroup
+        guard let bits = HFExternalQuantParser.parseInt(weights["num_bits"] ?? quant["bits"] ?? 4),
+              let groupSize = HFExternalQuantParser.parseInt(group),
+              let symmetric = HFExternalQuantParser.parseBool(weights["symmetric"] ?? true),
+              let signed = HFExternalQuantParser.parseBool(weights["zero_point_signed"] ?? quant["signed_zp"] ?? false) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Compressed-tensors bit width and group size must be integers and symmetry flags must be booleans")
+        }
+        return CompressedLayout(
+            bits: bits, strategy: strategy, groupSize: groupSize, symmetric: symmetric, signedZeroPoint: signed
+        )
     }
 
     private static func parseIgnored(_ quant: [String: Any]) -> [String] {

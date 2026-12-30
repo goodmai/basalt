@@ -271,6 +271,60 @@ extension HFMultiBitQuantTests {
         #expect(ar3.method == .autoRound && ar3.bits == 3 && ar3.packingAxis == .outputColumns)
     }
 
+    @Test("Mixed Hy4.1-Flash groups cannot be decoded as one integer format", TrainingScratch())
+    func mixedFlashGroups() throws {
+        let dir = try TrainingScratch.make()
+        let fp8: [String: Any] = ["type": "float", "num_bits": 8, "strategy": "block", "block_structure": [128, 128]]
+        let int4: [String: Any] = ["type": "int", "num_bits": 4, "strategy": "group", "group_size": 128]
+        let groups = ["draft_fp8_block_dfly": ["weights": fp8], "linear_fp8": ["weights": fp8], "moe_int4": ["weights": int4]]
+        var quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": groups, "format": "mixed-precision"]
+        let json: [String: Any] = ["model_type": "hy_v4_flash", "quantization_config": quant]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        try data.write(to: dir.appending(component: "config.json"))
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try UniversalSourceReader.detect(at: dir) }
+        quant["format"] = nil
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        quant["config_groups"] = ["a": ["weights": int4], "b": ["weights": fp8]]
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        quant["config_groups"] = ["a": ["weights": int4], "b": ["weights": int4]]
+        let homogeneous = try HFExternalQuantParser.parse(quantizationConfig: quant)
+        #expect(homogeneous?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+    }
+
+    @Test("Both integer parsers reject float-only, nested and incompatible compressed weight layouts")
+    func incompatibleCompressedWeights() throws {
+        let integer: [String: Any] = ["type": "int", "num_bits": 4, "strategy": "group", "group_size": 128]
+        let float: [String: Any] = ["type": "float", "num_bits": 8]
+        let a: [String: Any] = ["weights": integer]
+        var invalid: [[String: Any]] = [
+            ["a": ["weights": float]],
+            ["a": ["weights": integer, "nested": ["weights": float]]],
+            ["a": ["weights": integer, "config_groups": ["nested": ["weights": float]]]],
+            ["a": a, "b": ["weights": integer, "format": "float-quantized"]],
+        ]
+        let changes: [String: Any] = [
+            "num_bits": 8, "strategy": "channel", "group_size": 64, "symmetric": false,
+            "block_structure": [128, 128], "zero_point_signed": true,
+        ]
+        for (key, value) in changes {
+            var other = integer
+            other[key] = value
+            invalid.append(["a": a, "b": ["weights": other]])
+        }
+        for groups in invalid {
+            let quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": groups]
+            #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(quantizationConfig: quant) }
+            #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        }
+        let config: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": ["a": a, "b": a]]
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        var gptq = config
+        gptq["format"] = "gptq"
+        #expect(try HFMultiBitConfigParser.parse(quantizationConfig: gptq)?.layout.packingAxis == .inputRows)
+    }
+
     @Test("Canonical directory export converts INT8 W8A8 compressed-tensors shards cleanly")
     func canonicalInt8DirectoryExport() throws {
         let root = FileManager.default.temporaryDirectory.appending(component: "basalt-1747-mb-\(UUID().uuidString)")
@@ -370,5 +424,77 @@ extension HFMultiBitQuantTests {
             qzeros: MLXArray(zWords, [groups, 1]), config: arCfg, dtype: .float32
         ).asArray(Float.self)
         #expect(awqOut == arOut)
+    }
+}
+
+extension HFMultiBitQuantTests {
+    @Test("Compressed integer metadata cannot truncate, wrap, coerce or silently default invalid fields")
+    func malformedCompressedScalars() throws {
+        let valid: [String: Any] = ["type": "int", "num_bits": 4]
+        let changes: [[String: Any]] = [
+            ["num_bits": 4.5], ["num_bits": "4"], ["num_bits": true], ["num_bits": NSNull()],
+            ["group_size": 128.25], ["group_size": false], ["symmetric": 1],
+            ["zero_point_signed": 0], ["strategy": 1],
+        ]
+        for change in changes {
+            let other = valid.merging(change) { _, value in value }
+            let groups = ["a": ["weights": valid], "b": ["weights": other]]
+            try Self.rejectCompressed(["config_groups": groups])
+        }
+        try Self.rejectCompressed(["bits": 8.5])
+        try Self.rejectCompressed(["group_size": UInt64.max])
+        try Self.rejectCompressed(["signed_zp": 1])
+        try Self.rejectCompressed(["format": 7])
+        try Self.rejectCompressed(["config_groups": ["a": ["weights": valid, "format": 7]]])
+    }
+
+    private static func rejectCompressed(_ fields: [String: Any]) throws {
+        var config = fields
+        config["quant_method"] = "compressed-tensors"
+        let data = try JSONSerialization.data(withJSONObject: ["quantization_config": config])
+        #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(configData: data) }
+    }
+
+    @Test("Absent compressed fields use defaults and per-channel null group size stays valid")
+    func compressedLayoutDefaults() throws {
+        var config: [String: Any] = ["quant_method": "compressed-tensors"]
+        #expect(try HFMultiBitConfigParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        let channel: [String: Any] = ["num_bits": 8.0, "strategy": "channel", "group_size": NSNull()]
+        let omitted: [String: Any] = ["num_bits": 8, "strategy": "CHANNEL"]
+        config["config_groups"] = ["a": ["weights": channel], "b": ["weights": NSNull()], "c": ["weights": omitted]]
+        let mb = try #require(try HFMultiBitConfigParser.parse(quantizationConfig: config))
+        #expect(mb.bits == 8 && mb.groupSize == -1 && mb.symmetric)
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config) == .multiBit(mb))
+    }
+}
+
+extension HFMultiBitQuantTests {
+    @Test("Compressed INT4 export preserves the declared sign of zero points", TrainingScratch(), arguments: [false, true])
+    func compressedZeroPointSign(_ signed: Bool) throws {
+        let src = try TrainingScratch.make()
+        let dst = try TrainingScratch.make()
+        let weights: [String: Any] = [
+            "type": "int", "num_bits": 4, "group_size": 8, "symmetric": false, "zero_point_signed": signed,
+        ]
+        let quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": ["g": ["weights": weights]]]
+        let config: [String: Any] = ["model_type": "qwen3", "quantization_config": quant]
+        try JSONSerialization.data(withJSONObject: config).write(to: src.appending(component: "config.json"))
+        let stem = "model.layers.0.mlp.up_proj"
+        try save(
+            arrays: [
+                "\(stem).weight_packed": MLXArray([UInt32(0x7654_3210)], [1, 1]),
+                "\(stem).weight_scale": MLXArray(Float(0.5)),
+                "\(stem).weight_zero_point": MLXArray(Int32(15)),
+            ],
+            url: src.appending(component: "model.safetensors")
+        )
+        _ = try HFExternalQuantImporter.exportCanonicalDense(from: src, to: dst, dtype: .float32)
+        let arrays = try loadArrays(url: dst.appending(component: "model.safetensors"))
+        let weight = try #require(arrays["\(stem).weight"])
+        #expect(weight.shape == [1, 8])
+        let zero = signed ? -1 : 15
+        #expect(weight.asArray(Float.self) == (0 ..< 8).map { Float($0 - zero) * 0.5 })
     }
 }

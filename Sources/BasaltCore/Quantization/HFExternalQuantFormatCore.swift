@@ -394,10 +394,14 @@ public enum HFExternalQuantParser {
                let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseGPTQ(quant, path: path))
         case "compressed-tensors":
-            let w = extractCompressedWeightsConfig(quant)
-            if (parseInt(w?["num_bits"] ?? quant["bits"]) ?? 4) != 4,
-               let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
-            return .packedInt4(try parseCompressedTensors(quant, path: path))
+            let config = try HFMultiBitConfigParser.parseCompressedTensors(quant, path: path)
+            guard config.bits == 4, !config.zeroPointSigned else { return .multiBit(config) }
+            return .packedInt4(HFPackedInt4Config(
+                method: .compressedTensors,
+                groupSize: config.groupSize,
+                symmetric: config.symmetric,
+                layout: config.layout
+            ))
         case "autoround", "auto-round", "auto_round":
             if (parseInt(quant["bits"]) ?? 4) != 4,
                let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
@@ -462,29 +466,6 @@ public enum HFExternalQuantParser {
         )
     }
 
-    private static func parseCompressedTensors(_ quant: [String: Any], path: String) throws(BasaltError) -> HFPackedInt4Config {
-        let format = (quant["format"] as? String)?.lowercased() ?? "pack-quantized"
-        let weights = extractCompressedWeightsConfig(quant)
-        let bits = parseInt(weights?["num_bits"] ?? quant["bits"]) ?? 4
-        try validateFourBit(bits, method: "compressed-tensors", path: path)
-        let symmetric = parseBool(weights?["symmetric"]) ?? true
-        let strategy = (weights?["strategy"] as? String)?.lowercased() ?? "group"
-        let rawGroup = parseInt(weights?["group_size"] ?? quant["group_size"]) ?? 128
-        let groupSize = (strategy == "channel" || strategy == "tensor") ? -1 : rawGroup
-        return HFPackedInt4Config(
-            method: .compressedTensors,
-            bits: bits,
-            groupSize: groupSize,
-            symmetric: symmetric,
-            activationOrder: false,
-            layout: HFInt4LayoutDescriptor.resolve(
-                method: .compressedTensors,
-                packingFormat: format,
-                ignoredModules: parseIgnoredModules(quant)
-            )
-        )
-    }
-
     private static func parseAutoRound(_ quant: [String: Any], path: String) throws(BasaltError) -> HFPackedInt4Config {
         let bits = parseInt(quant["bits"]) ?? 4
         try validateFourBit(bits, method: "autoround", path: path)
@@ -504,16 +485,6 @@ public enum HFExternalQuantParser {
                 ignoredModules: parseIgnoredModules(quant)
             )
         )
-    }
-
-    private static func extractCompressedWeightsConfig(_ quant: [String: Any]) -> [String: Any]? {
-        guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
-        for key in groups.keys.sorted() {
-            if let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] {
-                return weights
-            }
-        }
-        return nil
     }
 
     private static func validateFourBit(_ bits: Int, method: String, path: String) throws(BasaltError) {
@@ -553,12 +524,12 @@ public enum HFExternalQuantParser {
         return []
     }
 
-    private static func parseInt(_ raw: Any?) -> Int? {
+    static func parseInt(_ raw: Any?) -> Int? {
         guard let n = raw as? NSNumber, case .integer(let v) = JSONNumber(n) else { return nil }
         return v
     }
 
-    private static func parseBool(_ raw: Any?) -> Bool? {
+    static func parseBool(_ raw: Any?) -> Bool? {
         guard let n = raw as? NSNumber, case .boolean(let b) = JSONNumber(n) else { return nil }
         return b
     }
