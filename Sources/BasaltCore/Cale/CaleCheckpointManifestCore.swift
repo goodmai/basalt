@@ -71,7 +71,7 @@ public struct CaleLayerBucketSpec: Sendable, Codable, Equatable {
     public let guFormat, dnFormat: CaleQuantFormat
     public var remap, activeMaskShapes: [[Int]]?
     public var declaredBucketCount, numExperts: Int?
-    public var layerKey: String { (layerIndex >= 0 && layerIndex < 10) ? "L0\(layerIndex)" : "L\(layerIndex)" }
+    public var layerKey: String { CaleRawCoreSpec.layerKey(layerIndex) }
     public init(layerIndex: Int, bucketWidths: [Int], bucketExpertCounts: [Int], guFormat: CaleQuantFormat, dnFormat: CaleQuantFormat, remap: [[Int]]? = nil) { self.layerIndex = layerIndex; self.bucketWidths = bucketWidths; self.bucketExpertCounts = bucketExpertCounts; self.guFormat = guFormat; self.dnFormat = dnFormat; self.remap = remap }
 }
 
@@ -127,6 +127,7 @@ public struct CaleCheckpointManifest: Sendable, Codable, Equatable {
     public let layers: [CaleLayerBucketSpec]
     public var tensorByteOffsets: [String: UInt64]
     public var expectedFileByteSize: UInt64?
+    package var rawCore: CaleRawCoreSpec?
     public init(format: CaleFormatKind, weightFiles: [String], topology: CaleModelTopology, pleEnabled: Bool = false, pleStore: CalePLEStoreSpec? = nil, layers: [CaleLayerBucketSpec] = []) { self.format = format; self.rawFormat = format.rawValue; self.weightFiles = weightFiles; self.topology = topology; self.pleEnabled = pleEnabled; self.pleStore = pleStore; self.layers = layers; self.tensorByteOffsets = [:] }
 }
 
@@ -404,6 +405,9 @@ extension CaleCheckpointManifestCore {
         let topology = CaleModelTopology(numHiddenLayers: numLayers, numExperts: raw.textConfig?.numExperts ?? raw.numExperts, hiddenSize: raw.textConfig?.hiddenSize ?? raw.hiddenSize, layerTypes: raw.textConfig?.layerTypes ?? raw.layerTypes ?? [], keptOrigLayers: kept, dropLayers: drop)
         var manifest = CaleCheckpointManifest(format: format, weightFiles: files, topology: topology, pleEnabled: raw.pleEnabled ?? (pleStore != nil), pleStore: pleStore, layers: layers)
         manifest.rawFormat = rawFormat; manifest.alias = raw.alias; manifest.tensorByteOffsets = raw.tensorByteOffsets ?? [:]; manifest.expectedFileByteSize = raw.expectedFileByteSize
+        if format == .coldStandaloneRCMBF16v2 {
+            manifest.rawCore = try CaleRawCoreSpec.parse(data, topology: topology, kinds: raw.coreKinds, counts: raw.coreLayerParams, bucketed: raw.layers != nil)
+        }
         return (manifest, issues)
     }
     private static func decodeLayers(_ rawLayers: [String: RawManifest.Layer]?, format: CaleFormatKind, issues: inout [CaleManifestValidationIssue]) -> [CaleLayerBucketSpec] {

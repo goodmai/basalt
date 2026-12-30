@@ -19,6 +19,7 @@ struct ModelsCommand: AsyncParsableCommand {
             CacheSubcommand.self,
             CheckSubcommand.self,
             InspectSubcommand.self,
+            CaleGenerateSubcommand.self,
             NanoRouteSubcommand.self,
             ConvertSubcommand.self,
             TrainSubcommand.self,
@@ -461,6 +462,9 @@ struct InspectSubcommand: AsyncParsableCommand {
     @Argument(help: "Model repo ID or local path, e.g. ornith-ai/Ornith-1.5-9B-MLX-4bit")
     var modelId: String
 
+    @Flag(name: .long, help: "Inspect the local Cale 3B BF16 raw core against its standalone schema")
+    var caleRaw = false
+
     @Option(name: .long, help: "Quantization subfolder to inspect, as for `serve --quant` (default: the one serve picks)")
     var quant: String?
 
@@ -471,6 +475,7 @@ struct InspectSubcommand: AsyncParsableCommand {
     var verify: Bool = false
 
     mutating func run() async throws {
+        if caleRaw { return try inspectCaleRaw() }
         let inspector = ModelInspector()
         let report = await inspector.inspect(
             modelIdOrPath: modelId, quant: quant, verifyingWith: verify ? HuggingFaceHub() : nil, allowNanoExperts: true
