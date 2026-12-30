@@ -16,6 +16,55 @@ struct SessionLogRedactionTests {
     ].joined(separator: "\n")
     static let openAIKey = "sk-" + String(repeating: "a1B2", count: 10)
 
+    @Test("The app log and stderr share a redacted entry")
+    func appLogEntry() {
+        let marker = UUID().uuidString
+        let message = "BASALT_API_KEY=\(marker) HF_TOKEN=\(marker)\nAuthorization: Token \(marker)\nCookie: client=\(marker)"
+        let entry = BasaltLogger(module: "test").logEntry(.warn, message, file: "path/Client.swift", line: 42)
+        #expect(entry.contains("[test] Client.swift:42"))
+        #expect(entry.hasSuffix("\n"))
+        #expect(!entry.contains(marker))
+        #expect(entry.contains("[REDACTED:authorization]"))
+        #expect(entry.contains("[REDACTED:auth_parameter]"))
+        #expect(entry.contains("[REDACTED:cookie]"))
+    }
+
+    @Test("API and subscription fields retain JSON structure without retaining credential values")
+    func protectedFields() throws {
+        let marker = UUID().uuidString
+        let fields = ["access_token", "refreshToken", "api_key", "sessionKey", "Cookie", "X-API-Key",
+                      "Authorization", "subscriptionSession", "subscription_token", "auth_session"]
+        var object = fields.reduce(into: [String: String]()) { $0[$1] = "prefix\" \(marker)" }
+        object["sessionCount"] = "2"
+        let data = try JSONEncoder().encode(object)
+        let text = SecretRedactor.redact(String(decoding: data, as: UTF8.self))
+        let result = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
+        #expect(result["sessionCount"] == "2")
+        #expect(fields.allSatisfy { result[$0] == "[REDACTED:auth_field]" })
+        #expect(!text.contains(marker))
+    }
+
+    @Test("Session headers, cookies and key material are scrubbed before writing JSONL")
+    func subscriptionLog() async throws {
+        let dir = SessionLogTests.tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = SessionLogWriter(mode: .full, directory: dir, redacts: true, defaultSession: "test")
+        let marker = String(repeating: "b2e3", count: 16)
+        let prompt = "Cookie: other=1; client=\(marker)\r\nkept\nX-API-Key: \(marker)\nrefresh_token=\(marker)\nAuthorization: Basic \(marker)"
+        let request = GenerationRequest(prompt: prompt)
+        await writer.logRequest(request, id: "r1", origin: .unspecified, modelRequested: nil)
+        var result = SessionLogResult()
+        result.absorb(.text("hf_" + marker + " basalt_" + marker + " __Secure-next-auth.session-token.0=" + marker))
+        await writer.logResponse(request, id: "r1", status: "ok", result: result, queueWait: .zero)
+        await writer.flush()
+        let text = SessionLogTests.rawText(in: dir)
+        #expect(text.contains("kept"))
+        for label in ["cookie", "auth_parameter", "huggingface_token", "basalt_key", "basic_auth"] {
+            #expect(text.contains("[REDACTED:\(label)]"))
+        }
+        #expect(!text.contains(marker))
+    }
+
     @Test("Each secret class is replaced by its label", arguments: [
         ("key: \(pem) done", "[REDACTED:private_key]", "MIIEpAIBAAK"),
         ("use \(openAIKey) now", "[REDACTED:openai_key]", "a1B2a1B2"),

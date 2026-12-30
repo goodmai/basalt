@@ -218,8 +218,7 @@ func sourceHits() throws -> [Hit] {
 
 struct Malformed: Error, CustomStringConvertible {
     let line: Int
-    let text: String
-    var description: String { "\(allowlistPath):\(line): expected `path:symbol: reason`, got `\(text)`" }
+    var description: String { "\(allowlistPath):\(line): expected `path:symbol: reason`" }
 }
 
 func allowed() throws -> [String: Int] {
@@ -230,7 +229,7 @@ func allowed() throws -> [String: Int] {
         guard let pathEnd = row.firstIndex(of: ":"), let symbolEnd = row[row.index(after: pathEnd)...].firstRange(of: ": "),
               !row[row.index(after: pathEnd) ..< symbolEnd.lowerBound].isEmpty,
               !row[symbolEnd.upperBound...].trimmingCharacters(in: .whitespaces).isEmpty
-        else { throw Malformed(line: index + 1, text: String(row)) }
+        else { throw Malformed(line: index + 1) }
         counts[String(row[..<symbolEnd.lowerBound]), default: 0] += 1
     }
     return counts

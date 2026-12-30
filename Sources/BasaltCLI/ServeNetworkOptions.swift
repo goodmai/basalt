@@ -23,7 +23,7 @@ struct ServeNetworkOptions: ParsableArguments {
 
     @Flag(
         name: .customLong("auto-generate-key"),
-        help: "Automatically generate a cryptographically strong API key if none is provided on non-loopback bind (a new key on every start — pass a fixed key for clients that reconnect)"
+        help: "Generate a new key for a non-loopback bind if missing. The startup message gives the path to its owner-only temporary file. Use BASALT_API_KEY for clients that reconnect."
     )
     var autoGenerateKey: Bool = false
 
@@ -116,6 +116,24 @@ struct NetworkSettings: Sendable, Equatable {
     var rateBurst: Int?
     var allowedOrigins: [String]
     var virtualKeys: [VirtualKey]
+    private(set) var generatedKeyFile: URL?
+
+    mutating func resolveKey(
+        autoGenerate: Bool, directory: URL = FileManager.default.temporaryDirectory, report: (String) -> Void
+    ) throws {
+        let access = try ServerConfig.resolveApiKey(host: host, apiKey: apiKey, autoGenerateKeyIfMissing: autoGenerate)
+        if access.generated, let generated = access.key {
+            let file = directory.appendingPathComponent("basalt-serve-\(UUID().uuidString).key")
+            try ServerConfig.writeOwnerOnly(Data(generated.utf8), to: file)
+            generatedKeyFile = file
+            report("Generated API key saved to \(file.path) (0600). Removed on normal shutdown.")
+        }
+        apiKey = access.key
+    }
+
+    func removeGeneratedKey() {
+        if let generatedKeyFile { unlink(generatedKeyFile.path) }
+    }
 
     struct Flags: Sendable, Equatable {
         var port: Int?
@@ -184,7 +202,7 @@ struct NetworkSettings: Sendable, Equatable {
         }
         let budget = entry["max_budget"].flatMap { $0 is NSNull ? nil : $0 }
         if let budget, (budget as? NSNumber).map({ CFGetTypeID($0) == CFBooleanGetTypeID() || !$0.doubleValue.isFinite || $0.doubleValue < 0 }) ?? true {
-            throw ValidationError("virtual_keys[\(id)].max_budget must be a non-negative number of USD, got \(budget)")
+            throw ValidationError("virtual_keys.max_budget must be a non-negative number of USD")
         }
         return VirtualKey(key: key, id: id, maxBudget: (budget as? NSNumber)?.doubleValue)
     }
@@ -221,7 +239,7 @@ struct ConfigSection {
     func value<T>(_ key: String, as _: T.Type) throws -> T? {
         guard let raw = values[key], !(raw is NSNull) else { return nil }
         guard CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID() || T.self == Bool.self, let typed = raw as? T else {
-            throw ValidationError("--config: \"\(keyPrefix)\(key)\" must be \(T.self), got \(raw)")
+            throw ValidationError("--config: \"\(keyPrefix)\(key)\" must be \(T.self), got \(type(of: raw))")
         }
         return typed
     }
@@ -246,21 +264,13 @@ extension ServeCommand {
                 rateLimit: network.rateLimit, rateBurst: network.rateBurst, allowedOrigins: network.allowOrigins),
             configFile: network.configPath
         )
-        let access: (key: String?, generated: Bool)
         do {
-            access = try ServerConfig.resolveApiKey(
-                host: settings.host, apiKey: settings.apiKey, autoGenerateKeyIfMissing: network.autoGenerateKey
-            )
+            try settings.resolveKey(autoGenerate: network.autoGenerateKey, report: log)
         } catch ServerConfigError.missingApiKeyForNonLoopback(let badHost) {
             log("\(red("Security error:")) Refusing to start on non-loopback interface '\(badHost)' without an API key.")
             log("Pass \(bold("--api-key <secret>")) or \(bold("--auto-generate-key")) to enable access.")
             throw ValidationError("Refusing to start on non-loopback interface '\(badHost)' without an API key. Pass --api-key <secret> or --auto-generate-key to protect external access.")
         }
-        if access.generated, let generated = access.key {
-            log("⚠️  Binding to non-loopback address '\(settings.host)' without explicit key.")
-            log("🔑 Auto-generated API key: \(bold(generated))")
-        }
-        settings.apiKey = access.key
         return settings
     }
 }

@@ -4,6 +4,12 @@ public enum SecretRedactor {
     typealias Pattern = (label: String, regex: NSRegularExpression)
 
     static let patterns = compile([
+        ("auth_field", #"(?i)("(?:api[-_]?key|x-api-key|(?:access|refresh|id|auth|oauth|session|subscription)[-_]?token|session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:set-)?cookie|(?:proxy-)?authorization)"\s*:\s*")(?:[^"\\]|\\.)++"#),
+        ("cookie", #"(?i)\b(?:set-)?cookie\h*[:=][^\r\n]+"#),
+        ("auth_parameter", #"(?i)\b(?:\w+_)?(?:api[-_]?key|x-api-key|(?:access|refresh|id|auth|oauth|session|subscription|hf|api|hub)[-_]?token|session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:next-auth|authjs)\.session-token(?:\.\d+)?)\h*[:=]\h*[^&;\s,]+"#),
+        ("basic_auth", #"(?i)\bauthorization\h*:\h*basic\h+[A-Za-z0-9+/=]+"#),
+        ("basalt_key", #"\bbasalt_[0-9a-fA-F]{64}\b"#),
+        ("huggingface_token", #"\bhf_[A-Za-z0-9]{20,}\b"#),
         ("anthropic_key", #"sk-ant-[A-Za-z0-9_\-]{20,}"#),
         ("openai_key", #"sk-[A-Za-z0-9_\-]{20,}"#),
         ("gitlab_token", #"glpat-[A-Za-z0-9_\-]{20,}"#),
@@ -11,6 +17,7 @@ public enum SecretRedactor {
         ("aws_access_key", #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#),
         ("slack_token", #"xox[bpas]-[A-Za-z0-9\-]{10,}"#),
         ("bearer", #"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}"#),
+        ("authorization", #"(?i)\b(?:proxy-)?authorization\h*[:=]\h*(?!\h*\[REDACTED:bearer\])[^\r\n]+"#),
     ])
 
     static func compile(_ patterns: [(String, String)]) -> [Pattern]? {
@@ -32,7 +39,8 @@ public enum SecretRedactor {
         for (label, regex) in patterns {
             let range = NSRange(out.startIndex..., in: out)
             guard regex.firstMatch(in: out, range: range) != nil else { continue }
-            out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "[REDACTED:\(label)]")
+            let prefix = label == "auth_field" ? "$1" : ""
+            out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "\(prefix)[REDACTED:\(label)]")
         }
         return out
     }

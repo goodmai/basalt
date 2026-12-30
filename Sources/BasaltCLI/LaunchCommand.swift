@@ -29,7 +29,7 @@ struct LaunchCommand: AsyncParsableCommand {
     @Option(name: .customLong("probe-timeout"), help: "Readiness probe timeout in seconds (default: 2.0)")
     var probeTimeout: Double = 2.0
 
-    @Flag(name: .customLong("dry-run"), help: "Print the launcher environment and catalog without executing the agent binary")
+    @Flag(name: .customLong("dry-run"), help: "Show the executable, argument count, environment names and catalog path without launching")
     var dryRun: Bool = false
 
     @Flag(name: .customLong("skip-probe"), help: "Skip live TCP + HTTP /health readiness check")
@@ -89,17 +89,20 @@ struct LaunchCommand: AsyncParsableCommand {
         try LauncherPlan.writeProtectedCatalog(plan.catalogJSON, to: catalogURL)
 
         if dryRun {
-            print("Target: \(plan.target.rawValue)")
-            print("Command: \(plan.executable) \(plan.arguments.joined(separator: " "))")
+            print(Self.agentLaunchPreview(plan))
             print("Catalog (0600): \(catalogURL.path)")
-            for (k, v) in plan.environment.sorted(by: { $0.key < $1.key }) {
-                let display = k.contains("KEY") || k.contains("TOKEN") ? "[REDACTED]" : v
-                print("  \(k)=\(display)")
-            }
             return
         }
 
         try runSubprocess(plan)
+    }
+
+    static func agentLaunchPreview(_ plan: LauncherPlan) -> String {
+        """
+        Target: \(plan.target.rawValue)
+        Command: \(plan.executable) (\(plan.arguments.count) arguments)
+        Environment: \(plan.environment.keys.sorted().joined(separator: ", "))
+        """
     }
 
     private func runSubprocess(_ plan: LauncherPlan) throws {
