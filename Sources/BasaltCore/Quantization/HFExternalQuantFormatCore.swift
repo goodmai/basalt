@@ -394,10 +394,10 @@ public enum HFExternalQuantParser {
                let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
             return .packedInt4(try parseGPTQ(quant, path: path))
         case "compressed-tensors":
-            let w = extractCompressedWeightsConfig(quant)
+            let w = try HFMultiBitConfigParser.compressedWeights(quant, path: path)
             if (parseInt(w?["num_bits"] ?? quant["bits"]) ?? 4) != 4,
                let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
-            return .packedInt4(try parseCompressedTensors(quant, path: path))
+            return .packedInt4(try parseCompressedTensors(quant, weights: w, path: path))
         case "autoround", "auto-round", "auto_round":
             if (parseInt(quant["bits"]) ?? 4) != 4,
                let mb = try HFMultiBitConfigParser.parse(quantizationConfig: quant, path: path) { return .multiBit(mb) }
@@ -462,9 +462,10 @@ public enum HFExternalQuantParser {
         )
     }
 
-    private static func parseCompressedTensors(_ quant: [String: Any], path: String) throws(BasaltError) -> HFPackedInt4Config {
+    private static func parseCompressedTensors(
+        _ quant: [String: Any], weights: [String: Any]?, path: String
+    ) throws(BasaltError) -> HFPackedInt4Config {
         let format = (quant["format"] as? String)?.lowercased() ?? "pack-quantized"
-        let weights = extractCompressedWeightsConfig(quant)
         let bits = parseInt(weights?["num_bits"] ?? quant["bits"]) ?? 4
         try validateFourBit(bits, method: "compressed-tensors", path: path)
         let symmetric = parseBool(weights?["symmetric"]) ?? true
@@ -504,16 +505,6 @@ public enum HFExternalQuantParser {
                 ignoredModules: parseIgnoredModules(quant)
             )
         )
-    }
-
-    private static func extractCompressedWeightsConfig(_ quant: [String: Any]) -> [String: Any]? {
-        guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
-        for key in groups.keys.sorted() {
-            if let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] {
-                return weights
-            }
-        }
-        return nil
     }
 
     private static func validateFourBit(_ bits: Int, method: String, path: String) throws(BasaltError) {

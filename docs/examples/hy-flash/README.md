@@ -1,6 +1,6 @@
 # Inspecting Hy4.1-Flash mixed weights
 
-The [Tencent INT4 checkpoint](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) uses several quantization groups. Check both `config.json` and `model.safetensors.index.json` before interpreting a single bit width in a model report.
+The [Tencent INT4 checkpoint](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) uses several quantization groups. The generic compressed-tensors importer stops at `config.json` because one integer layout cannot represent them. Keep the `mixed-precision` marker and all groups intact. Removing a group can cause the remaining decoder to interpret other tensors incorrectly.
 
 | Layer 1 path below `model.layers.1` | Expected interpretation |
 |---|---|
@@ -10,4 +10,4 @@ The [Tencent INT4 checkpoint](https://huggingface.co/tencent/Hy4.1-flash-INT4/tr
 
 The expert axis is shared by each packed tensor and its scale tensor. Preserve it when splitting gate and up rows. The configuration describes individual experts, but the index stores them together. Renaming a stacked tensor to `.weight_packed` still leaves three dimensions for a decoder that expects a matrix.
 
-An intact index alone does not verify packed value order, scale interpretation, activation quantization or generation. Check those separately before attempting a full load.
+The DFly group also contains an FP8 private head and four INT4 logit correction projections. Each of those four projections has `.weight_packed`, `.weight_scale` and `.weight_shape` entries. An intact index alone does not verify packed value order, scale interpretation, activation quantization or generation. Check those separately before attempting a full load.

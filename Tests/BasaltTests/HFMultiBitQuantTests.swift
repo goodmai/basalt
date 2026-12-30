@@ -271,6 +271,28 @@ extension HFMultiBitQuantTests {
         #expect(ar3.method == .autoRound && ar3.bits == 3 && ar3.packingAxis == .outputColumns)
     }
 
+    @Test("Mixed Hy4.1-Flash groups cannot be decoded as one integer format", TrainingScratch())
+    func mixedFlashGroups() throws {
+        let dir = try TrainingScratch.make()
+        let fp8: [String: Any] = ["type": "float", "num_bits": 8, "strategy": "block", "block_structure": [128, 128]]
+        let int4: [String: Any] = ["type": "int", "num_bits": 4, "strategy": "group", "group_size": 128]
+        let groups = ["draft_fp8_block_dfly": ["weights": fp8], "linear_fp8": ["weights": fp8], "moe_int4": ["weights": int4]]
+        var quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": groups, "format": "mixed-precision"]
+        let json: [String: Any] = ["model_type": "hy_v4_flash", "quantization_config": quant]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        try data.write(to: dir.appending(component: "config.json"))
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try UniversalSourceReader.detect(at: dir) }
+        quant["format"] = nil
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        quant["config_groups"] = ["a": ["weights": int4], "b": ["weights": fp8]]
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        quant["config_groups"] = ["a": ["weights": int4], "b": ["weights": int4]]
+        let homogeneous = try HFExternalQuantParser.parse(quantizationConfig: quant)
+        #expect(homogeneous?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+    }
+
     @Test("Canonical directory export converts INT8 W8A8 compressed-tensors shards cleanly")
     func canonicalInt8DirectoryExport() throws {
         let root = FileManager.default.temporaryDirectory.appending(component: "basalt-1747-mb-\(UUID().uuidString)")

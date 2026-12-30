@@ -448,7 +448,7 @@ public enum HFMultiBitConfigParser {
 
     private static func parseCompressedTensors(_ quant: [String: Any], path: String) throws(BasaltError) -> HFMultiBitConfig {
         let format = (quant["format"] as? String)?.lowercased() ?? "pack-quantized"
-        let weights = extractWeightsConfig(quant)
+        let weights = try compressedWeights(quant, path: path)
         let bits = parseInt(weights?["num_bits"] ?? quant["bits"]) ?? 4
         try HFMultiBitUnpackCore.validateBits(bits, path: path)
         let strategy = (weights?["strategy"] as? String)?.lowercased() ?? "group"
@@ -478,14 +478,25 @@ public enum HFMultiBitConfigParser {
         ).withZeroPointSigned(parseBool(quant["zero_point_signed"] ?? quant["signed_zp"]) ?? false)
     }
 
-    private static func extractWeightsConfig(_ quant: [String: Any]) -> [String: Any]? {
+    static func compressedWeights(_ quant: [String: Any], path: String) throws(BasaltError) -> [String: Any]? {
+        let format = (quant["format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard format != "mixed-precision" else {
+            throw .modelConfigurationInvalid(path: path, reason: "Mixed-precision compressed-tensors requires per-group decoding; a single integer layout cannot represent this checkpoint")
+        }
         guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
+        var first: [String: Any]?
         for key in groups.keys.sorted() {
-            if let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] {
-                return weights
+            guard let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] else { continue }
+            if let first {
+                guard parseInt(first["num_bits"]) == parseInt(weights["num_bits"]),
+                      (first["type"] as? String) == (weights["type"] as? String) else {
+                    throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight types or bit widths require per-group decoding")
+                }
+            } else {
+                first = weights
             }
         }
-        return nil
+        return first
     }
 
     private static func parseIgnored(_ quant: [String: Any]) -> [String] {
