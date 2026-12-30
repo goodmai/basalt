@@ -426,3 +426,75 @@ extension HFMultiBitQuantTests {
         #expect(awqOut == arOut)
     }
 }
+
+extension HFMultiBitQuantTests {
+    @Test("Compressed integer metadata cannot truncate, wrap, coerce or silently default invalid fields")
+    func malformedCompressedScalars() throws {
+        let valid: [String: Any] = ["type": "int", "num_bits": 4]
+        let changes: [[String: Any]] = [
+            ["num_bits": 4.5], ["num_bits": "4"], ["num_bits": true], ["num_bits": NSNull()],
+            ["group_size": 128.25], ["group_size": false], ["symmetric": 1],
+            ["zero_point_signed": 0], ["strategy": 1],
+        ]
+        for change in changes {
+            let other = valid.merging(change) { _, value in value }
+            let groups = ["a": ["weights": valid], "b": ["weights": other]]
+            try Self.rejectCompressed(["config_groups": groups])
+        }
+        try Self.rejectCompressed(["bits": 8.5])
+        try Self.rejectCompressed(["group_size": UInt64.max])
+        try Self.rejectCompressed(["signed_zp": 1])
+        try Self.rejectCompressed(["format": 7])
+        try Self.rejectCompressed(["config_groups": ["a": ["weights": valid, "format": 7]]])
+    }
+
+    private static func rejectCompressed(_ fields: [String: Any]) throws {
+        var config = fields
+        config["quant_method"] = "compressed-tensors"
+        let data = try JSONSerialization.data(withJSONObject: ["quantization_config": config])
+        #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(configData: data) }
+        #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(configData: data) }
+    }
+
+    @Test("Absent compressed fields use defaults and per-channel null group size stays valid")
+    func compressedLayoutDefaults() throws {
+        var config: [String: Any] = ["quant_method": "compressed-tensors"]
+        #expect(try HFMultiBitConfigParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        let channel: [String: Any] = ["num_bits": 8.0, "strategy": "channel", "group_size": NSNull()]
+        let omitted: [String: Any] = ["num_bits": 8, "strategy": "CHANNEL"]
+        config["config_groups"] = ["a": ["weights": channel], "b": ["weights": NSNull()], "c": ["weights": omitted]]
+        let mb = try #require(try HFMultiBitConfigParser.parse(quantizationConfig: config))
+        #expect(mb.bits == 8 && mb.groupSize == -1 && mb.symmetric)
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config) == .multiBit(mb))
+    }
+}
+
+extension HFMultiBitQuantTests {
+    @Test("Compressed INT4 export preserves the declared sign of zero points", TrainingScratch(), arguments: [false, true])
+    func compressedZeroPointSign(_ signed: Bool) throws {
+        let src = try TrainingScratch.make()
+        let dst = try TrainingScratch.make()
+        let weights: [String: Any] = [
+            "type": "int", "num_bits": 4, "group_size": 8, "symmetric": false, "zero_point_signed": signed,
+        ]
+        let quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": ["g": ["weights": weights]]]
+        let config: [String: Any] = ["model_type": "qwen3", "quantization_config": quant]
+        try JSONSerialization.data(withJSONObject: config).write(to: src.appending(component: "config.json"))
+        let stem = "model.layers.0.mlp.up_proj"
+        try save(
+            arrays: [
+                "\(stem).weight_packed": MLXArray([UInt32(0x7654_3210)], [1, 1]),
+                "\(stem).weight_scale": MLXArray(Float(0.5)),
+                "\(stem).weight_zero_point": MLXArray(Int32(15)),
+            ],
+            url: src.appending(component: "model.safetensors")
+        )
+        _ = try HFExternalQuantImporter.exportCanonicalDense(from: src, to: dst, dtype: .float32)
+        let arrays = try loadArrays(url: dst.appending(component: "model.safetensors"))
+        let weight = try #require(arrays["\(stem).weight"])
+        #expect(weight.shape == [1, 8])
+        let zero = signed ? -1 : 15
+        #expect(weight.asArray(Float.self) == (0 ..< 8).map { Float($0 - zero) * 0.5 })
+    }
+}
