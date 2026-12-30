@@ -18,6 +18,17 @@ Run the same command with `--cache-mib 0` for the uncached path. One invocation 
 
 For the 3-bit PV-MACaQ checkpoint, the first route reads 27,622,400 bytes. The next route needs 5,524,480 new bytes if the ten prior pairs fit. An MXFP4 pair uses 3,342,336 bytes, so use at least 32 MiB to hold ten pairs. The byte limit covers retained tensor payload. Caller-owned results, metadata, freshly staged misses and filesystem caching add to process or system memory. A single route can stage at most ten distinct misses.
 
+## Checking duplicate IDs and cache reuse
+
+Set `NANO` to the original MXFP4 checkpoint and run both selections in one process:
+
+```sh
+basalt models nano-route "$NANO" --cache-mib 13 \
+  --route 12:0,31,32,511,31 --route 12:511,32,31,0,511
+```
+
+Each result contains five IDs in request order. The first selection reads four distinct pairs (13,369,344 bytes); the second reads zero bytes. With `--cache-mib 0`, both selections read 13,369,344 bytes. These counters measure requested tensor payload, independent of the filesystem cache.
+
 ## Swift API
 
 Use one `NemoChonkExpertStream` value per decoding session in BasaltInference. Select `.decoder(12)` or `.mtp`. Each result contains the expert ID and the original packed slices for w1 followed by w2. MXFP4 uses weight and weight_scale. PV-MACaQ uses weight, scales, biases and pre_scale. A caller must apply the encoding-specific transform before treating them as projections. `clear()` evicts payloads. `close()` also discards the directory index and stops future reads.
