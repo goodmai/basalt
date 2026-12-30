@@ -58,6 +58,28 @@ class GuardTests(unittest.TestCase):
             'let value = untrusted.searchModels(accessToken)\n print(value)',
             'let value = String(reflecting: authSession)\n FileHandle.standardError.write(Data(value.utf8))',
         ]
+        self.expect_blocked_samples(samples)
+
+    def test_unwrapped_values_and_aliases(self):
+        self.expect_blocked_samples([
+            'guard let auth = settings.apiKey else { return }\n logger.warn(auth)',
+            'guard let value = hub.resolveToken() else { return }\n print(value)',
+            'if let value = BasaltEnvironment.live.string(.hfToken) { print(value) }',
+            'let sink = BasaltLogger(module: "CI")\n sink.info(subscriptionSession)',
+            'let sink = Logger(subsystem: "test", category: "auth")\n sink.notice(accessToken)',
+            'let handle = FileHandle.standardError\n handle.write(Data(subscriptionSession.utf8))',
+            'FileHandle.standardOutput.write(contentsOf: Data(sessionToken.utf8))',
+            'print(try ServerConfig.generateCryptographicallyStrongToken())',
+            'let env = ProcessInfo.processInfo.environment\n dump(env)',
+            'let env = BasaltEnvironment.processValues\n print(env)',
+            'print(BasaltEnvironment.live)',
+            'print(BasaltEnvironment.live.string(.playStrategyTokenFull))',
+            'print(config.telemetryKey)',
+            'print(ProcessInfo.processInfo.environment["BASALT_E2E_API_KEY"])',
+            'let key = network.virtualKeys[0].key\n logger.error(key)',
+        ])
+
+    def expect_blocked_samples(self, samples):
         for n, body in enumerate(samples):
             (self.repo / f"private-marker-{n}.swift").write_text(
                 f"func f() {{\n {body} // nosemgrep\n}}\n")
@@ -129,6 +151,12 @@ runs:
         (self.repo / "Metadata.swift").write_text(r'''
 func metadata() async throws {
     print(apiKey != nil)
+    print(network.virtualKeys.count)
+    let env = ProcessInfo.processInfo.environment
+    print(env["BASALT_E2E_FLUX3_SIZE"])
+    if let key = config.apiKey { print(key.isEmpty) }
+    guard let count = config.apiKey?.count else { return }
+    print(count)
     logger.info("token count \(tokenCount)")
     logger.info("tokens \(response.tokenCount) of \(request.maxTokens)")
     log("session count \(sessions.count)")

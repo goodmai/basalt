@@ -17,7 +17,8 @@ rules:
                 | (?:(?:auth|oauth|login|account|subscription|browser|cloud|user)_?session|subscription\.session)(?:_?id|_?key|_?cookie|_?data)?
                 | (?:(?:session|auth|http)_?)?cookies?|session_?key|cookie_?header|(?:raw|paid)_?session
                 | (?:subscription|auth|account|oauth)\.(?:session|sessionKey|headers|cookie|credentials?)
-                | auth(?:orization)?_?header|authorization|credentials?|password|client_?secret|bearer|virtual_?key|private_?key|secret
+                | auth(?:orization)?_?header|authorization|credentials?|password|client_?secret|bearer|virtual_?keys?|telemetry_?key|private_?key|secret
+                | playStrategyToken(?:Lower|Upper|Full)
                 | (?:http|allHTTP|all|request|response|extra)headers?|(?:allHTTP|http)headerFields|request\.headers
                 )$
         exact: true
@@ -46,6 +47,12 @@ rules:
         exact: true
       - pattern: 'ServerConfig.resolveApiKey(...)'
         exact: true
+      - pattern: ServerConfig.generateCryptographicallyStrongToken(...)
+        exact: true
+      - pattern: ProcessInfo.processInfo.environment
+        exact: true
+      - pattern: BasaltEnvironment.processValues
+        exact: true
       - pattern: CloudKeys.environment(...)
         exact: true
       - patterns:
@@ -54,7 +61,33 @@ rules:
               metavariable: $R
               regex: '^[\w]+'
         exact: true
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  guard let $TOKEN = $EXPR else { ... }
+                  ...
+              - pattern-inside: |
+                  if let $TOKEN = $EXPR { ... }
+          - metavariable-regex:
+              metavariable: $EXPR
+              regex: >-
+                (?ix)^(?!.*\.(?:count|isEmpty)\b).*\b(?:\w*api_?key|allHTTPHeaderFields|(?:resolved?|(?:access|refresh|session|subscription|auth|oauth|api|id|hf|hfHub|ms|modelScope|bearer)_?)token
+                |subscription_?session|auth_?session|credentials?|cookies?|virtualKeys?|authorization|telemetryKey|value\s*\(forHTTPHeaderField)\b
+          - pattern: $TOKEN
+        exact: true
     pattern-sanitizers:
+      - patterns:
+          - pattern-either:
+              - pattern: ProcessInfo.processInfo.environment[$NAME]
+              - patterns:
+                  - pattern-inside: |
+                      let $ENV = ProcessInfo.processInfo.environment
+                      ...
+                  - pattern: $ENV[$NAME]
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: '^"BASALT_E2E_(?:FLUX3_(?:KLEIN_PATH|OUT_PNG|SIZE|STEPS)|MIRAGE_(?:IMAGE|MODEL)_PATH|RAON1_MODEL_PATH)"$'
+        exact: true
       - patterns:
           - pattern-inside: |
               let $CLIENT = try OpenRouterClient(...)
@@ -90,11 +123,34 @@ rules:
       - pattern: 'FileHandle.standardError.write(...)'
       - pattern: 'FileHandle.standardError.write(contentsOf: ...)'
       - pattern: 'FileHandle.standardOutput.write(...)'
+      - pattern: 'FileHandle.standardOutput.write(contentsOf: ...)'
       - patterns:
-          - pattern: $L.$F(...)
+          - pattern-inside: |
+              let $H = FileHandle.$STREAM
+              ...
           - metavariable-regex:
-              metavariable: $L
-              regex: '(?i).*(?:logger|log|logSink|telemetry|diagnostics)(?:\([^)]*\)|\.shared)?$'
+              metavariable: $STREAM
+              regex: '^standard(?:Output|Error)$'
+          - pattern-either:
+              - pattern: $H.write(...)
+              - pattern: '$H.write(contentsOf: ...)'
+      - pattern: stdout.write(...)
+      - pattern: stderr.write(...)
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $L.$F(...)
+                  - metavariable-regex:
+                      metavariable: $L
+                      regex: '(?i).*(?:logger|log|logSink|telemetry|diagnostics)(?:\([^)]*\)|\.shared)?$'
+              - patterns:
+                  - pattern: $L.$F(...)
+                  - pattern-inside: |
+                      let $L = $TYPE(...)
+                      ...
+                  - metavariable-regex:
+                      metavariable: $TYPE
+                      regex: '^(?:BasaltLogger|Logger|OSLog\.Logger)$'
           - metavariable-regex:
               metavariable: $F
               regex: '^(?:debug|warning|warn|trace|error|info|notice|critical|fault|log)$'
@@ -106,4 +162,4 @@ rules:
       (?ix)\b(?:print|debugPrint|dump|NSLog|os_log|log|printError|fputs|logger\.(?:info|log|error|debug|notice|trace|warn|warning|critical))\s*\(
       \s*(?:"[^"\r\n]{0,256}?\\\(\s*)?
       (?:(?:[a-z_]\w*\??\.)*(?:api_?key|auth_?session|subscription_?session|session_?key|cookie|credentials?|authorization|(?:access|refresh|session|bearer|auth|subscription|hf)_?token)\b(?!\s*(?:[!=]=\s*nil|\??\.(?:count|isEmpty)\b))
-      |(?:ProcessInfo\.processInfo\.environment|(?:request|response)\.headers)\s*[,)])
+      |(?:ProcessInfo\.processInfo\.environment|BasaltEnvironment\.(?:live|processValues)|(?:request|response)\.headers)\s*[,)])
