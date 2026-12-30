@@ -1,0 +1,115 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+
+public final class AldersonModel: Module, LLMModel, KVCacheDimensionProvider {
+    public static let modelType = AldersonConfiguration.modelType
+    public static let supportedModelTypes = AldersonConfiguration.supportedModelTypes
+
+    public let configuration: AldersonConfiguration
+    public let vocabularySize: Int
+    public let kvHeads: [Int]
+
+    @ModuleInfo(key: "encoder") public var encoder: AldersonEncoder
+    @ModuleInfo(key: "core") public var core: AldersonStateStep
+
+    public init(_ configuration: AldersonConfiguration) {
+        self.configuration = configuration
+        self.vocabularySize = configuration.vocabSize
+        self.kvHeads = Array(repeating: configuration.numAttentionHeads, count: configuration.numUpperLayers + 1)
+        self._encoder.wrappedValue = AldersonEncoder(configuration)
+        self._core.wrappedValue = AldersonStateStep(configuration)
+        super.init()
+        train(false)
+    }
+
+    public convenience init(configurationData data: Data) throws {
+        let decoded = try JSONDecoder.json5().decode(AldersonConfiguration.self, from: data).validated()
+        self.init(decoded)
+    }
+
+    public var loraLayers: [Module] {
+        encoder.upper
+    }
+
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        []
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        let ids = inputs.ndim == 1 ? inputs.expandedDimensions(axis: 0) : inputs
+        let (_, baseLogit) = encoder(inputIds: ids, attentionMask: nil)
+        let stackedLogits = stacked([-baseLogit, baseLogit], axis: -1)
+        return stackedLogits.expandedDimensions(axis: 1)
+    }
+
+    public func encode(
+        inputIds: MLXArray,
+        attentionMask: MLXArray? = nil
+    ) -> (eventEmb: MLXArray, baseLogit: MLXArray) {
+        encoder(inputIds: inputIds, attentionMask: attentionMask)
+    }
+
+    public func stepState(
+        eventEmb: MLXArray,
+        contextFeatures: MLXArray,
+        dtSeconds: MLXArray,
+        statePrev: MLXArray,
+        baseLogit: MLXArray
+    ) -> AldersonStepOutputs {
+        core(
+            eventEmb: eventEmb,
+            contextFeatures: contextFeatures,
+            dtSeconds: dtSeconds,
+            statePrev: statePrev,
+            baseLogit: baseLogit)
+    }
+
+    public func zeroEntityState(batch: Int = 1, dtype: DType = .float32) -> MLXArray {
+        MLXArray.zeros([batch, configuration.stateHeads, configuration.stateHeadDim], dtype: dtype)
+    }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let expected = Dictionary(parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(weights.count)
+        for (rawKey, value) in weights {
+            let key = Self.canonicalParameterKey(rawKey)
+            guard expected[key] != nil else { continue }
+            out[key] = value
+        }
+        return out
+    }
+
+    private static let upstreamKeyPrefixes: [(String, String)] = [
+        ("encoder.head_delta.0.", "encoder.head_delta.fc1."),
+        ("encoder.head_delta.2.", "encoder.head_delta.fc2."),
+        ("core.film.net.0.", "core.film.net.fc1."),
+        ("core.film.net.2.", "core.film.net.fc2."),
+        ("core.pre_event_delta.0.", "core.pre_event_delta.fc1."),
+        ("core.pre_event_delta.3.", "core.pre_event_delta.fc2."),
+        ("core.fuse.0.", "core.fuse.fc1."),
+        ("core.fuse.1.", "core.fuse.norm1."),
+        ("core.fuse.4.", "core.fuse.fc2."),
+        ("core.fuse.5.", "core.fuse.norm2."),
+    ]
+
+    private static func canonicalParameterKey(_ rawKey: String) -> String {
+        if rawKey == "core.onnx::Add_578" { return "core.log_tau_base" }
+        for (src, dst) in upstreamKeyPrefixes where rawKey.hasPrefix(src) {
+            return dst + rawKey.dropFirst(src.count)
+        }
+        return rawKey
+    }
+
+    public static func registerAliases() async {
+        for type in supportedModelTypes {
+            await LLMTypeRegistry.shared.registerModelType(type) { data in
+                try AldersonModel(configurationData: data)
+            }
+        }
+    }
+}

@@ -88,6 +88,13 @@ extension UniversalModelConverter {
         var cfg = MACaQConfig()
         if let blk = request.hadamardBlock { cfg.hadamardBlock = blk }
         if let alpha = request.alpha { cfg.alpha = alpha }
+        if AldersonLoader.isAldersonDirectory(workingSource) {
+            let options = AldersonMACaQOptions(config: cfg, calibrationText: request.calibrationText)
+            let res = try await AldersonMACaQConverter.convertDirectory(
+                source: workingSource, output: outputURL, targetMode: targetMode, options: options
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
+        }
         if DiTBlockQuantizer.isDiTCheckpoint(workingSource) {
             return try DiTBlockQuantizer.convertMACaQDirectory(
                 source: workingSource, output: outputURL,
