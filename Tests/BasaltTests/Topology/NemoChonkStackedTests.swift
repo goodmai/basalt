@@ -73,9 +73,21 @@ struct NemoChonkStackedTests {
             "mtp_config": ["n_layers": 1, "is_moe": true] as [String: Any],
         ]
         try TopologyTestFixtures.writeJSON(
-            ["model_type": "mistral_large5", "text_config": text, "quantization": quant] as [String: Any],
+            ["model_type": "mistral_large5", "text_config": text, "quantization": quant, "quantization_config": quant] as [String: Any],
             to: dir.appending(component: "config.json")
         )
+    }
+
+    private func writeConflictingMTPQuantConfig(in dir: URL) throws {
+        let url = dir.appending(component: "config.json")
+        let data = try Data(contentsOf: url)
+        var root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var quantConfig = try #require(root["quantization_config"] as? [String: Any])
+        quantConfig["language_model.mtp.layers.0.mlp.switch_mlp.w2"] = [
+            "bits": 4, "group_size": 64, "mode": "mxfp4"
+        ] as [String: Any]
+        root["quantization_config"] = quantConfig
+        try TopologyTestFixtures.writeJSON(root, to: url)
     }
 
     @Test(.enabled(if: sparseFiles, "Requires sparse files"))
@@ -84,7 +96,7 @@ struct NemoChonkStackedTests {
         var stream = try NemoChonkExpertStream(directory: dir, cacheBytes: 2 * 3_342_336)
         defer { stream.close() }
         let result = try await stream.select(.decoder(12), ids: [511, 0, 511])
-        #expect(result.map(\.id) == [511, 0, 511])
+        try #require(result.map(\.id) == [511, 0, 511])
         #expect(result[0] == result[2])
         #expect(result[0].tensors.map(\.shape) == [[4096, 384], [4096, 24], [768, 2048], [768, 128]])
         let names = ["w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"]
@@ -97,12 +109,20 @@ struct NemoChonkStackedTests {
         _ = try await stream.select(.decoder(12), ids: [0, 511])
         #expect(stream.bytesRead == 0)
         let mtp = try await stream.select(.mtp, ids: [511])
+        try #require(mtp.map(\.id) == [511])
         #expect(mtp[0].tensors.compactMap(\.data.first) == [51, 61, 71, 81])
         #expect(mtp[0].tensors.compactMap(\.data.last) == [52, 62, 72, 82])
         #expect(stream.bytesRead == 3_342_336)
         _ = try await stream.select(.decoder(12), ids: [0])
         #expect(stream.bytesRead == 3_342_336)
         #expect(stream.residentBytes == 6_684_672)
+        stream.close()
+        try writeConflictingMTPQuantConfig(in: dir)
+        let mismatch = #expect(throws: BasaltError.self) { try NemoChonkExpertSource(directory: dir) }
+        guard case .modelConfigurationInvalid = mismatch else {
+            Issue.record("Expected modelConfigurationInvalid for conflicting quantization_config, got \(String(describing: mismatch))")
+            return
+        }
     }
 
     @Test(.enabled(if: sparseFiles, "Requires sparse files"), arguments: ["mapping", "nonRouted", "axis", "quant", "missing"])
