@@ -73,6 +73,7 @@ extension ModelInspector {
 
 extension ModelInspector {
     struct QuantizationConfig: Sendable, Equatable {
+        var gguf: NativeGGUF?
         var bits: Int?
         var groupSize: Int?
         var mode: String?
@@ -102,6 +103,9 @@ extension ModelInspector {
             applyModuleManifest(json, key: "lirquant_quantization", modeName: "lirquant")
             if let tag = packedLayout?.tag { mode = tag }
             dtype = json["torch_dtype"] as? String
+            if let manifest = json["gguf_quantization"], !(manifest is NSNull) {
+                gguf = NativeGGUF(manifest)
+            }
         }
 
         private mutating func applyQuantizationSection(_ quantization: [String: Any], isLegacy: Bool) {
@@ -163,6 +167,7 @@ extension ModelInspector {
         let description: String
         var mismatch: String? = nil
         var measuredGroups: [Int] = []
+        var nativeGGUFOnly = false
 
         func singleGroupSize(fallback: Int?) -> Int? {
             guard !measuredGroups.isEmpty else { return fallback }
@@ -211,6 +216,9 @@ extension ModelInspector {
         guard let vectorIndex = config.vectorIndex,
             let (measured, groups) = quantizedBits(tensors: tensors, config: config, index: vectorIndex)
         else { return .invalid }
+        if let gguf = config.gguf {
+            return gguf.measure(tensors, alongside: measured, groups: groups, config: config)
+        }
         guard let common = mostCommon(Array(measured.values)) else {
             return unmeasuredBitWidth(dtypes: dtypes, config: config, modelId: modelId)
         }
@@ -330,8 +338,8 @@ extension ModelInspector.Report {
             totalSizeFormatted: formatBytes(scan.totalSizeBytes),
             detectedBitWidth: bitWidth.bits,
             bitWidthDescription: bitWidth.description,
-            quantizationMode: nanoExperts ? "mxfp4" : quantization.mode,
-            groupSize: nanoExperts ? 32 : bitWidth.singleGroupSize(fallback: quantization.groupSize),
+            quantizationMode: nanoExperts ? "mxfp4" : bitWidth.nativeGGUFOnly ? "gguf" : quantization.mode,
+            groupSize: nanoExperts ? 32 : bitWidth.nativeGGUFOnly ? nil : bitWidth.singleGroupSize(fallback: quantization.groupSize),
             tensorDtype: primaryDtype.isEmpty ? (quantization.dtype ?? "unknown") : primaryDtype,
             shardFiles: scan.shards,
             errors: errors,

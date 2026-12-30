@@ -56,6 +56,21 @@ struct W46MACaQIndexInspectionTests {
         #expect(!report(tensors(.sign4U9, words: 3, groups: 1), config, top: "sign4_u9").intact)
     }
 
+    @Test func nativeRowsPreserveFractionalVectorRate() {
+        var mixed = tensors(.sign4U9, words: 4, groups: 1)
+        mixed["head.weight"] = Tensor(dtype: "U8", shape: [1, 110], end: 110)
+        let config: [String: Any] = [
+            "macaq_quantization": ["modules": ["layers.0.q_proj": module(.sign4U9, 3, group: 32)]],
+            "gguf_quantization": ["head": ["type": "q3K"]],
+        ]
+        let result = inspect(mixed, config)
+        #expect(result.intact && result.detectedBitWidth == 3)
+        #expect(result.bitWidthDescription.contains("3.25-bit MACaQ vector indices"))
+        #expect(result.bitWidthDescription.contains("Q3_K"))
+        mixed["model.layers.0.q_proj.codebook"] = nil
+        #expect(!inspect(mixed, config).intact)
+    }
+
     @Test func layoutCannotHideInvalidMetadata() {
         let valid = tensors(.singleU8, words: 192)
         let config = module(.singleU8, 4)
