@@ -307,6 +307,10 @@ extension HYV4FlashConverterPolicyCore {
                 expected["mlp.gate_proj.weight"] = [dfly.intermediateSize, hidden]
                 expected["mlp.up_proj.weight"] = [dfly.intermediateSize, hidden]
                 expected["mlp.down_proj.weight"] = [hidden, dfly.intermediateSize]
+                let blocks = [ceilDiv(dfly.intermediateSize, 128), ceilDiv(hidden, 128)]
+                expected["mlp.gate_proj.weight_scale"] = blocks
+                expected["mlp.up_proj.weight_scale"] = blocks
+                expected["mlp.down_proj.weight_scale"] = blocks.reversed()
             }
             if let shape = expected[parsed.rest] {
                 checkShape(header, expected: shape, violations: &violations)
@@ -333,7 +337,7 @@ extension HYV4FlashConverterPolicyCore {
         let width = draft.logitCorrectionIntermediateSize ?? hidden
         let rank = draft.enableLogitCorrection && draft.logitCorrectionNumSlots > 0 ? draft.logitCorrectionRank : 0
         let confidence = hidden + (draft.confidenceHeadWithLC ? rank : 0)
-        return [
+        var shapes = [
             "confidence_head.proj.weight": [1, confidence],
             "confidence_head.proj.bias": [1],
             "final_norm.weight": [hidden],
@@ -351,6 +355,16 @@ extension HYV4FlashConverterPolicyCore {
             "mtp_fusion.gate1": [hidden],
             "mtp_fusion.gate2": [hidden],
         ]
+        if draft.hasOwnLMHead {
+            shapes["lm_head.weight"] = [config.vocabSize, hidden]
+            shapes["lm_head.weight_scale"] = [ceilDiv(config.vocabSize, 128), ceilDiv(hidden, 128)]
+        }
+        for (key, dims) in shapes where key.hasPrefix("logit_correction.") && dims.count == 2 {
+            shapes[key + "_packed"] = [dims[0], ceilDiv(dims[1], 8)]
+            shapes[key + "_scale"] = [dims[0], ceilDiv(dims[1], 128)]
+            shapes[key + "_shape"] = [2]
+        }
+        return shapes
     }
 }
 

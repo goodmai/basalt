@@ -124,6 +124,34 @@ struct W45HYV4FlashConverterPolicyTests {
         #expect(wrongMoEShape.violations.count == 2)
     }
 
+    @Test("DFly block scales, private head and packed corrections reject incorrect dimensions with consistent byte counts")
+    func auditMixedDFlyHeaders() throws {
+        var config = Self.makeLiveConfig()
+        config.dflyConfig?.hasOwnLMHead = true
+        let prefix = "model.dfly_layers."
+        let correction = prefix + "logit_correction."
+        let tensors = [
+            Self.spec(prefix + "0.mlp.down_proj.weight_scale", "BF16", [24, 72]),
+            Self.spec(prefix + "1.mlp.gate_proj.weight_scale", "BF16", [72, 24]),
+            Self.spec(prefix + "4.mlp.up_proj.weight_scale", "BF16", [72, 24]),
+            Self.spec(prefix + "lm_head.weight", "F8_E4M3", [120832, 3072]),
+            Self.spec(prefix + "lm_head.weight_scale", "BF16", [944, 24]),
+            Self.spec(correction + "down_proj.weight_packed", "I32", [128, 384]),
+            Self.spec(correction + "gate_proj.weight_scale", "BF16", [3072, 48]),
+            Self.spec(correction + "up_proj.weight_shape", "I64", [2]),
+            Self.spec(correction + "out_proj.weight_packed", "I32", [120832, 16]),
+        ]
+        let result = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders(tensors, config: config)
+        try #require(result.passed && result.matchedTensors == tensors.count)
+        for tensor in tensors {
+            var shape = tensor.shape
+            shape[shape.count - 1] += 1
+            let bad = Self.spec(tensor.name, tensor.dtype, shape)
+            let audit = HYV4FlashConverterPolicyCore.auditSafetensorsHeaders([bad], config: config)
+            #expect(!audit.passed && audit.matchedTensors == 0, "\(tensor.name)")
+        }
+    }
+
     @Test("HYV4FlashCheckpointQuant quantizes eligible Linear and SwitchLinear layers while preserving protected modules and finite logits", arguments: quantModes)
     func quantizeModelPreservesProtectedAndFiniteLogits(_ modeCase: QuantModeCase) {
         let cfg = Self.makeTinyModelConfig()
