@@ -9,14 +9,14 @@ public enum CaleNativeLoader: Sendable {
     public static let maxShardBytes: UInt64 = 16 * 1_073_741_824
     static let realFloatDTypes: Set<DType> = [.float16, .bfloat16, .float32]
 
-    public static func isCaleCheckpointDirectory(_ directory: URL) -> Bool {
+    static func recognizedManifest(in directory: URL, entries: [String]? = nil) -> (name: String, data: Data)? {
         guard let rootCan = try? canonicalRoot(directory),
-              let entries = try? listDirectoryEntries(at: rootCan),
+              let entries = entries ?? (try? listDirectoryEntries(at: rootCan)),
               let name = try? discoverManifestFilename(in: entries, path: rootCan),
               let (data, _) = try? readContainedBytes(relativePath: name, rootCanonical: rootCan, maxBytes: CaleCheckpointManifestCore.maxManifestBytes),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let rawFormat = obj["format"] as? String else { return false }
-        return CaleFormatKind.resolve(rawFormat) != nil
+              let rawFormat = obj["format"] as? String, CaleFormatKind.resolve(rawFormat) != nil else { return nil }
+        return (name, data)
     }
 
     public static func inspectLayout(at directory: URL) throws(BasaltError) -> CaleLoadedLayout {

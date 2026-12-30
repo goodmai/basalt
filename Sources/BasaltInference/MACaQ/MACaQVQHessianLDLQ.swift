@@ -228,8 +228,8 @@ private extension MACaQVQHessianLDLQ {
         var (centroids, prevLoss) = (seedWeightedCentroids(flatVecs: flatVecs, omega: omega, targetK: targetK, seed: options.seed), Double.infinity)
         for iter in 0 ..< options.iterations {
             let codesFlat = MACaQVQHessianRefiner.assignHessianWeighted(vectors: vectors, codebook: centroids, hVec: hVec).reshaped(total)
-            let numer = MLXArray.zeros([targetK, d], dtype: .float32).at[codesFlat].add(omega * flatVecs)
-            let denom = MLXArray.zeros([targetK, d], dtype: .float32).at[codesFlat].add(omega)
+            let (numer, denom) = MACaQBucketAccumulation.accumulatePairs(
+                codesFlat: codesFlat, bucketCount: targetK, numerValues: omega * flatVecs, denomValues: omega)
             var nextCB = which(denom .> Float(1e-12), numer / MLX.maximum(denom, Float(1e-12)), centroids)
             if options.layout.isSigned { nextCB = MLX.maximum(nextCB, Float(0)) }
             let revived = iter + 1 < options.iterations
@@ -240,7 +240,7 @@ private extension MACaQVQHessianLDLQ {
             let curLoss = Double(lossArr.item(Float.self))
             if curLoss.isFinite {
                 centroids = revived.0
-                if revived.1 == 0, prevLoss - curLoss <= 1e-6 * Swift.max(prevLoss, 1e-12) { break }
+                if prevLoss.isFinite, revived.1 == 0, prevLoss - curLoss <= 1e-6 * Swift.max(prevLoss, 1e-12) { break }
                 prevLoss = curLoss
             }
         }

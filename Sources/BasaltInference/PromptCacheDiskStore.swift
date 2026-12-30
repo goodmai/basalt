@@ -66,9 +66,12 @@ public struct PromptCacheDiskStore: Sendable {
 extension PromptCacheDiskStore {
     public static func fingerprint(modelDirectory: URL) -> String {
         var fingerprint = PromptCacheFingerprint(version: HealthResponse.version)
-        let files = (try? FileManager.default.contentsOfDirectory(at: modelDirectory, includingPropertiesForKeys: nil)) ?? []
-        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let name = file.lastPathComponent
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: modelDirectory.path)) ?? []
+        if let manifest = CaleNativeLoader.recognizedManifest(in: modelDirectory, entries: names) {
+            fingerprint.addDescription(manifest.name, contents: manifest.data)
+        }
+        for name in names.sorted() {
+            let file = modelDirectory.appending(component: name)
             let resolved = file.resolvingSymlinksInPath()
             switch PromptCacheFingerprint.Input(name: name, pathExtension: file.pathExtension) {
             case .weights:

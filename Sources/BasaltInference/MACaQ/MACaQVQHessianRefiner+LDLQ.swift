@@ -24,12 +24,15 @@ extension MACaQVQHessianRefiner {
         let blockW = resolveLDLQBlockWidth(requested: options.blockCols, groupSize: groupSize, cols: cols, vectorDim: d)
         guard hessian.ndim == 2, hessian.dim(0) == cols, hessian.dim(1) == cols, blockW < cols,
               let factor = computeLDLQFactors(hessian: hessian, cols: cols, vectorDim: d, damp: options.damp) else { return baseline }
-        let chunkRows = max(1, min(rows, options.rowChunkElements / max(1, cols)))
+        let entries = layout == .residual2x8 ? codebook.dim(1) : codebook.dim(0)
+        let whitened = precomputeWhitenedCodebooks(codebook: codebook, vecInv: factor.vecInv, layout: layout)
+        let spec = LDLQChunkSpec(
+            factor: factor, codebook: codebook, whitened: whitened,
+            groupSize: groupSize, blockW: blockW, layout: layout)
+        let chunkRows = options.chunkRows(rows: rows, columns: cols, entries: entries)
         var (codeChunks, scaleChunks) = ([MLXArray](), [MLXArray]())
         for r0 in stride(from: 0, to: rows, by: chunkRows) {
-            let chunk = quantizeLDLQRowChunk(
-                wChunk: wF32[r0 ..< min(rows, r0 + chunkRows)], factor: factor,
-                codebook: codebook, groupSize: groupSize, blockW: blockW, layout: layout)
+            let chunk = quantizeLDLQRowChunk(wChunk: wF32[r0 ..< min(rows, r0 + chunkRows)], spec: spec)
             codeChunks.append(chunk.rawCodes)
             scaleChunks.append(chunk.scales)
         }
@@ -44,6 +47,22 @@ extension MACaQVQHessianRefiner {
         let uF32: MLXArray
         let vecInv: [MLXArray]
         let vecEffDiag: [MLXArray]
+    }
+
+    fileprivate struct WhitenedCodebooks {
+        let primaryW: [MLXArray]
+        let primarySq: [MLXArray]
+        let secondaryW: [MLXArray]?
+        let secondarySq: [MLXArray]?
+    }
+
+    fileprivate struct LDLQChunkSpec {
+        let factor: LDLQFactors
+        let codebook: MLXArray
+        let whitened: WhitenedCodebooks?
+        let groupSize: Int
+        let blockW: Int
+        let layout: MACaQVQLayout
     }
 
     private static func selectBetterRows(
@@ -107,40 +126,84 @@ extension MACaQVQHessianRefiner {
         }
         return (MLXArray(inv.map(Float.init), [w, w]), MLXArray(effDiag, [w]))
     }
+    package static let maxWhitenedPrecomputeFloats = 16_777_216
+
+    package static func shouldPrecomputeWhitenedCodebooks(
+        vectorCount: Int, entries: Int, vectorDim: Int, tables: Int
+    ) -> Bool {
+        guard vectorCount > 0, entries > 0, entries <= 1024, vectorDim > 0, tables > 0,
+              vectorDim < maxWhitenedPrecomputeFloats / entries else { return false }
+        let perTable = entries * (vectorDim + 1)
+        guard perTable > 0, tables <= maxWhitenedPrecomputeFloats / perTable else { return false }
+        return vectorCount <= maxWhitenedPrecomputeFloats / (perTable * tables)
+    }
 }
 
 private extension MACaQVQHessianRefiner {
+    static func precomputeWhitenedCodebooks(
+        codebook: MLXArray, vecInv: [MLXArray], layout: MACaQVQLayout
+    ) -> WhitenedCodebooks? {
+        guard !layout.isSigned, !vecInv.isEmpty else { return nil }
+        let tables = layout == .residual2x8 ? 2 : 1
+        let entries = layout == .residual2x8 ? codebook.dim(1) : codebook.dim(0)
+        guard shouldPrecomputeWhitenedCodebooks(
+            vectorCount: vecInv.count, entries: entries, vectorDim: layout.vectorDim, tables: tables
+        ) else { return nil }
+        let invBatch = stacked(vecInv, axis: 0)
+        if layout == .residual2x8 {
+            let (p0, s0) = buildWhitenedTable(codebook[0].asType(.float32), invBatch: invBatch)
+            let (p1, s1) = buildWhitenedTable(codebook[1].asType(.float32), invBatch: invBatch)
+            return WhitenedCodebooks(primaryW: p0, primarySq: s0, secondaryW: p1, secondarySq: s1)
+        }
+        let (p0, s0) = buildWhitenedTable(codebook.asType(.float32), invBatch: invBatch)
+        return WhitenedCodebooks(primaryW: p0, primarySq: s0, secondaryW: nil, secondarySq: nil)
+    }
+
+    private static func buildWhitenedTable(_ cb: MLXArray, invBatch: MLXArray) -> ([MLXArray], [MLXArray]) {
+        let (count, k) = (invBatch.dim(0), cb.dim(0))
+        let cbW = matmul(cb.expandedDimensions(axis: 0), invBatch)
+        let cbSq = (cbW * cbW).sum(axis: -1).reshaped(count, 1, k)
+        eval(cbW, cbSq)
+        var (ws, sqs) = ([MLXArray](), [MLXArray]())
+        ws.reserveCapacity(count)
+        sqs.reserveCapacity(count)
+        for i in 0 ..< count {
+            ws.append(cbW[i])
+            sqs.append(cbSq[i])
+        }
+        return (ws, sqs)
+    }
+
     static func quantizeLDLQRowChunk(
-        wChunk: MLXArray, factor: LDLQFactors, codebook: MLXArray, groupSize: Int, blockW: Int, layout: MACaQVQLayout
+        wChunk: MLXArray, spec: LDLQChunkSpec
     ) -> (rawCodes: MLXArray, scales: MLXArray) {
-        let (rows, cols, d, cbF) = (wChunk.dim(0), wChunk.dim(1), layout.vectorDim, codebook.asType(.float32))
+        let (rows, cols, d, cbF) = (wChunk.dim(0), wChunk.dim(1), spec.layout.vectorDim, spec.codebook.asType(.float32))
         let limit = Float(Float16.greatestFiniteMagnitude)
+        let evalStride = spec.blockW >= 64 ? 2 : 4
         var (wRem, curScale) = (wChunk, MLXArray.ones([rows, 1], dtype: .bfloat16))
         var (blockCodes, groupScales) = ([MLXArray](), [MLXArray]())
-        for bIdx in 0 ..< (cols / blockW) {
-            let (bStart, bEnd, nVec) = (bIdx * blockW, (bIdx + 1) * blockW, blockW / d)
-            if bStart.isMultiple(of: groupSize) {
-                let grp = wRem[0..., 0 ..< groupSize]
+        for bIdx in 0 ..< (cols / spec.blockW) {
+            let (bStart, bEnd, nVec) = (bIdx * spec.blockW, (bIdx + 1) * spec.blockW, spec.blockW / d)
+            if bStart.isMultiple(of: spec.groupSize) {
+                let grp = wRem[0..., 0 ..< spec.groupSize]
                 curScale = minimum(maximum(sqrt(mean(grp * grp, axis: -1, keepDims: true)), Float(1e-6)), limit).asType(.bfloat16)
                 groupScales.append(curScale)
             }
-            var (wBlk, errVecs) = (wRem[0..., 0 ..< blockW], [MLXArray]())
+            var (wBlk, errVecs) = (wRem[0..., 0 ..< spec.blockW], [MLXArray]())
             for lv in 0 ..< nVec {
                 let (gVec, gCol0, gCol1) = ((bStart / d) + lv, bStart + lv * d, bStart + (lv + 1) * d)
                 let wVec = wBlk[0..., 0 ..< d]
-                let sub = assignWhitenedForLayout(
-                    weight: wVec, scales: curScale, codebook: cbF,
-                    invFactor: factor.vecInv[gVec], hDiag: factor.vecEffDiag[gVec], layout: layout)
-                blockCodes.append(rawCodesFromAssignment(sub, layout: layout))
-                let qVec = reconstructedUnit(assigned: sub, codebook: cbF, layout: layout, rows: rows, cols: d) * curScale.asType(.float32)
-                let eVec = matmul(wVec - qVec, factor.vecInv[gVec])
+                let sub = assignWhitenedForLayout(weight: wVec, scales: curScale, codebook: cbF, spec: spec, gVec: gVec)
+                blockCodes.append(rawCodesFromAssignment(sub, layout: spec.layout))
+                let qVec = reconstructedUnit(assigned: sub, codebook: cbF, layout: spec.layout, rows: rows, cols: d) * curScale.asType(.float32)
+                let eVec = matmul(wVec - qVec, spec.factor.vecInv[gVec])
                 errVecs.append(eVec)
-                if lv + 1 < nVec { wBlk = wBlk[0..., d...] - matmul(eVec, factor.uF32[gCol0 ..< gCol1, gCol1 ..< bEnd]) }
+                if lv + 1 < nVec { wBlk = wBlk[0..., d...] - matmul(eVec, spec.factor.uF32[gCol0 ..< gCol1, gCol1 ..< bEnd]) }
             }
             if bEnd < cols {
                 let errBlk = errVecs.count == 1 ? errVecs[0] : concatenated(errVecs, axis: 1)
-                wRem = wRem[0..., blockW...] - matmul(errBlk, factor.uF32[bStart ..< bEnd, bEnd ..< cols])
-                if (bIdx + 1).isMultiple(of: 4) { eval(wRem) }
+                wRem = wRem[0..., spec.blockW...] - matmul(errBlk, spec.factor.uF32[bStart ..< bEnd, bEnd ..< cols])
+                if (bIdx + 1).isMultiple(of: evalStride) { eval(wRem) }
             }
         }
         let (rawCodes, scales) = (concatenated(blockCodes, axis: 1), concatenated(groupScales, axis: 1))
@@ -149,41 +212,57 @@ private extension MACaQVQHessianRefiner {
     }
 
     private static func assignWhitenedForLayout(
-        weight: MLXArray, scales: MLXArray, codebook: MLXArray,
-        invFactor: MLXArray, hDiag: MLXArray, layout: MACaQVQLayout
+        weight: MLXArray, scales: MLXArray, codebook: MLXArray, spec: LDLQChunkSpec, gVec: Int
     ) -> LayoutAssignment {
-        if layout.isSigned {
-            return assignForLayout(weight: weight, scales: scales, codebook: codebook, hDiag: hDiag, layout: layout)
+        let invFactor = spec.factor.vecInv[gVec]
+        if spec.layout.isSigned {
+            return assignForLayout(
+                weight: weight, scales: scales, codebook: codebook, hDiag: spec.factor.vecEffDiag[gVec], layout: spec.layout)
         }
         let rows = weight.dim(0)
         let sF = scales.asType(.float32)
-        let norm = weight / which(abs(sF) .> Float(1e-12), sF, Float(1))
-        if layout == .residual2x8 {
-            let (cb0, cb1) = (codebook[0].asType(.float32), codebook[1].asType(.float32))
-            let (cb0W, cb1W) = (matmul(cb0, invFactor), matmul(cb1, invFactor))
-            var c0 = nearestWhitened(vectors: norm, codebookW: cb0W, invFactor: invFactor)
-            var c1 = nearestWhitened(vectors: norm - cb0.take(c0, axis: 0), codebookW: cb1W, invFactor: invFactor)
-            c0 = nearestWhitened(vectors: norm - cb1.take(c1, axis: 0), codebookW: cb0W, invFactor: invFactor)
-            c1 = nearestWhitened(vectors: norm - cb0.take(c0, axis: 0), codebookW: cb1W, invFactor: invFactor)
+        let normW = matmul(weight / which(abs(sF) .> Float(1e-12), sF, Float(1)), invFactor)
+        if spec.layout == .residual2x8 {
+            let (cb0W, sq0, cb1W, sq1) = resolveResidualWhitened(
+                codebook: codebook, invFactor: invFactor, whitened: spec.whitened, gVec: gVec)
+            var c0 = nearestWhitenedPrecomputed(xW: normW, codebookW: cb0W, sq: sq0)
+            var c1 = nearestWhitenedPrecomputed(xW: normW - cb0W.take(c0, axis: 0), codebookW: cb1W, sq: sq1)
+            c0 = nearestWhitenedPrecomputed(xW: normW - cb1W.take(c1, axis: 0), codebookW: cb0W, sq: sq0)
+            c1 = nearestWhitenedPrecomputed(xW: normW - cb0W.take(c0, axis: 0), codebookW: cb1W, sq: sq1)
             return LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: c1.reshaped(rows, 1), negMask: nil, signFactors: nil)
         }
-        let cbW = matmul(codebook.asType(.float32), invFactor)
-        let c0 = nearestWhitened(vectors: norm, codebookW: cbW, invFactor: invFactor)
+        let cbW = spec.whitened?.primaryW[gVec] ?? matmul(codebook.asType(.float32), invFactor)
+        let sq = spec.whitened?.primarySq[gVec] ?? (cbW * cbW).sum(axis: -1).reshaped(1, cbW.dim(0))
+        let c0 = nearestWhitenedPrecomputed(xW: normW, codebookW: cbW, sq: sq)
         return LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: nil, negMask: nil, signFactors: nil)
     }
 
-    private static func nearestWhitened(vectors: MLXArray, codebookW: MLXArray, invFactor: MLXArray) -> MLXArray {
-        let (rows, k) = (vectors.dim(0), codebookW.dim(0))
-        let xW = matmul(vectors, invFactor)
+    private static func resolveResidualWhitened(
+        codebook: MLXArray, invFactor: MLXArray, whitened: WhitenedCodebooks?, gVec: Int
+    ) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
+        if let whitened, let cb1W = whitened.secondaryW?[gVec], let sq1 = whitened.secondarySq?[gVec] {
+            return (whitened.primaryW[gVec], whitened.primarySq[gVec], cb1W, sq1)
+        }
+        let cb0W = matmul(codebook[0].asType(.float32), invFactor)
+        let cb1W = matmul(codebook[1].asType(.float32), invFactor)
+        let sq0 = (cb0W * cb0W).sum(axis: -1).reshaped(1, cb0W.dim(0))
+        let sq1 = (cb1W * cb1W).sum(axis: -1).reshaped(1, cb1W.dim(0))
+        return (cb0W, sq0, cb1W, sq1)
+    }
+
+    private static func nearestWhitenedPrecomputed(xW: MLXArray, codebookW: MLXArray, sq: MLXArray) -> MLXArray {
+        if let fast = MACaQVectorAssignment.nearest(weighted: xW, codebook: codebookW, penalty: sq) {
+            return fast
+        }
+        let (rows, k) = (xW.dim(0), codebookW.dim(0))
         if k <= 1024 {
-            let sq = (codebookW * codebookW).sum(axis: -1).reshaped(1, k)
             return argMin(sq - Float(2) * matmul(xW, codebookW.T), axis: -1).asType(.int32)
         }
         var bestS = MLXArray.full([rows], values: MLXArray(Float.infinity), dtype: .float32)
         var bestI = MLXArray.zeros([rows], dtype: .int32)
         for c0 in stride(from: 0, to: k, by: 1024) {
-            let slice = codebookW[c0 ..< min(k, c0 + 1024)]
-            let sc = (slice * slice).sum(axis: -1).reshaped(1, slice.dim(0)) - Float(2) * matmul(xW, slice.T)
+            let c1 = min(k, c0 + 1024)
+            let sc = sq[0..., c0 ..< c1] - Float(2) * matmul(xW, codebookW[c0 ..< c1].T)
             let locI = argMin(sc, axis: -1).asType(.int32)
             let locS = takeAlong(sc, locI.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1)
             let better = locS .< bestS

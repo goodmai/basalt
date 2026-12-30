@@ -7,10 +7,22 @@ package struct MACaQBlockLDLQOptions: Sendable, Equatable {
     package var damp: Float
     package var rowChunkElements: Int
 
-    package init(blockCols: Int = 16, damp: Float = 0.01, rowChunkElements: Int = 2_097_152) {
+    package init(blockCols: Int = 64, damp: Float = 0.01, rowChunkElements: Int = 33_554_432) {
         self.blockCols = blockCols
         self.damp = damp
         self.rowChunkElements = rowChunkElements
+    }
+
+    func chunkRows(rows: Int, columns: Int, entries: Int, topK: Int = 1) -> Int {
+        let scoreBudget = 8_388_608
+        let count = max(1, entries)
+        let candidates = max(1, min(topK, count))
+        let tiles = 1 + (count - 1) / 1024
+        let weightBudget = tiles > 1 ? min(rowChunkElements, 2_097_152) : rowChunkElements
+        let scoreRows = scoreBudget / min(count, 1024)
+        let mergeRows = max(scoreBudget / count, scoreBudget / candidates / tiles)
+        let dequantRows = scoreBudget / candidates / 4
+        return max(1, min(rows, weightBudget / max(1, columns), scoreRows, mergeRows, dequantRows))
     }
 }
 
@@ -129,9 +141,9 @@ extension MACaQVQHessianRefiner {
     private static func refitSingleTable(
         targetVecs: MLXArray, codesFlat: MLXArray, scaleVec: MLXArray, hVecBroad: MLXArray, oldCB: MLXArray, clampNonNeg: Bool
     ) -> MLXArray {
-        let (k, d, hs) = (oldCB.dim(0), oldCB.dim(1), hVecBroad * scaleVec)
-        let numer = MLXArray.zeros([k, d], dtype: .float32).at[codesFlat].add(hs * targetVecs)
-        let denom = MLXArray.zeros([k, d], dtype: .float32).at[codesFlat].add(hs * scaleVec)
+        let (k, hs) = (oldCB.dim(0), hVecBroad * scaleVec)
+        let (numer, denom) = MACaQBucketAccumulation.accumulatePairs(
+            codesFlat: codesFlat, bucketCount: k, numerValues: hs * targetVecs, denomValues: hs * scaleVec)
         let oldF = oldCB.asType(.float32)
         var ratio = numer / maximum(denom, Float(1e-12))
         if clampNonNeg { ratio = maximum(ratio, Float(0)) }
@@ -181,7 +193,9 @@ extension MACaQVQHessianRefiner {
         let ctx = FlipContext(
             hFull: hF32, hDiag: hRawDiag, codebook: initial.codebook.asType(.float32),
             layout: layout, groupSize: initial.groupSize, choose: compiled ? compile(choose) : choose)
-        let (chunkRows, unpackedAll) = (max(1, min(rows, 2_097_152 / max(1, cols))), try unpackForFlip(initial))
+        let chunkRows = MACaQBlockLDLQOptions().chunkRows(
+            rows: rows, columns: cols, entries: initial.codebook.dim(-2), topK: topK)
+        let unpackedAll = try unpackForFlip(initial)
         var rawChunks: [MLXArray] = []
         var (totalFlips, maxSweepsRun) = (0, 0)
         for r0 in stride(from: 0, to: rows, by: chunkRows) {
@@ -479,6 +493,13 @@ extension MACaQVQHessianRefiner {
         let cbChunk = min(k, 1024)
         let chunkM = max(1, min(rows, 4_194_304 / max(1, numVecs * cbChunk)))
         let penalty = k <= 1024 ? matmul(hVec, (cbF * cbF).T).expandedDimensions(axis: 0) : nil
+        if k == 256, vectors.dim(-1) == 4, let penalty,
+           let assigned = MACaQVectorAssignment.nearest(
+               weighted: vectors * hVec.expandedDimensions(axis: 0),
+               codebook: cbF,
+               penalty: penalty.squeezed(axis: 0)) {
+            return assigned
+        }
         var outChunks: [MLXArray] = []
         for r0 in stride(from: 0, to: rows, by: chunkM) {
             let r1 = min(rows, r0 + chunkM)

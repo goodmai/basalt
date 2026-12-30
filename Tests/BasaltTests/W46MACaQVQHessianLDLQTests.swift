@@ -227,6 +227,26 @@ extension W46MACaQVQHessianLDLQTests {
 }
 
 extension W46MACaQVQHessianLDLQTests {
+    @Test("Weighted EM must establish a finite loss before checking convergence")
+    func weightedEMReassignsAfterTheFirstUpdate() throws {
+        let values: [Float] = [0, 2, 5, 16]
+        let weight = MLXArray(values.flatMap { Array(repeating: $0, count: 8) }, [1, 32])
+        let diagonal = MLXArray.ones([32], dtype: .float32)
+        let rms = sqrt(Float(285) / 4)
+        func centers(_ iterations: Int) throws -> [Float] {
+            let codebook = try MACaQVQHessianLDLQ.fitWeightedCodebook(
+                weight: weight, hessian: diagonal,
+                options: .init(groupSize: 32, layout: .singleU16, codebookSize: 2, iterations: iterations, seed: 10))
+            return codebook[0..., 0].asType(.float32).asArray(Float.self)
+        }
+        let fixed: [Float] = [7 / 3, 16]
+        for (steps, means) in [(0, [0, 5]), (1, [1, 10.5]), (2, fixed), (12, fixed)] {
+            let expected = MLXArray(means.map { $0 / rms }).asType(.bfloat16).asType(.float32).asArray(Float.self)
+            let actual = try centers(steps)
+            #expect(actual == expected, "Weighted EM after \(steps) updates")
+        }
+    }
+
     @Test("Invalid dimensions, non-finite inputs, indefinite Hessians, and unsupported layouts throw cleanly")
     func invalidInputsAndNonPDHessiansThrow() throws {
         let w = Self.syntheticLayerWeight(rows: 16, cols: 64)

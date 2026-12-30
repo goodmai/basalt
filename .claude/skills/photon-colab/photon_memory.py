@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import fcntl
+import io
 import json
+import math
 import pathlib
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, Sequence, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, get_args
 
-GPUKind = Literal["H100", "A100", "L4", "T4", "CPU"]
+GPUKind = Literal["G4", "H100", "A100", "L4", "T4", "CPU"]
 EntryKind = Literal["checkpoint", "lesson", "incident", "gpu_probe"]
 OptimizerKind = Literal["adamw_8bit", "adamw_bf16", "galore_8bit", "dora_pissa"]
 
@@ -50,7 +54,7 @@ class PHOTONMemoryRecord:
     step: int
     optimizer: OptimizerKind
     summary: str
-    metrics: MultiMetricDict = field(default_factory=dict)
+    metrics: MultiMetricDict = field(default_factory=MultiMetricDict)
     hf_commit: str | None = None
     resume_cmd: str | None = None
     tags: tuple[str, ...] = ()
@@ -79,12 +83,11 @@ class PHOTONMemoryRecord:
 
     @classmethod
     def from_json_dict(cls, raw: dict[str, Any]) -> PHOTONMemoryRecord:
-        metrics_raw = raw.get("metrics")
-        metrics: MultiMetricDict = metrics_raw if isinstance(metrics_raw, dict) else {}
+        metrics: MultiMetricDict = raw["metrics"] if isinstance(raw.get("metrics"), dict) else {}
         tags_raw = raw.get("tags")
         tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, list) else ()
         return cls(
-            ts=str(raw["ts"]),
+            ts=str(raw["ts"] if "ts" in raw else raw["timestamp"]),
             kind=raw["kind"],
             donor=str(raw["donor"]),
             target_repo=str(raw["target_repo"]),
@@ -126,12 +129,22 @@ class JSONLPhotonMemoryStore:
         if not self.path.exists():
             return []
         records: list[PHOTONMemoryRecord] = []
+        skipped = 0
         with self.path.open("r", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
             for raw_line in handle:
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                records.append(PHOTONMemoryRecord.from_json_dict(json.loads(stripped)))
+                try:
+                    raw = json.loads(stripped)
+                    if not isinstance(raw, dict):
+                        raise TypeError
+                    records.append(PHOTONMemoryRecord.from_json_dict(raw))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    skipped += 1
+        if skipped:
+            print(f"Skipped {skipped} incompatible PHOTON memory rows.", file=sys.stderr)
         return records
 
 
@@ -140,16 +153,21 @@ def best_checkpoint(
     *,
     donor: str | None = None,
 ) -> PHOTONMemoryRecord | None:
-    candidates = [
-        r
-        for r in records
-        if r.kind == "checkpoint"
-        and (donor is None or r.donor == donor)
-        and "val_ppl" in r.metrics
-    ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda r: float(r.metrics["val_ppl"]))
+    best = None
+    lowest = math.inf
+    for r in records:
+        if r.kind != "checkpoint" or (donor is not None and r.donor != donor):
+            continue
+        value = r.metrics.get("val_ppl")
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            ppl = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if 0 < ppl < lowest:
+            best, lowest = r, ppl
+    return best
 
 
 def format_summary(
@@ -248,6 +266,23 @@ def run_self_test() -> None:
         assert best is not None and best.step == 2000 and best.gpu == "H100"
         text = format_summary(loaded, donor="Qwen/Qwen3-4B-Instruct-2507")
         assert "val_ppl=42.5" in text and "SVD refresh" in text
+        legacy = r2.to_json_dict()
+        legacy["timestamp"] = legacy.pop("ts")
+        legacy["gpu"] = "G4"
+        with store.path.open("w", encoding="utf-8") as handle:
+            handle.write('{"stage":"P211"}\n\n[]\n{\n')
+            handle.write(json.dumps(legacy) + "\n")
+        store.append(lesson)
+        original = store.path.read_bytes()
+        warnings = io.StringIO()
+        with contextlib.redirect_stderr(warnings):
+            recovered = store.load_all()
+        assert recovered == [dataclasses.replace(r2, gpu="G4"), lesson]
+        assert "Skipped 3" in warnings.getvalue() and store.path.read_bytes() == original
+        for invalid in ("bad", True, None, -1, math.nan, math.inf):
+            bad = r1.to_json_dict()
+            bad["metrics"]["val_ppl"] = invalid
+            assert best_checkpoint([PHOTONMemoryRecord.from_json_dict(bad), r2]) == r2
     print("photon_memory.py self-test: PASS")
 
 
@@ -264,7 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--kind", required=True, choices=["checkpoint", "lesson", "incident", "gpu_probe"])
     p_rec.add_argument("--donor", required=True)
     p_rec.add_argument("--target-repo", required=True)
-    p_rec.add_argument("--gpu", required=True, choices=["H100", "A100", "L4", "T4", "CPU"])
+    p_rec.add_argument("--gpu", required=True, choices=get_args(GPUKind))
     p_rec.add_argument("--levels", type=int, default=1)
     p_rec.add_argument("--chunk-factor", type=int, default=2)
     p_rec.add_argument("--phase", type=int, default=1)
@@ -291,7 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics: MultiMetricDict = json.loads(args.metrics_json)
         tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
         record = PHOTONMemoryRecord(
-            ts=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ts=datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             kind=args.kind,
             donor=args.donor,
             target_repo=args.target_repo,
