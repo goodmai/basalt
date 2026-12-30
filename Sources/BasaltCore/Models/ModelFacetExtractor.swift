@@ -375,7 +375,7 @@ extension ModelFacetExtractor {
         return width
     }
 
-    private static func ggufFormat(_ name: String) -> QuantExtraction? {
+    static func ggufFormat(_ name: String) -> QuantExtraction? {
         guard let type = GGMLType(name: name) else { return nil }
         if type == .mxfp4 {
             return QuantExtraction(quant: "mxfp4", bits: 4, aliases: ["gguf", "mxfp4", "4bit"])
