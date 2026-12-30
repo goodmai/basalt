@@ -20,7 +20,7 @@ For the 3-bit PV-MACaQ checkpoint, the first route reads 27,622,400 bytes. The n
 
 ## Checking duplicate IDs and cache reuse
 
-Set `NANO` to the original MXFP4 checkpoint and run both selections in one process:
+Set `NANO` to the original MXFP4 checkpoint or the stacked `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` directory and run both selections in one process. Use the original layer numbers for both formats. For example, layer 12 maps to MLX block 7. The stacked reader checks all 28 routed blocks and MTP, then reads only the selected slots. It returns the same byte layout, names and shapes as the original MXFP4 reader.
 
 ```sh
 basalt models nano-route "$NANO" --cache-mib 13 \
@@ -42,6 +42,13 @@ When both the full PV3 directory and the original MXFP4 sample are available, th
 ```sh
 BASALT_E2E=1 BASALT_E2E_NANO_STREAM_MODEL_PATH="$NANO" \
   swift test -c release --filter NemoChonkModelTests
+```
+
+To compare stacked reads with the original checkpoint, set `NANO` to the complete original directory and `STACKED` to the MLX directory. This checks slots 0, 31, 32 and 511 in every routed group and MTP, including a duplicate selection and cache hits.
+
+```sh
+BASALT_E2E=1 BASALT_E2E_NANO_STREAM_MODEL_PATH="$NANO" BASALT_E2E_NANO_STACKED_PATH="$STACKED" \
+  swift test --filter NemoChonkModelTests.stackedRoutes
 ```
 
 Use the shared machine reservation and GPU lock protocol before running real-model checks. Timings cover warm slice selection on the host. A reduction in logical bytes does not establish a cold SSD speedup or a change in end-to-end inference throughput.

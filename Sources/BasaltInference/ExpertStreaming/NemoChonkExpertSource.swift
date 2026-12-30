@@ -6,10 +6,20 @@ package struct NemoChonkExpertSource: Sendable {
     private let directory: URL
     private let stamps: [String: StreamingShardStamp]
     private let tensors: [String: TensorDescriptor]
+    private let stacked: NemoChonkStackedExperts?
     let layout: NemoChonkExpertLayout
 
     init(directory: URL, sample: NemoChonkExpertLayout? = nil) throws(BasaltError) {
         let scanned = try StreamingShardStamp.scan(directory: directory)
+        self.directory = directory
+        stamps = scanned.stamps
+        if sample == nil, scanned.topology.config?.modelType == "mistral_large5" {
+            stacked = try NemoChonkStackedExperts(scanned.topology)
+            tensors = [:]
+            layout = .mxFP4
+            return
+        }
+        stacked = nil
         let encoding: NemoChonkExpertLayout
         if let sample {
             encoding = sample
@@ -21,8 +31,6 @@ package struct NemoChonkExpertSource: Sendable {
             if sample != nil { try encoding.validate(item) }
             entries[item.name] = item
         }
-        self.directory = directory
-        stamps = scanned.stamps
         tensors = entries
         layout = encoding
     }
@@ -30,6 +38,7 @@ package struct NemoChonkExpertSource: Sendable {
     private func items(
         layer: NemoChonkExpertStream.Layer, id: Int
     ) throws(BasaltError) -> [TensorDescriptor] {
+        if let stacked { return try stacked.items(group: layer.path, id: id) }
         var result: [TensorDescriptor] = []
         for projection in ["w1", "w2"] {
             let key = "\(layer.path).experts.\(id).\(projection)."

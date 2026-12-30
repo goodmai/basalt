@@ -4,7 +4,7 @@ package enum NemoChonkExpertLayout: String, Sendable {
     case mxFP4
     case pvMACaQ3
 
-    private static let pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    package static let pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
     package static let groups: Set<String> = Set(pattern.enumerated().compactMap { index, element in
         element == "E" ? "layers.\(index - 1)" : nil
     }).union(["mtp_layers.0"])
