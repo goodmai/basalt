@@ -490,24 +490,35 @@ public enum HFMultiBitConfigParser {
         var first: [String: Any]?
         var layout: CompressedLayout?
         for key in groups.keys.sorted() {
-            guard let group = groups[key] as? [String: Any],
-                  group["config_groups"] == nil,
-                  !group.values.contains(where: { ($0 as? [String: Any])?["weights"] != nil }) else {
-                throw .modelConfigurationInvalid(path: path, reason: "Invalid or nested compressed-tensors group requires per-group decoding")
+            guard let group = groups[key] as? [String: Any] else {
+                throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors group")
             }
-            guard let value = group["weights"], !(value is NSNull) else { continue }
-            guard let weights = value as? [String: Any],
-                  ((group["format"] as? String)?.lowercased() ?? format) == format else {
-                throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors weights or packing format")
+            guard let entry = try compressedGroup(group, format: format, quant: quant, path: path) else { continue }
+            if let current = layout {
+                guard current == entry.layout else {
+                    throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight layouts require per-group decoding")
+                }
+            } else {
+                layout = entry.layout
+                first = entry.weights
             }
-            let current = try compressedLayout(weights, quant: quant, path: path)
-            guard layout == nil || layout == current else {
-                throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight layouts require per-group decoding")
-            }
-            layout = current
-            if first == nil { first = weights }
         }
         return first
+    }
+
+    private static func compressedGroup(
+        _ group: [String: Any], format: String, quant: [String: Any], path: String
+    ) throws(BasaltError) -> (weights: [String: Any], layout: CompressedLayout)? {
+        guard group["config_groups"] == nil,
+              !group.values.contains(where: { ($0 as? [String: Any])?["weights"] != nil }) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid or nested compressed-tensors group requires per-group decoding")
+        }
+        guard let value = group["weights"], !(value is NSNull) else { return nil }
+        guard let weights = value as? [String: Any],
+              ((group["format"] as? String)?.lowercased() ?? format) == format else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors weights or packing format")
+        }
+        return (weights, try compressedLayout(weights, quant: quant, path: path))
     }
 
     private struct CompressedLayout: Equatable {
