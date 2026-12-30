@@ -11,6 +11,14 @@ struct NemoChonkStackedTests {
         return (try? dir.resourceValues(forKeys: [.volumeSupportsSparseFilesKey]).volumeSupportsSparseFiles) == true
     }
 
+    private func marker(_ block: String, _ op: String, scale: Bool) -> UInt8? {
+        guard block == "model.layers.7" || block == "mtp.layers.0" else { return nil }
+        var tag: UInt8 = block == "model.layers.7" ? 10 : 50
+        if op == "w2" { tag += 20 }
+        if scale { tag += 10 }
+        return tag
+    }
+
     private func fixture(_ fault: String = "") throws -> URL {
         let dir = try TrainingScratch.make()
         var quant: [String: Any] = [:]
@@ -28,10 +36,7 @@ struct NemoChonkStackedTests {
                     let shape = [512, rows, cols / (scale ? 32 : 8)]
                     header[name] = ["shape": fault == "axis" ? [rows, 512, shape[2]] : shape,
                                     "dtype": scale ? "U8" : "U32", "data_offsets": [cursor, end]] as [String: Any]
-                    if block == "model.layers.7" || block == "mtp.layers.0" {
-                        var tag: UInt8 = block == "model.layers.7" ? 10 : 50
-                        if op == "w2" { tag += 20 }
-                        if scale { tag += 10 }
+                    if let tag = marker(block, op, scale: scale) {
                         markers[cursor] = tag
                         markers[cursor + 511 * stride] = tag + 1
                         markers[end - 1] = tag + 2
