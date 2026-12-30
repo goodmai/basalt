@@ -84,13 +84,23 @@ package struct PrefillAttentionScratch: Sendable, Equatable {
         return capped
     }
 
+    static func tailYieldsBlockedD512(
+        prompt: CachedPrompt,
+        scratch: PrefillAttentionScratch?,
+        promptTokens: Int
+    ) -> Bool {
+        (prompt.tailBudget > 0 || prompt.tailCandidate != nil)
+            && scratch?.stepCap(keys: promptTokens) == nil
+    }
+
     static func allowsBlockedD512(
         options: LaunchOptions,
         prompt: CachedPrompt,
         carriesMedia: Bool,
-        hasProbe: Bool
+        hasProbe: Bool,
+        yieldForTail: Bool = false
     ) -> Bool {
-        guard !carriesMedia, !hasProbe,
+        guard !carriesMedia, !hasProbe, !yieldForTail,
               hasStockKVOptions(options),
               hasStockExecutionOptions(options, prompt: prompt)
         else {

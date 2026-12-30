@@ -73,6 +73,7 @@ public struct GenerationRequest: Codable, Sendable {
     public let tools: [ToolDefinition]?
     public var toolChoice: ToolChoice?
     public var cacheKey: String?
+    package var requiredCaleFence: CaleRequestFence?
     public private(set) var messages: [ChatMessageInput]?
     public var assistantPrefix: String? = nil
     public var topK: Int?

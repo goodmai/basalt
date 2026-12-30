@@ -5,6 +5,7 @@ import Hummingbird
 
 struct XrayTokensController: Sendable {
     let orchestrator: any ModelOrchestrating
+    var caleCartridges: CaleCartridgesControl? = nil
 
     func add(to group: RouterGroup<BasicRequestContext>) {
         group.post("/xray/tokens", use: attributeTokens)
@@ -36,13 +37,13 @@ struct XrayTokensController: Sendable {
         }
     }
 
-    static func chatXrayResponse(
+    func chatXrayResponse(
         chat: [ChatMessageInput],
         maxTokens: Int?,
         temperature: Double?,
         topLogprobs: Int,
         model: String,
-        orchestrator: any ModelOrchestrating
+        fence: CaleRequestFence?
     ) async throws -> Response {
         let clampedMax = min(AttributedTokenTraceRequest.maxGeneratedLimit, max(1, maxTokens ?? 64))
         let temp = Float(temperature ?? 0.0)
@@ -56,7 +57,13 @@ struct XrayTokensController: Sendable {
         )
         do {
             let report = try await orchestrator.research { loaded throws(BasaltError) in
-                try await ResearchCall.lab(loaded).attributeTokens(req)
+                if let fence {
+                    guard let caleCartridges else { throw .modelNotLoaded }
+                    let snapshot = try await caleCartridges.list()
+                    guard !snapshot.isSwapping else { throw .serverBusy(retryAfterSeconds: 1) }
+                    try fence.validate(current: snapshot.kvCacheFenceKey)
+                }
+                return try await ResearchCall.lab(loaded).attributeTokens(req)
             }
             let message = OpenAIController.ChatMessage(
                 role: "assistant",
@@ -86,7 +93,7 @@ struct XrayTokensController: Sendable {
                 choices: [choice],
                 usage: usage
             )
-            return jsonDataResponse(try JSONEncoder().encode(payload))
+            return Self.jsonDataResponse(try JSONEncoder().encode(payload))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/chat/completions")
         }

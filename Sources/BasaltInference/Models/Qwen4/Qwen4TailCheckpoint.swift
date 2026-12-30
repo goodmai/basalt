@@ -112,6 +112,7 @@ struct Qwen4TailCheckpoint {
               matchesSchedule(first: first, prefill: request.prefill, hasPacer: request.hasPacer)
         else { return nil }
         let copy = PromptCache(cache.layers.map { $0.copy() })
+        copy.state = cache.state
         copy.tailStride = cache.tailStride
         copy.tailSchedule = cache.tailSchedule
         return copy
@@ -181,6 +182,14 @@ extension CachedPrompt {
         reuse == nil && blend == nil && sharedAHit == nil && sharedACapture == nil
     }
 
+    func tailReplayEnd(for snapshot: PromptCache) -> Int {
+        let first = min(cuts.min() ?? boundary, boundary)
+        guard cuts.count == 1, first > snapshot.tokenCount, snapshot.tailSchedule == .balanced,
+              snapshot.layers.contains(where: { $0 is NemotronMambaCache })
+        else { return first }
+        return boundary
+    }
+
     @discardableResult
     mutating func resolveTail(prefill: PrefillParameters, enabled: @autoclosure () -> Bool) -> Bool {
         guard tailCandidate != nil || tailBudget > 0 else { return false }
@@ -191,7 +200,7 @@ extension CachedPrompt {
         }
         guard let candidate = tailCandidate else { return false }
         let offset = candidate.tokenCount
-        let first = min(cuts.min() ?? boundary, boundary)
+        let first = tailReplayEnd(for: candidate)
         guard Qwen4TailCheckpoint.matchesSchedule(
             offset: offset,
             stride: candidate.tailStride,
@@ -199,6 +208,7 @@ extension CachedPrompt {
             prefill: prefill,
             schedule: candidate.tailSchedule
         ), candidate.isSnapshot(of: offset) else { return false }
+        if let cut = cuts.first, cut < first { cuts.removeAll() }
         reuse = (candidate, offset)
         return true
     }
@@ -305,8 +315,8 @@ extension MLXInferenceEngine {
             if budget > .zero {
                 cached.tailBudget = budget
             }
-        } else if cached.cuts.count == 1 {
-            let first = min(cached.cuts.min() ?? cached.boundary, cached.boundary)
+        } else if cached.cuts.count == 1, let checkpoint = promptCaches.qwenTail {
+            let first = cached.tailReplayEnd(for: checkpoint.cache)
             let activePacer = options.pacer?.directive().prefillStepSize != nil
             let lookup = HybridTailLookup(
                 namespace: namespace,
@@ -316,7 +326,7 @@ extension MLXInferenceEngine {
                 prefill: options.params.prefill,
                 hasPacer: activePacer
             )
-            cached.tailCandidate = promptCaches.qwenTail?.candidate(
+            cached.tailCandidate = checkpoint.candidate(
                 for: prompt.tokens,
                 request: lookup,
                 first: first

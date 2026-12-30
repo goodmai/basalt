@@ -175,7 +175,7 @@ private extension W49CaleFixture {
     }
 }
 
-private extension W49CaleFixture {
+extension W49CaleFixture {
     static func writeV2RangePLEStore(in dir: URL, shardRows: [Int], rowWidth: Int, groupSize: Int) throws -> MLXArray {
         let totalRows = shardRows.reduce(0, +)
         let dense = deterministicMatrix(rows: totalRows, cols: rowWidth, scale: 0.25, seed: 1816, dtype: .bfloat16)

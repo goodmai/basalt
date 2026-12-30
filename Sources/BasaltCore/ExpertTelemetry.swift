@@ -143,6 +143,7 @@ public struct FrontierTelemetryResponse: Sendable, Codable, Equatable {
     public var stateHealth: RecurrentStateHealthSnapshot?
     public var reasoning: ReasoningTelemetrySnapshot?
     public var reasoningMonitor: ReasoningMonitorTelemetry?
+    public var lastKVRetention: LastKVRetentionTelemetry?
 
     public init(
         loaded: Bool,
@@ -163,6 +164,12 @@ public struct FrontierTelemetryResponse: Sendable, Codable, Equatable {
     public func withReasoningMonitor(_ monitor: ReasoningMonitorTelemetry?) -> FrontierTelemetryResponse {
         var copy = self
         copy.reasoningMonitor = monitor
+        return copy
+    }
+
+    public func withLastKVRetention(_ retention: LastKVRetentionTelemetry?) -> FrontierTelemetryResponse {
+        var copy = self
+        copy.lastKVRetention = retention
         return copy
     }
 }

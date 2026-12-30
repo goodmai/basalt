@@ -48,6 +48,8 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
         [
             "/v1/models/load", "/v1/models/download", "/v1/models/publish",
             "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
+            "/v1/cale/cartridges/swap", "/v1/cale/cartridges/compose", "/v1/cartridges/activate",
+            "/api/v1/cale/cartridges/swap", "/api/v1/cale/cartridges/compose", "/api/v1/cartridges/activate",
             "/v1/models/compose", "/api/v1/models/compose",
             "/v1/containers/pull", "/v1/containers/push",
             "/api/v1/containers/pull", "/api/v1/containers/push",

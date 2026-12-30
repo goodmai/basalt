@@ -100,7 +100,7 @@ package struct Qwen4QSADenseForwardInputs {
 }
 
 extension Qwen4Attention {
-    var qsaSparseGeometry: Qwen4QSASparseGeometry {
+    private func qsaSparseGeometry(_ indexer: Qwen4QSAIndexer) -> Qwen4QSASparseGeometry {
         let idx = indexer.sparseGeometryBase
         return Qwen4QSASparseGeometry(
             numHeads: numHeads,
@@ -114,13 +114,14 @@ extension Qwen4Attention {
     }
 
     func sparseMetalForward(_ inp: Qwen4QSASparseForwardInputs) -> MLXArray? {
+        guard let indexer else { return nil }
         let s = inp.hiddenStates.dim(1)
         let quantMode = inp.cache?.kvQuantMode ?? .fp16
         let totalPositions = inp.pastOffset + s
         let isSparse = totalPositions > indexer.tokenBudget + indexer.compressRatio - 1
         guard isSparse || quantMode != .fp16 else { return nil }
         let qk = indexer.projectQK(inp.hiddenStates, preRotated: inp.preIdxRot)
-        let geom = qsaSparseGeometry
+        let geom = qsaSparseGeometry(indexer)
         guard let selection = indexer.selectSparseMetal(
             qk: qk, cos: inp.cos, sin: inp.sin, pastOffset: inp.pastOffset, geometry: geom, cache: inp.cache
         ) else { return nil }
@@ -141,14 +142,13 @@ extension Qwen4Attention {
 
     func denseAttentionForward(_ inp: Qwen4QSADenseForwardInputs) -> MLXArray {
         let (effKeys, effValues) = inp.cache?.dequantizedKV(outDType: inp.qRot.dtype) ?? (inp.keys, inp.values)
-        let qsaMask = indexer.selectMask(
-            qk: indexer.projectQK(inp.hiddenStates, preRotated: inp.preIdxRot),
-            cos: inp.cos,
-            sin: inp.sin,
-            pastOffset: inp.pastOffset,
-            kvLength: effKeys.dim(2),
-            cache: inp.cache
-        )
+        let qsaMask = indexer.map {
+            $0.selectMask(
+                qk: $0.projectQK(inp.hiddenStates, preRotated: inp.preIdxRot),
+                cos: inp.cos, sin: inp.sin, pastOffset: inp.pastOffset,
+                kvLength: effKeys.dim(2), cache: inp.cache
+            )
+        } ?? (inp.qRot.dim(2) == 1 ? .none : .causal)
         var attended: MLXArray
         if let probe = inp.probe, probe.wantsAttention(layer: inp.layerIdx) {
             attended = Qwen4ForwardProbe.explicitAttention(

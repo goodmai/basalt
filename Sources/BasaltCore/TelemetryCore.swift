@@ -194,6 +194,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var interventions: [String: Int] = [:]
     public private(set) var servingSLO = ServingSLOReducer()
     public private(set) var stateHealth: RecurrentStateHealthSnapshot?
+    public private(set) var lastKVRetention: LastKVRetentionTelemetry?
     public private(set) var reasoning = ThinkingTelemetryReducer()
     public private(set) var reasoningMonitor = ReasoningMonitorTelemetry()
     public private(set) var umaOracle = UMAOracleReducer()
@@ -348,6 +349,7 @@ public struct TelemetryCore: Sendable, Equatable {
         }
         snapshot.controlTokensProcessed = controlTokensProcessed.isEmpty ? nil : controlTokensProcessed
         snapshot.nativeKernelStatus = NativeKernelStatusRegistry.shared.snapshot()
+        snapshot.lastKVRetention = lastKVRetention
         return snapshot
     }
 }
@@ -355,6 +357,13 @@ public struct TelemetryCore: Sendable, Equatable {
 extension TelemetryCore {
     public mutating func recordStateHealth(_ health: RecurrentStateHealthSnapshot) {
         stateHealth = health
+    }
+
+    public mutating func recordLastKVRetention(_ snapshot: LastKVRetentionTelemetrySnapshot) {
+        guard snapshot.isActive else { return }
+        var current = lastKVRetention ?? LastKVRetentionTelemetry()
+        current.record(snapshot)
+        lastKVRetention = current
     }
 
     public mutating func recordReasoning(_ turn: ReasoningTurnRecord) {

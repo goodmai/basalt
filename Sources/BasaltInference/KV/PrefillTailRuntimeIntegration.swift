@@ -246,16 +246,67 @@ extension PrefillTailRuntimeCoordinator {
     }
 }
 
+extension Qwen4TailCheckpoint {
+    var snapshotBytes: ByteCount {
+        guard let recurrent = RecurrentSnapshot(of: cache), recurrent.bytes > .zero else {
+            return bytes
+        }
+        return min(bytes, recurrent.bytes)
+    }
+}
+
 extension PromptCacheTree {
     func prefillTailBudget() -> PrefillTailBudget {
-        let existingTail = qwenTail?.bytes ?? .zero
+        let existingTailBytes = qwenTail?.bytes ?? .zero
+        let existingTailSnapshots = qwenTail?.snapshotBytes ?? .zero
         return PrefillTailBudget.fromByteCounts(
             byteBudget: byteBudget,
-            ordinaryBytes: byteCount.remaining(after: existingTail),
+            ordinaryBytes: byteCount.remaining(after: existingTailBytes),
             sharedABytes: sharedA.byteCount,
             snapshotBudget: snapshotByteBudget,
-            snapshotBytes: snapshotByteCount.remaining(after: existingTail)
+            snapshotBytes: snapshotByteCount.remaining(after: existingTailSnapshots)
         )
+    }
+
+    mutating func storeObservedTail(
+        _ cache: PromptCache,
+        tokens: [Int],
+        identity: PrefillTailSlotIdentity
+    ) {
+        let count = cache.tokenCount
+        guard tailEvictFirst, let stride = cache.tailStride, count > 0, count < tokens.count,
+              cache.isSnapshot(of: count),
+              storedPrefix(of: tokens, in: identity.namespace) == tokens.count
+        else { return }
+        let bytes = cache.byteCount
+        guard bytes > .zero else { return }
+        let prefixTokens = Array(tokens.prefix(count))
+        let candidate = Qwen4TailCheckpoint(
+            identity: identity,
+            tokens: prefixTokens,
+            cache: cache,
+            bytes: bytes
+        )
+        let metadata = PrefillTailSlotMetadata(
+            identity: identity,
+            tokens: prefixTokens,
+            offset: count,
+            stride: stride,
+            bytes: Int(clamping: bytes.rawValue),
+            snapshotBytes: Int(clamping: candidate.snapshotBytes.rawValue)
+        )
+        guard HybridTailCheckpointAdapter.shouldStore(metadata, in: self) else { return }
+        qwenTail = candidate
+    }
+}
+
+extension HybridTailCheckpointAdapter {
+    static func observedSequenceLengths(
+        for text: LMInput.Text,
+        singleRow: Bool,
+        flatMask: MLXArray?
+    ) -> [Int]? {
+        singleRow && flatMask == nil ? nil : text.sequenceLengths
     }
 }
 

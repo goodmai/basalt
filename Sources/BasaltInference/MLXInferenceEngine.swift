@@ -28,6 +28,7 @@ public actor MLXInferenceEngine: InferenceEngine {
     var promptCaches: PromptCacheTree
     private(set) var leases: [Int: PromptCacheLeaseSlot] = [:]
     private(set) var launches: [Int: GenerationLaunch] = [:]
+    var caleSwapSequence: UInt64 = 0
     var pendingTailMisses: Set<Int> = []
     var faults = FaultPlan()
     var experiments = (epoch: ModelEpoch(0), registry: OverlayRegistry())
@@ -87,7 +88,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         }
         var request = Self.withDefaultLogitProbe(request)
         await noteResidencyKeepAliveActivity()
-        try checkAdapter(request.adapter)
+        try checkGenerationSelection(request)
         let guardState = GenerationGuard(
             epoch: modelEpoch, container: container, expectedFence: modelFacts.cacheFence, adapter: request.adapter)
         let (sampledParams, unbudgeted, shaping, exclusion, confidenceProbe) = try await checkedSampling(request)
@@ -324,19 +325,14 @@ extension MLXInferenceEngine {
         let launch = launches.removeValue(forKey: lease)
         settleTailAccess(for: lease, hit: false, epoch: epoch)
         guard epoch == modelEpoch, lease > modelFacts.cacheFence, faults.point != .keep, let launch else { return }
+        let completedLayers = launch.stateLayers ?? launch.cache?.layers
         if let pagedUsage = launch.pagedUsage {
             promptCaches.pagedKV.add(pagedUsage)
         } else {
-            promptCaches.notePaged(launch.stateLayers ?? launch.cache?.layers ?? [])
+            promptCaches.notePaged(completedLayers ?? [])
         }
-        let stateHealth = telemetry != nil ? (launch.stateLayers ?? launch.cache?.layers).map {
-            RecurrentStateInspector.inspect($0, baselineNorms: recurrentBaselineNorms)
-        } : nil
-        if let stateHealth {
-            for layer in stateHealth.layers where layer.frobeniusNorm > 0 && recurrentBaselineNorms[layer.layerIndex] == nil {
-                recurrentBaselineNorms[layer.layerIndex] = layer.frobeniusNorm
-            }
-        }
+        let stateHealth = collectStateHealth(for: completedLayers)
+        let retentionSnap = collectLastKVRetention(for: completedLayers)
         if let shared = launch.sharedAPrefill {
             promptCaches.storeSharedAPrefix(
                 baseNamespace: shared.baseNamespace, fingerprint: shared.fingerprint,
@@ -361,7 +357,7 @@ extension MLXInferenceEngine {
                 let keptTokens = Array(tokens.prefix(cache.tokenCount))
                 promptCaches.store(namespace, tokens: keptTokens, cache: cache, drainSource: true)
                 if let tail = anchors.first(where: { $0.tailStride != nil }) {
-                    promptCaches.storeTail(tail, tokens: keptTokens, identity: tailIdentity(namespace: namespace, epoch: epoch, strideKind: tail.tailSchedule))
+                    promptCaches.storeObservedTail(tail, tokens: keptTokens, identity: tailIdentity(namespace: namespace, epoch: epoch, strideKind: tail.tailSchedule))
                 }
                 if let mtpPrefix = launch.mtpPrefix {
                     mtpPrefixes.removeAll { $0.namespace == namespace }
@@ -370,9 +366,30 @@ extension MLXInferenceEngine {
                 }
             }
         }
-        if let telemetry, let stateHealth, !stateHealth.layers.isEmpty {
-            await telemetry.recordStateHealth(stateHealth)
+        if let telemetry {
+            if let stateHealth, !stateHealth.layers.isEmpty {
+                await telemetry.recordStateHealth(stateHealth)
+            }
+            if let retentionSnap, retentionSnap.isActive {
+                await telemetry.recordLastKVRetention(retentionSnap)
+            }
         }
+    }
+
+    private func collectStateHealth(for layers: [any KVCache]?) -> RecurrentStateHealthSnapshot? {
+        guard telemetry != nil, let layers else { return nil }
+        let health = RecurrentStateInspector.inspect(layers, baselineNorms: recurrentBaselineNorms)
+        for layer in health.layers where layer.frobeniusNorm > 0 && recurrentBaselineNorms[layer.layerIndex] == nil {
+            recurrentBaselineNorms[layer.layerIndex] = layer.frobeniusNorm
+        }
+        return health
+    }
+
+    private func collectLastKVRetention(for layers: [any KVCache]?) -> LastKVRetentionTelemetrySnapshot? {
+        guard telemetry != nil, let layers, LastKVRetentionCacheFactory.isRetentionActive(in: layers) else {
+            return nil
+        }
+        return LastKVRetentionCacheFactory.telemetry(for: layers)
     }
 }
 

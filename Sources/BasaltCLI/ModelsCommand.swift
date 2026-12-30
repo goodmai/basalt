@@ -490,7 +490,7 @@ struct InspectSubcommand: AsyncParsableCommand {
             print("  Intact:          \(report.intact ? green("✓ Yes") : red("❌ No"))")
             print("  Total Shards:    \(report.totalShards)")
             print("  Total Size:      \(report.totalSizeFormatted) (\(report.totalSizeBytes) bytes)")
-            print("  Detected Width:  \(cyan("\(report.detectedBitWidth)-bit")) (\(report.bitWidthDescription))")
+            print("  Detected Width:  \(cyan(report.displayBitWidth)) (\(report.bitWidthDescription))")
             if let mode = report.quantizationMode {
                 print("  Quant Mode:      \(mode)")
             }

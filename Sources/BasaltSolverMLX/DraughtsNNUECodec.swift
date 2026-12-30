@@ -45,9 +45,14 @@ enum DraughtsNNUECodec {
         return out
     }
 
-    static func exportSafetensors(_ nnue: DraughtsNNUE, to url: URL, architecture: String) throws(DraughtsNNUETrainerError) {
+    static func exportSafetensors(
+        _ nnue: DraughtsNNUE,
+        to url: URL,
+        architecture: String
+    ) throws(DraughtsNNUETrainerError) -> DraughtsNNUEVerificationReport {
         try validateExportURL(url)
         let bytes = try encodeSafetensors(nnue, architecture: architecture)
+        let expectedSHA = DraughtsNNUE.sha256Hex(of: bytes)
         let tempURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
@@ -74,6 +79,16 @@ enum DraughtsNNUECodec {
             _ = Darwin.unlink(tempURL.path)
             throw .ioFailure("Failed to write safetensors to \(url.lastPathComponent)")
         }
+        let verified: (nnue: DraughtsNNUE, report: DraughtsNNUEVerificationReport)
+        do {
+            verified = try DraughtsNNUE.verifySafetensorsFile(at: url, expectedSHA256: expectedSHA)
+        } catch {
+            throw .ioFailure("Post-export verification failed for \(url.lastPathComponent): \(error)")
+        }
+        guard verified.nnue == nnue else {
+            throw .ioFailure("Post-export round-trip mismatch for \(url.lastPathComponent)")
+        }
+        return verified.report
     }
 
     static func validateExportURL(_ url: URL) throws(DraughtsNNUETrainerError) {
@@ -110,7 +125,7 @@ enum DraughtsNNUECodec {
             for lane in 0 ..< 8 {
                 let raw = values[base + lane]
                 guard raw.isFinite else { throw .nonFiniteValue("\(name)[\(base + lane)]") }
-                let scaled = (Double(raw) * scale).rounded()
+                let scaled = (Double(raw) * scale).rounded(.toNearestOrEven)
                 guard scaled >= Double(-Int16.max), scaled <= Double(Int16.max) else {
                     throw .quantizationOverflow("\(name)[\(base + lane)]=\(scaled)")
                 }
@@ -129,7 +144,7 @@ enum DraughtsNNUECodec {
         for idx in 0 ..< expectedCount {
             let raw = values[idx]
             guard raw.isFinite else { throw .nonFiniteValue("\(name)[\(idx)]") }
-            let scaled = (Double(raw) * scale).rounded()
+            let scaled = (Double(raw) * scale).rounded(.toNearestOrEven)
             guard scaled >= Double(Int32.min), scaled <= Double(Int32.max) else {
                 throw .quantizationOverflow("\(name)[\(idx)]=\(scaled)")
             }

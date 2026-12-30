@@ -488,7 +488,7 @@ extension DraughtsCorpusPipeline {
         return Array(tactical.prefix(tacticalTake)) + Array(quiet.prefix(quietTake))
     }
 
-    private static func makeStats(
+    static func makeStats(
         totalInput: Int,
         afterDedup: Int,
         afterFilter: Int,
@@ -569,7 +569,7 @@ extension DraughtsCorpusPipeline {
         return 1 + best
     }
 
-    private static func rank(record: DraughtsCorpusRecord, seed: UInt64) -> UInt64 {
+    static func rank(record: DraughtsCorpusRecord, seed: UInt64) -> UInt64 {
         var h = mix64(record.zobristKey ^ seed)
         for byte in record.id.utf8 { h = (h ^ UInt64(byte)) &* 0x0000_0100_0000_01B3 }
         return mix64(h)

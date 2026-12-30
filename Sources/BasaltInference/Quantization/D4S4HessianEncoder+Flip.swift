@@ -137,3 +137,49 @@ extension D4S4HessianEncoder {
         return (improve.asType(.int32).sum(), accepted)
     }
 }
+
+extension D4S4HessianEncoder {
+    static func refineLadderIndices(
+        candidate: QuantCandidate, wRot: MLXArray, hRot: MLXArray,
+        tableF: MLXArray, ladderF: MLXArray
+    ) -> QuantCandidate {
+        let (rows, cols) = (wRot.dim(0), wRot.dim(1))
+        let groups = cols / D4S4Constants.columnsPerLadderScale
+        let bytes = candidate.ladderIndices.asType(.uint32)
+        let unpacked = stacked([bytes & UInt32(15), (bytes >> UInt32(4)) & UInt32(15)], axis: -1)
+            .reshaped(rows, groups)
+            .asType(.int32)
+        let vectors = tableF.take(candidate.codes.asType(.int32), axis: 0)
+            .reshaped(rows, groups, D4S4Constants.columnsPerLadderScale)
+        let scaledBlocks = vectors * candidate.rowScales.reshaped(rows, 1, 1)
+        let initQ = (scaledBlocks * ladderF.take(unpacked, axis: 0).expandedDimensions(axis: -1))
+            .reshaped(rows, cols)
+        var gradRem = matmul(initQ - wRot, hRot)
+        var groupCols: [MLXArray] = []
+        groupCols.reserveCapacity(groups)
+        for g in 0 ..< groups {
+            let (c0, c1) = (g * 64, (g + 1) * 64)
+            let uGrp = scaledBlocks[0..., g, 0...]
+            let curIdx = unpacked[0..., g]
+            let curL = ladderF.take(curIdx, axis: 0)
+            let aQuad = (matmul(uGrp, hRot[c0 ..< c1, c0 ..< c1]) * uGrp).sum(axis: -1)
+            let bLin = Float(2) * (uGrp * gradRem[0..., 0 ..< 64]).sum(axis: -1)
+            let dl = ladderF.reshaped(1, D4S4Constants.ladderSize) - curL.expandedDimensions(axis: 1)
+            let cost = bLin.expandedDimensions(axis: 1) * dl + aQuad.expandedDimensions(axis: 1) * (dl * dl)
+            let bestL = argMin(cost, axis: -1).asType(.int32)
+            let bestCost = takeAlong(cost, bestL.expandedDimensions(axis: 1), axis: 1).squeezed(axis: 1)
+            let improve = isFinite(bestCost) .&& (bestCost .< -Float(1e-7) * maximum(aQuad, Float(1e-12)))
+            let nextIdx = which(improve, bestL, curIdx)
+            let deltaL = ladderF.take(nextIdx, axis: 0) - curL
+            groupCols.append(nextIdx)
+            if c1 < cols {
+                gradRem = gradRem[0..., 64...]
+                    + matmul(uGrp * deltaL.expandedDimensions(axis: 1), hRot[c0 ..< c1, c1 ..< cols])
+                if (g + 1).isMultiple(of: 4) { eval(gradRem) }
+            }
+        }
+        let packed = packLadderNibbles(stacked(groupCols, axis: 1))
+        eval(packed)
+        return QuantCandidate(codes: candidate.codes, rowScales: candidate.rowScales, ladderIndices: packed)
+    }
+}

@@ -60,6 +60,10 @@ struct ModelFacts: Sendable {
     var reasoningEffortSteering: Raon1SteeringConfiguration?
     var dkeOverlayStore: BWSEOverlayStore?
     var dkeOverlayNames: [String] = []
+    var caleActiveCartridge: String?
+    var caleCartridgeFence: String?
+    var calePendingRollback: CaleCartridgeRollbackRecord?
+    var microJevHead: MicroJevLinearHead?
     var supportsReasoningEffortSteering: Bool { reasoningEffortSteering != nil }
 }
 

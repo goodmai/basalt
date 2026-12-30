@@ -30,6 +30,8 @@ public final class MCPServer: Service, Sendable {
         var postizDispatcher: PostizMCPDispatcher?
         var enableMediaAdapterTools = false
         var vikadoClient: VikadoClientActor?
+        var caleCartridges: CaleCartridgesControl?
+        var caleSurgeryCarver: (@Sendable (CaleSurgeryCarveRequest, [URL]) async throws(BasaltError) -> CaleSurgeryCarveResponse)?
     }
 
     let orchestrator: any ModelOrchestrating

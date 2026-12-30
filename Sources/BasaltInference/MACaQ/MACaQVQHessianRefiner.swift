@@ -78,8 +78,11 @@ extension MACaQVQHessianRefiner {
         var best = initial
         var bestLoss = hessianLoss(values: try dequantizeV2(best, dtype: .float32), target: wF32, hessian: hessian)
         guard bestLoss.isFinite else { return initial }
+        var assignment = assignForLayout(
+            weight: wF32, scales: initial.scales, codebook: initial.codebook, hDiag: hDiag, layout: initial.layout)
         for _ in 0 ..< steps {
-            let cand = try emStep(weight: wF32, hDiag: hDiag, current: best, allowCodebookRefit: allowCodebookRefit)
+            let cand = try emStep(
+                weight: wF32, hDiag: hDiag, current: best, assignment: &assignment, allowCodebookRefit: allowCodebookRefit)
             let candLoss = hessianLoss(values: try dequantizeV2(cand, dtype: .float32), target: wF32, hessian: hessian)
             if candLoss.isFinite, candLoss <= bestLoss * 1.00001 + 1e-10 { (best, bestLoss) = (cand, candLoss) } else { break }
         }
@@ -87,19 +90,19 @@ extension MACaQVQHessianRefiner {
     }
 
     private static func emStep(
-        weight: MLXArray, hDiag: MLXArray, current: VectorCodebookV2Weights, allowCodebookRefit: Bool
+        weight: MLXArray, hDiag: MLXArray, current: VectorCodebookV2Weights,
+        assignment: inout LayoutAssignment, allowCodebookRefit: Bool
     ) throws(BasaltError) -> VectorCodebookV2Weights {
         let layout = current.layout
         let (rows, cols, d) = (weight.dim(0), current.columns, layout.vectorDim)
         let hVecBroad = broadcast(hDiag.reshaped(1, cols / d, d), to: [rows, cols / d, d]).reshaped(-1, d)
-        let assigned0 = assignForLayout(weight: weight, scales: current.scales, codebook: current.codebook, hDiag: hDiag, layout: layout)
         let cbNext = allowCodebookRefit
-            ? refitCodebookForLayout(weight: weight, assigned: assigned0, scales: current.scales, hVecBroad: hVecBroad, current: current)
+            ? refitCodebookForLayout(weight: weight, assigned: assignment, scales: current.scales, hVecBroad: hVecBroad, current: current)
             : current.codebook
-        let unit0 = reconstructedUnit(assigned: assigned0, codebook: cbNext, layout: layout, rows: rows, cols: cols)
+        let unit0 = reconstructedUnit(assigned: assignment, codebook: cbNext, layout: layout, rows: rows, cols: cols)
         let scalesNext = refitScalesWeighted(weight: weight, unit: unit0, hDiag: hDiag, oldScales: current.scales, positiveOnly: layout.isSigned)
-        let assigned1 = assignForLayout(weight: weight, scales: scalesNext, codebook: cbNext, hDiag: hDiag, layout: layout)
-        let packed = try packAssigned(assigned1, layout: layout, columns: cols)
+        assignment = assignForLayout(weight: weight, scales: scalesNext, codebook: cbNext, hDiag: hDiag, layout: layout)
+        let packed = try packAssigned(assignment, layout: layout, columns: cols)
         eval(packed, scalesNext, cbNext)
         return VectorCodebookV2Weights(codes: packed, scales: scalesNext, codebook: cbNext, groupSize: current.groupSize, columns: cols, layout: layout)
     }
@@ -475,19 +478,21 @@ extension MACaQVQHessianRefiner {
         let (rows, numVecs, k, cbF) = (vectors.dim(0), vectors.dim(1), codebook.dim(0), codebook.asType(.float32))
         let cbChunk = min(k, 1024)
         let chunkM = max(1, min(rows, 4_194_304 / max(1, numVecs * cbChunk)))
+        let penalty = k <= 1024 ? matmul(hVec, (cbF * cbF).T).expandedDimensions(axis: 0) : nil
         var outChunks: [MLXArray] = []
         for r0 in stride(from: 0, to: rows, by: chunkM) {
             let r1 = min(rows, r0 + chunkM)
             let hx = vectors[r0 ..< r1] * hVec.expandedDimensions(axis: 0)
-            if k <= 1024 {
-                outChunks.append(argMin(matmul(hVec, (cbF * cbF).T).expandedDimensions(axis: 0) - Float(2) * matmul(hx, cbF.T), axis: -1).asType(.int32))
+            if let penalty {
+                outChunks.append(argMin(addMM(penalty, hx, cbF.T, alpha: -2), axis: -1).asType(.int32))
                 continue
             }
             var bestS = MLXArray.full([r1 - r0, numVecs], values: MLXArray(Float.infinity), dtype: .float32)
             var bestI = MLXArray.zeros([r1 - r0, numVecs], dtype: .int32)
             for c0 in stride(from: 0, to: k, by: cbChunk) {
                 let slice = cbF[c0 ..< min(k, c0 + cbChunk)]
-                let sc = matmul(hVec, (slice * slice).T).expandedDimensions(axis: 0) - Float(2) * matmul(hx, slice.T)
+                let scoreBias = matmul(hVec, (slice * slice).T).expandedDimensions(axis: 0)
+                let sc = addMM(scoreBias, hx, slice.T, alpha: -2)
                 let locI = argMin(sc, axis: -1).asType(.int32)
                 let locS = takeAlong(sc, locI.expandedDimensions(axis: -1), axis: -1).squeezed(axis: -1)
                 let better = locS .< bestS
@@ -506,14 +511,16 @@ extension MACaQVQHessianRefiner {
         }
         let hx = vectors * hWeight.reshaped(1, d)
         if entries <= 1024 {
-            let sc = (codebook * codebook * hWeight.reshaped(1, d)).sum(axis: -1).reshaped(1, entries) - Float(2) * matmul(hx, codebook.T)
+            let bias = (codebook * codebook * hWeight.reshaped(1, d)).sum(axis: -1).reshaped(1, entries)
+            let sc = addMM(bias, hx, codebook.T, alpha: -2)
             return argPartition(sc, kth: clampedK - 1, axis: -1)[0..., 0 ..< clampedK].asType(.int32)
         }
         var (candS, candI) = ([MLXArray](), [MLXArray]())
         for c0 in stride(from: 0, to: entries, by: 1024) {
             let c1 = min(entries, c0 + 1024)
             let slice = codebook[c0 ..< c1]
-            let sc = (slice * slice * hWeight.reshaped(1, d)).sum(axis: -1).reshaped(1, c1 - c0) - Float(2) * matmul(hx, slice.T)
+            let bias = (slice * slice * hWeight.reshaped(1, d)).sum(axis: -1).reshaped(1, c1 - c0)
+            let sc = addMM(bias, hx, slice.T, alpha: -2)
             let locI = argPartition(sc, kth: min(clampedK, c1 - c0) - 1, axis: -1)[0..., 0 ..< min(clampedK, c1 - c0)].asType(.int32)
             candS.append(takeAlong(sc, locI, axis: -1))
             candI.append(locI + Int32(c0))

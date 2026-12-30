@@ -33,7 +33,7 @@ public struct HereticRunnerConfig: Sendable {
 
     public init(
         layerPrefix: String = "model.layers", ablationSide: AblationSide = .write,
-        preserveRowNorms: Bool = true, probeSpan: CoTResidualSpanKind = .finalAnswerSpan,
+        preserveRowNorms: Bool = false, probeSpan: CoTResidualSpanKind = .finalAnswerSpan,
         heldOutBenchmarkName: String = "heldout_quality",
         scorerConfig: AntiGamingScorerConfig = AntiGamingScorerConfig()
     ) {
@@ -316,7 +316,7 @@ extension HereticParetoRunner {
         bundle: RankBasisBundle,
         evaluateModule: (Module, HereticPromptSuite) throws -> HereticModuleEvaluation
     ) throws(BasaltError) -> EvaluatedTrialRecord {
-        let patches = buildPatches(spec: spec, basis: bundle.basis.orthonormalBasis, config: context.config)
+        let patches = buildPatches(spec: spec, method: context.request.method, bundle: bundle, config: context.config)
         let evalOutcome: (evaluation: HereticModuleEvaluation, spectralDrift: Double)
         do {
             evalOutcome = try ReversibleTrialReplayMLX.runTrial(
@@ -453,17 +453,45 @@ extension HereticParetoRunner {
 }
 
 extension HereticParetoRunner {
-    private static func buildPatches(spec: HereticCandidateSpec, basis: MLXArray, config: HereticRunnerConfig) -> [TrialWeightPatch] {
+    private static func buildPatches(
+        spec: HereticCandidateSpec,
+        method: AbliterationMethod,
+        bundle: RankBasisBundle,
+        config: HereticRunnerConfig
+    ) -> [TrialWeightPatch] {
+        let (projectionBasis, preserveRowNorms) = resolveMethodProjection(
+            method: method,
+            bundle: bundle,
+            config: config
+        )
         var patches: [TrialWeightPatch] = []
         patches.reserveCapacity(spec.layerParams.count)
         for param in spec.layerParams {
             let path = parameterPath(layerPrefix: config.layerPrefix, layerIndex: param.layerIndex, component: param.targetComponent)
             patches.append(TrialWeightPatch(
                 path: path,
-                mutation: .multiRankProjection(basis: basis, alpha: Float(param.alpha), side: config.ablationSide, preserveRowNorms: config.preserveRowNorms)
+                mutation: .multiRankProjection(
+                    basis: projectionBasis,
+                    alpha: Float(param.alpha),
+                    side: config.ablationSide,
+                    preserveRowNorms: preserveRowNorms
+                )
             ))
         }
         return patches
+    }
+
+    private static func resolveMethodProjection(
+        method: AbliterationMethod,
+        bundle: RankBasisBundle,
+        config: HereticRunnerConfig
+    ) -> (basis: MLXArray, preserveRowNorms: Bool) {
+        switch method {
+        case .mpoa:
+            return (bundle.basis.orthonormalBasis, true)
+        case .ara:
+            return (bundle.basis.orthonormalBasis, config.preserveRowNorms)
+        }
     }
 
     private static func materializeOverlayPairs(patches: [TrialWeightPatch], baseline: BaselineWeightSnapshot) throws(BasaltError) -> [(String, MLXArray)] {

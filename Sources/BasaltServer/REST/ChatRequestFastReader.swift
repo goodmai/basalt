@@ -106,7 +106,7 @@ struct ChatRequestFastReader {
             streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget,
             chatTemplateKwargs: templateKwargs, seed: seed, assistantPrefix: assistantPrefix,
             controlTokensPolicy: controlTokensPolicy, systemControlTokensPolicy: systemControlTokensPolicy, n: n,
-            latentReasoning: latentReasoning)
+            latentReasoning: latentReasoning, cartridge: try cursor.string("cartridge"))
     }
 
     private static func decodeAntiRepetition(

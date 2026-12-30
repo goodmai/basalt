@@ -103,14 +103,14 @@ extension Qwen4Attention {
         }
         let kvLen = keys.dim(2)
         let pastOffset = max(0, (request.cache?.offset ?? kvLen) - s)
-        let qsaMask = request.sharedMask ?? indexer.selectMaskReadOnly(
+        let qsaMask = request.sharedMask ?? indexer?.selectMaskReadOnly(
             hiddenStates: hiddenStates,
             cos: request.cos,
             sin: request.sin,
             pastOffset: pastOffset,
             kvLength: kvLen,
             cache: request.cache as? Qwen4QSACache
-        )
+        ) ?? (s == 1 ? .none : .causal)
         return finishQueryAttention(qRot: qRot, keys: keys, values: values, gate: gate, mask: qsaMask)
     }
 
@@ -133,14 +133,14 @@ extension Qwen4Attention {
             qsaCache.prepareStepCheckpoints(tokenCount: s, pastOffset: pastOffset)
         }
         let (keys, values) = request.cache?.update(keys: kRot, values: v) ?? (kRot, v)
-        let qsaMask = indexer.selectMask(
+        let qsaMask = indexer?.selectMask(
             hiddenStates: hiddenStates,
             cos: request.cos,
             sin: request.sin,
             pastOffset: pastOffset,
             kvLength: keys.dim(2),
             cache: request.cache as? Qwen4QSACache
-        )
+        ) ?? (s == 1 ? .none : .causal)
         let out = finishQueryAttention(qRot: qRot, keys: keys, values: values, gate: gate, mask: qsaMask)
         return (out, qsaMask)
     }
@@ -164,14 +164,14 @@ extension Qwen4Attention {
             qsaCache.prepareStepCheckpoints(tokenCount: s, pastOffset: pastOffset)
         }
         let (keys, values) = request.cache?.update(keys: kRot, values: v) ?? (kRot, v)
-        let qsaMask = request.sharedMask ?? indexer.selectMask(
+        let qsaMask = request.sharedMask ?? indexer?.selectMask(
             hiddenStates: hiddenStates,
             cos: request.cos,
             sin: request.sin,
             pastOffset: pastOffset,
             kvLength: keys.dim(2),
             cache: request.cache as? Qwen4QSACache
-        )
+        ) ?? (s == 1 ? .none : .causal)
         return finishQueryAttention(qRot: qRot, keys: keys, values: values, gate: gate, mask: qsaMask)
     }
 
@@ -210,7 +210,7 @@ extension Qwen4Attention {
         let v = vOut.reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
         let kRot = Qwen4RotaryEmbedding.apply(to: kNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
         _ = cache?.update(keys: kRot, values: v)
-        if let qsaCache = cache as? Qwen4QSACache {
+        if let qsaCache = cache as? Qwen4QSACache, let indexer {
             let qk = indexer.projectQK(hiddenStates)
             let qDim = indexer.nHeads * indexer.headDim
             let kRaw = qk[0..., 0..., qDim...]

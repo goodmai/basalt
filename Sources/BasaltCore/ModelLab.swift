@@ -42,6 +42,11 @@ public protocol ModelLab: ModelResearch {
         _ request: HereticParetoRequest,
         allowedOutputRoots: [URL]?
     ) async throws(BasaltError) -> HereticParetoResponse
+    func scoreMicroJev(_ request: MicroJevLiveScoreRequest) async throws(BasaltError) -> MicroJevLiveScoreReport
+    func runCaleSurgeryCarve(
+        _ request: CaleSurgeryCarveRequest,
+        allowedRoots: [URL]
+    ) async throws(BasaltError) -> CaleSurgeryCarveResponse
     func runSelfEdit(
         _ request: SelfEditRunRequest,
         editor: (any EditSessionEditor)?,
@@ -136,6 +141,15 @@ extension ModelLab {
         allowedOutputRoots: [URL]?
     ) async throws(BasaltError) -> HereticParetoResponse {
         throw Self.unavailable("heretic pareto abliteration")
+    }
+    public func scoreMicroJev(_ request: MicroJevLiveScoreRequest) async throws(BasaltError) -> MicroJevLiveScoreReport {
+        throw Self.unavailable("micro-jev scoring")
+    }
+    public func runCaleSurgeryCarve(
+        _ request: CaleSurgeryCarveRequest,
+        allowedRoots: [URL]
+    ) async throws(BasaltError) -> CaleSurgeryCarveResponse {
+        throw Self.unavailable("cale surgery carve")
     }
     public func runSelfEdit(
         _ request: SelfEditRunRequest,

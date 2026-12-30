@@ -46,6 +46,8 @@ struct StrataWave9ServeOptions: ParsableArguments {
     )
     var telemetryKey: String?
 
+    @OptionGroup var cale: CaleServeOptions
+
     var determinismMode: DeterminismMode {
         let env = DeterminismMode.fromEnvironment()
         return DeterminismMode(

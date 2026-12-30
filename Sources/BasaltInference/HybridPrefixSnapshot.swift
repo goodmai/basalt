@@ -28,6 +28,7 @@ extension PromptCache {
         let kept = PromptCache(layers.map { layer in
             guard layer.isSnapshotOnly else { return layer }
             let copy = layer.copy()
+            copy.finalize()
             (copy as? ArraysCache)?.offset = count
             (copy as? NemotronMambaCache)?.offset = count
             (copy as? AliceAIKDACache)?.offset = count
@@ -54,6 +55,7 @@ extension PromptCache {
     func trimmedRotatingSnapshot(at count: Int, state: LMOutput.State?) -> PromptCache {
         let kept = PromptCache(layers.map { layer in
             let copy = layer.copy()
+            copy.finalize()
             if copy.offset > count {
                 _ = copy.trim(copy.offset - count)
             }
@@ -136,7 +138,9 @@ enum HybridPrefixSnapshot {
                             model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
                     }
                     if plan.tailBudget > 0, first, state == nil, let observable = model as? any PrefillTailObservable {
-                        return try observable.prepareTail(slice, cache: cache, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors)
+                        return try observable.prepareTail(
+                            slice, cache: cache, state: &state, prefill: headPrefill, budget: plan.tailBudget, anchors: &anchors
+                        )
                     }
                     if reused > 0, range.lowerBound == reused, state == nil,
                        cache.tailStride != nil, cache.tailSchedule == .fixedStep,

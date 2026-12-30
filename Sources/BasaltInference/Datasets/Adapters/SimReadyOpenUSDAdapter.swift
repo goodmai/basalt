@@ -1,6 +1,12 @@
 import BasaltCore
 import Foundation
 
+public enum SimReadyPackageLayout: String, Sendable, Codable, Equatable, CaseIterable {
+    case legacy
+    case liveNVIDIA
+    case auto
+}
+
 public struct SimReadyStreamOptions: Sendable, Codable, Equatable {
     public static let defaultAllowedHosts: Set<String> = [
         "huggingface.co",
@@ -8,6 +14,7 @@ public struct SimReadyStreamOptions: Sendable, Codable, Equatable {
         "cdn-lfs-us-1.huggingface.co",
     ]
     public static let `default` = SimReadyStreamOptions()
+    public static let liveNVIDIA = SimReadyStreamOptions().withPackageLayout(.liveNVIDIA)
 
     public let datasetRepo: String
     public let revision: String
@@ -15,6 +22,8 @@ public struct SimReadyStreamOptions: Sendable, Codable, Equatable {
     public let includeGeometryUSD: Bool
     public let limits: CorpusTransferLimits
     public let allowedHosts: Set<String>
+    public private(set) var packageLayout: SimReadyPackageLayout = .legacy
+    public private(set) var verifyBOMHashes: Bool = true
 
     public init(
         datasetRepo: String = "nvidia/simready-assets",
@@ -30,6 +39,18 @@ public struct SimReadyStreamOptions: Sendable, Codable, Equatable {
         self.includeGeometryUSD = includeGeometryUSD
         self.limits = limits
         self.allowedHosts = allowedHosts
+    }
+
+    public func withPackageLayout(_ layout: SimReadyPackageLayout) -> Self {
+        var copy = self
+        copy.packageLayout = layout
+        return copy
+    }
+
+    public func withVerifyBOMHashes(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.verifyBOMHashes = enabled
+        return copy
     }
 }
 
@@ -114,11 +135,18 @@ public struct SimReadyFetchedAsset: Sendable, Equatable {
     public let manifest: SimReadySceneManifest
     public let accounting: SimReadyByteAccounting
     public let thumbnailData: Data?
+    public let verifiedBOMDigests: [String: String]
 
-    public init(manifest: SimReadySceneManifest, accounting: SimReadyByteAccounting, thumbnailData: Data? = nil) {
+    public init(
+        manifest: SimReadySceneManifest,
+        accounting: SimReadyByteAccounting,
+        thumbnailData: Data? = nil,
+        verifiedBOMDigests: [String: String] = [:]
+    ) {
         self.manifest = manifest
         self.accounting = accounting
         self.thumbnailData = thumbnailData
+        self.verifiedBOMDigests = verifiedBOMDigests
     }
 }
 
@@ -137,7 +165,32 @@ public struct SimReadyOpenUSDAdapter: Sendable {
     public func fetchAsset(at assetPath: String) async throws(BasaltError) -> SimReadyFetchedAsset {
         let context = try buildFetchContext(assetPath: assetPath)
         var accounting = SimReadyByteAccounting()
-        let packagingPlan = try await fetchPackagingPlan(context: context, accounting: &accounting)
+        switch options.packageLayout {
+        case .legacy:
+            return try await fetchLegacyAsset(context: context, accounting: &accounting, prefetchedPackaging: nil)
+        case .liveNVIDIA:
+            return try await fetchLiveNVIDIAAsset(
+                context: context, accounting: &accounting, prefetchedPackaging: nil, prefetchedBaseUSDA: nil
+            )
+        case .auto:
+            return try await fetchAutoAsset(context: context, accounting: &accounting)
+        }
+    }
+
+    func fetchLegacyAsset(
+        context: FetchContext,
+        accounting: inout SimReadyByteAccounting,
+        prefetchedPackaging: Data?,
+        skipPackagingFetch: Bool = false
+    ) async throws(BasaltError) -> SimReadyFetchedAsset {
+        let packagingPlan: SimReadyPackagingPlan?
+        if let prefetchedPackaging {
+            packagingPlan = try recordLegacyPackagingPlan(data: prefetchedPackaging, accounting: &accounting)
+        } else if skipPackagingFetch {
+            packagingPlan = nil
+        } else {
+            packagingPlan = try await fetchPackagingPlan(context: context, accounting: &accounting)
+        }
         let metadataJSON = try await fetchOptionalData(
             relativePath: ".metadata/metadata.json", kind: .metadata, context: context, accounting: &accounting
         )
@@ -180,7 +233,7 @@ public struct SimReadyOpenUSDAdapter: Sendable {
         return url
     }
 
-    private struct FetchContext: Sendable {
+    struct FetchContext: Sendable {
         let repoSegments: [String]
         let revisionSegments: [String]
         let assetSegments: [String]
@@ -223,22 +276,17 @@ public struct SimReadyOpenUSDAdapter: Sendable {
 }
 
 extension SimReadyOpenUSDAdapter {
-    private func fetchPackagingPlan(
+    func fetchPackagingPlan(
         context: FetchContext,
         accounting: inout SimReadyByteAccounting
     ) async throws(BasaltError) -> SimReadyPackagingPlan? {
         guard let data = try await performFetch(
             relativePath: "packaging.json", required: false, context: context, accounting: &accounting
         ) else { return nil }
-        try accounting.recordFetched(path: "packaging.json", bytes: data.count, kind: .metadata)
-        let plan = try SimReadyPackagingParser.classify(data, options: options)
-        for skipped in plan.skippedEntries {
-            try accounting.recordSkipped(path: skipped.path, declaredBytes: skipped.size)
-        }
-        return plan
+        return try recordLegacyPackagingPlan(data: data, accounting: &accounting)
     }
 
-    private func fetchOptionalData(
+    func fetchOptionalData(
         relativePath: String,
         kind: SimReadyLayerKind,
         context: FetchContext,
@@ -251,7 +299,7 @@ extension SimReadyOpenUSDAdapter {
         return data
     }
 
-    private func fetchUSDALayer(
+    func fetchUSDALayer(
         relativePath: String,
         required: Bool,
         context: FetchContext,
@@ -294,7 +342,7 @@ extension SimReadyOpenUSDAdapter {
         }
     }
 
-    private func performFetch(
+    func performFetch(
         relativePath: String,
         required: Bool,
         context: FetchContext,
@@ -359,7 +407,7 @@ extension SimReadyOpenUSDAdapter {
     }
 }
 
-private enum SimReadyPathValidator {
+enum SimReadyPathValidator {
     private static let maxPathBytes = 512
     private static let maxSegmentCount = 32
     private static let forbiddenScalars: Set<Unicode.Scalar> = [":", "\\", "?", "#", "%", "@"]
@@ -427,157 +475,5 @@ private enum SimReadyPathValidator {
                 throw .invalidRequestStructure(details: "simready_invalid_\(label):forbidden_char")
             }
         }
-    }
-}
-
-private enum SimReadyPackagingFieldKey: String, CodingKey {
-    case path, relativePath, file, name, size, sizeBytes, bytes, byteSize
-    case relativePathSnake = "relative_path", sizeBytesSnake = "size_bytes", byteSizeSnake = "byte_size"
-
-    static let pathKeys: [Self] = [.path, .relativePath, .relativePathSnake, .file, .name]
-    static let sizeKeys: [Self] = [.size, .sizeBytes, .sizeBytesSnake, .bytes, .byteSize, .byteSizeSnake]
-
-    static func decodeSize(from container: KeyedDecodingContainer<Self>) throws -> Int {
-        for key in sizeKeys {
-            if let value = try container.decodeIfPresent(Int.self, forKey: key) { return value }
-        }
-        return 0
-    }
-}
-
-private struct SimReadyPackagingEntry: Sendable, Equatable, Decodable {
-    let path: String
-    let size: Int
-
-    init(path: String, size: Int) { (self.path, self.size) = (path, size) }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: SimReadyPackagingFieldKey.self)
-        var resolvedPath: String?
-        for key in SimReadyPackagingFieldKey.pathKeys {
-            if let value = try container.decodeIfPresent(String.self, forKey: key) { resolvedPath = value; break }
-        }
-        guard let resolvedPath else {
-            throw DecodingError.keyNotFound(
-                SimReadyPackagingFieldKey.path,
-                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "missing path")
-            )
-        }
-        self.path = resolvedPath
-        self.size = try SimReadyPackagingFieldKey.decodeSize(from: container)
-    }
-}
-
-private struct SimReadyPackagingSizeBox: Decodable {
-    let size: Int
-    init(from decoder: any Decoder) throws {
-        self.size = try SimReadyPackagingFieldKey.decodeSize(
-            from: decoder.container(keyedBy: SimReadyPackagingFieldKey.self)
-        )
-    }
-}
-
-private struct SimReadyPackagingEntryList: Decodable {
-    let entries: [SimReadyPackagingEntry]
-
-    init(from decoder: any Decoder) throws {
-        let single = try decoder.singleValueContainer()
-        if let list = try? single.decode([SimReadyPackagingEntry].self) { self.entries = list; return }
-        if let sizeMap = try? single.decode([String: Int].self) {
-            self.entries = sizeMap.keys.sorted().map { SimReadyPackagingEntry(path: $0, size: sizeMap[$0] ?? 0) }
-            return
-        }
-        if let boxMap = try? single.decode([String: SimReadyPackagingSizeBox].self) {
-            self.entries = boxMap.keys.sorted().map { SimReadyPackagingEntry(path: $0, size: boxMap[$0]?.size ?? 0) }
-            return
-        }
-        throw DecodingError.dataCorruptedError(in: single, debugDescription: "unsupported packaging list")
-    }
-}
-
-private struct SimReadyPackagingDocument: Decodable {
-    let entries: [SimReadyPackagingEntry]
-    private enum CodingKeys: String, CodingKey { case files, entries, assets, contents }
-
-    init(from decoder: any Decoder) throws {
-        if let container = try? decoder.container(keyedBy: CodingKeys.self) {
-            for key in [CodingKeys.files, .entries, .assets, .contents] where container.contains(key) {
-                self.entries = try container.decode(SimReadyPackagingEntryList.self, forKey: key).entries
-                return
-            }
-            self.entries = []
-            return
-        }
-        self.entries = try decoder.singleValueContainer().decode([SimReadyPackagingEntry].self)
-    }
-}
-
-private struct SimReadyPackagingPlan: Sendable, Equatable {
-    let fetchPaths: [String]
-    let skippedEntries: [SimReadyPackagingEntry]
-    let skippedBytes: Int
-}
-
-private enum SimReadyPackagingParser {
-    static func classify(_ data: Data, options: SimReadyStreamOptions) throws(BasaltError) -> SimReadyPackagingPlan {
-        guard data.count <= options.limits.maxTransferBytes else {
-            throw .contextLengthExceeded(maxTokens: options.limits.maxTransferBytes, requested: data.count)
-        }
-        let document: SimReadyPackagingDocument
-        do {
-            document = try JSONDecoder().decode(SimReadyPackagingDocument.self, from: data)
-        } catch {
-            throw .invalidRequestStructure(details: "simready_invalid_packaging_json")
-        }
-        guard document.entries.count <= options.limits.maxArchiveEntries else {
-            throw .contextLengthExceeded(maxTokens: options.limits.maxArchiveEntries, requested: document.entries.count)
-        }
-        return try partitionEntries(document.entries, options: options)
-    }
-
-    static func isBinaryUSDPath(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        return lower.hasSuffix(".usd") || lower.hasSuffix(".usdc") || lower.hasSuffix(".usdz")
-    }
-
-    private static func partitionEntries(
-        _ entries: [SimReadyPackagingEntry],
-        options: SimReadyStreamOptions
-    ) throws(BasaltError) -> SimReadyPackagingPlan {
-        var seen: Set<String> = []
-        var fetchPaths: [String] = []
-        var skippedEntries: [SimReadyPackagingEntry] = []
-        var skippedBytes = 0
-        for entry in entries {
-            let normalized = try SimReadyPathValidator.validateRelativePath(entry.path).joined(separator: "/")
-            guard entry.size >= 0 else {
-                throw .invalidRequestStructure(details: "simready_packaging_negative_size:\(normalized)")
-            }
-            guard seen.insert(normalized).inserted else { continue }
-            if isEligibleForFetch(normalized, options: options) {
-                fetchPaths.append(normalized)
-            } else {
-                let (nextSkipped, overflow) = skippedBytes.addingReportingOverflow(entry.size)
-                guard !overflow else { throw .invalidRequestStructure(details: "simready_packaging_size_overflow") }
-                skippedBytes = nextSkipped
-                skippedEntries.append(SimReadyPackagingEntry(path: normalized, size: entry.size))
-            }
-        }
-        return SimReadyPackagingPlan(fetchPaths: fetchPaths, skippedEntries: skippedEntries, skippedBytes: skippedBytes)
-    }
-
-    private static func isEligibleForFetch(_ path: String, options: SimReadyStreamOptions) -> Bool {
-        let lower = path.lowercased()
-        if lower.hasSuffix(".usda") { return true }
-        if lower == "packaging.json" || lower == ".metadata/metadata.json" { return true }
-        if lower.hasPrefix(".metadata/"), lower.hasSuffix(".json") { return true }
-        if lower.hasPrefix(".thumbs/"), isThumbnailImage(lower) { return options.includeThumbnail }
-        if isBinaryUSDPath(lower) { return options.includeGeometryUSD }
-        return false
-    }
-
-    private static func isThumbnailImage(_ lowerPath: String) -> Bool {
-        lowerPath.hasSuffix(".png") || lowerPath.hasSuffix(".jpg")
-            || lowerPath.hasSuffix(".jpeg") || lowerPath.hasSuffix(".webp")
     }
 }

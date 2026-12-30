@@ -43,6 +43,7 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var umaOracle: UMAOracleReport?
     public var controlTokensProcessed: ControlTokenTelemetry?
     public var nativeKernelStatus: NativeKernelStatusSnapshot?
+    public var lastKVRetention: LastKVRetentionTelemetry?
 
     public init() {}
 
@@ -187,6 +188,10 @@ public actor TelemetryTracker {
 
     public func recordStateHealth(_ health: RecurrentStateHealthSnapshot) {
         core.recordStateHealth(health)
+    }
+
+    public func recordLastKVRetention(_ snapshot: LastKVRetentionTelemetrySnapshot) {
+        core.recordLastKVRetention(snapshot)
     }
 
     public func recordReasoning(_ turn: ReasoningTurnRecord) {

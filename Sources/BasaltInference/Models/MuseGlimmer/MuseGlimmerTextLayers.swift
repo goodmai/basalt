@@ -502,8 +502,10 @@ package final class MuseGlimmerTextDecoderLayer: Module {
 
     @discardableResult
     package func prepareFusedPacks(installViews: Bool) -> Bool {
-        let attnChanged = selfAttention.prepareFusedPacks(installViews: installViews)
-        let mlpChanged = mlp.prepareFusedPacks(installViews: installViews)
+        let attnChanged = autoreleasepool { selfAttention.prepareFusedPacks(installViews: installViews) }
+        if installViews && attnChanged { Memory.clearCache() }
+        let mlpChanged = autoreleasepool { mlp.prepareFusedPacks(installViews: installViews) }
+        if installViews && mlpChanged { Memory.clearCache() }
         if attnChanged || mlpChanged {
             preAttnTrace.invalidate()
             postAttnTrace.invalidate()

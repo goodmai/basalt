@@ -131,7 +131,12 @@ public struct TFQ6ParsedShard: Sendable {
     ) throws(TFQ6FormatError) -> TFQ6RowBlockMeta? {
         try validateMetaShapeAndFlags(meta)
         try validateMetaBounds(meta, header: header, suSvCap: suSvCap)
-        let rb = try validateMetaRateAndRowBlocks(meta, header: header, raw: raw)
+        let rb: TFQ6RowBlockMeta?
+        if try validatedBlockByteCount(meta, header: header) != nil {
+            rb = try parseBlocks(meta, from: raw, offset: Int(meta.blockMetaOff))
+        } else {
+            rb = nil
+        }
         if verifyChecksums {
             let start = Int(header.offWeights + meta.wordOff * 4)
             let len = Int(meta.wordCount * 4)
@@ -179,9 +184,9 @@ public struct TFQ6ParsedShard: Sendable {
         guard !ov, wEnd <= header.totalWeightWords else { throw .overlapOrOverflow(section: "\(meta.name).weights") }
     }
 
-    private static func validateMetaRateAndRowBlocks(
-        _ meta: TFQ6TensorMeta, header: TFQ6ShardHeader, raw: UnsafeRawBufferPointer
-    ) throws(TFQ6FormatError) -> TFQ6RowBlockMeta? {
+    private static func validatedBlockByteCount(
+        _ meta: TFQ6TensorMeta, header: TFQ6ShardHeader
+    ) throws(TFQ6FormatError) -> Int? {
         let (nbr, nbc) = (Int(meta.rows / 128), Int(meta.cols / 128))
         if meta.isMixed {
             guard meta.rateX2 == 0 else { throw .invalidMetadata(name: meta.name, reason: "mixed tensor must have rate_x2 == 0") }
@@ -191,7 +196,7 @@ public struct TFQ6ParsedShard: Sendable {
             guard meta.blockMetaOff + UInt64(TFQ6RowBlockMeta.byteCount(nbr: nbr)) <= header.offWeights else {
                 throw .overlapOrOverflow(section: "\(meta.name).block_meta")
             }
-            return try TFQ6RowBlockMeta.parse(from: raw, offset: Int(meta.blockMetaOff), nbr: nbr, nbc: nbc, expectedWordCount: meta.wordCount)
+            return TFQ6RowBlockMeta.byteCount(nbr: nbr)
         }
         let r = Int(meta.rateX2)
         guard TFQ6Constants.validRatesX2.contains(r) else { throw .invalidRate(r) }
@@ -231,5 +236,40 @@ extension TFQ6ParsedShard {
         }
         let data = Data(bytesNoCopy: mapping, count: count, deallocator: .unmap)
         return try parse(data: data, verifyChecksums: true)
+    }
+}
+
+extension TFQ6ParsedShard {
+    private static func parseBlocks(
+        _ meta: TFQ6TensorMeta, from raw: UnsafeRawBufferPointer, offset: Int
+    ) throws(TFQ6FormatError) -> TFQ6RowBlockMeta {
+        try TFQ6RowBlockMeta.parse(
+            from: raw, offset: offset, nbr: Int(meta.rows / 128), nbc: Int(meta.cols / 128),
+            expectedWordCount: meta.wordCount)
+    }
+
+    static func inspectedRates(header: TFQ6ShardHeader, file: FileHandle) throws -> Set<Int> {
+        var names = Set<String>()
+        var rates = Set<Int>()
+        let suSvCap = Int((header.offWeights - header.offSuSv) / 2)
+        for index in 0 ..< Int(header.numTensors) {
+            try file.seek(toOffset: header.offMeta + UInt64(index) * UInt64(TFQ6Constants.metaBytes))
+            let data = try file.read(upToCount: TFQ6Constants.metaBytes) ?? Data()
+            let meta = try data.withUnsafeBytes { try TFQ6TensorMeta.parse(from: $0, offset: 0, index: index) }
+            guard names.insert(meta.name).inserted else {
+                throw TFQ6FormatError.invalidName(index: index, reason: "duplicate tensor name")
+            }
+            try validateMetaShapeAndFlags(meta)
+            try validateMetaBounds(meta, header: header, suSvCap: suSvCap)
+            if let count = try validatedBlockByteCount(meta, header: header) {
+                try file.seek(toOffset: meta.blockMetaOff)
+                let block = try file.read(upToCount: count) ?? Data()
+                let parsed = try block.withUnsafeBytes { try parseBlocks(meta, from: $0, offset: 0) }
+                rates.formUnion(parsed.rates.lazy.map(Int.init))
+            } else {
+                rates.insert(Int(meta.rateX2))
+            }
+        }
+        return rates
     }
 }

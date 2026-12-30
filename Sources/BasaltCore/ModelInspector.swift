@@ -30,6 +30,7 @@ public actor ModelInspector {
         public let errors: [String]
         public var groupSizes: [Int]? = nil
         public var files: [HubFileVerdict]? = nil
+        public internal(set) var nominalBitsPerWeight: Double? = nil
     }
 
     public struct ShardInfo: Codable, Sendable {
@@ -51,11 +52,27 @@ public actor ModelInspector {
             return Report(missingDirectory: dirURL?.path ?? modelIdOrPath, modelId: resolvedId)
         }
 
-        var scan = scanWeights(in: dirURL)
+        let suffix = dirURL.pathExtension.lowercased()
+        let direct = ["gguf", "weights", "strata"].contains(suffix) && !PosixIO.isDirectory(path: dirURL.path)
+        var scan = direct ? ShardScan() : scanWeights(in: dirURL)
+        if direct && suffix != "gguf" { scan.containers = [dirURL] }
+        if scan.shards.isEmpty {
+            if scan.errors.isEmpty,
+               let report = await Self.inspectContainers(
+                   at: dirURL, direct: direct, weights: scan.containers, modelId: resolvedId, hub: hub
+               ) {
+                return report
+            }
+            scan.errors.append("No weight shards (.safetensors, .gguf, .weights, .strata, .tffp6, .npz, .bin) found in \(dirURL.path)")
+        }
         var files: [HubFileVerdict]?
         if let hub { files = await HubSnapshot(directory: dirURL).verify(hub: hub) }
         scan.errors += (files ?? []).filter { $0.verified == .mismatch }.map { "Digest mismatch: \($0.name)" }
         let config = ModelCache.inspectConfig(at: dirURL)
+        if config == nil, var report = Self.inspectRawCale(in: dirURL, modelId: resolvedId, scan: scan) {
+            report.files = files
+            return report
+        }
         let expertOnly = allowNanoExperts && config == nil && Self.verifiedNanoExperts(at: dirURL, scan: scan)
         var report = Report(modelId: resolvedId, path: dirURL.path, scan: scan, config: config, nanoExperts: expertOnly)
         report.files = files
@@ -91,6 +108,9 @@ public actor ModelInspector {
             }
             return scan
         }
+        scan.containers = fileURLs.filter {
+            ["weights", "strata"].contains($0.pathExtension.lowercased()) && !$0.lastPathComponent.hasPrefix(".")
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         for subDir in componentSubdirectories(in: dirURL, entries: fileURLs) {
             let subEntries = (try? FileManager.default.contentsOfDirectory(at: subDir, includingPropertiesForKeys: [.fileSizeKey], options: [])) ?? []
             let subShards = subEntries.filter(Self.isWeightShard).sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -101,9 +121,7 @@ public actor ModelInspector {
                 scan.record("\(prefix)\(shardURL.lastPathComponent)", shardOutcome(shardURL, under: dirURL), tensorPrefix: prefix)
             }
         }
-        if scan.shards.isEmpty {
-            scan.errors.append("No weight shards (.safetensors, .tffp6, .npz, .bin) found in \(dirURL.path)")
-        } else if scan.shards.allSatisfy({ $0.name.hasPrefix("preprocessing/") }) {
+        if !scan.shards.isEmpty, scan.shards.allSatisfy({ $0.name.hasPrefix("preprocessing/") }) {
             scan.errors.append("No primary model weight shards found (only preprocessing shards) in \(dirURL.path)")
         }
         return scan
@@ -158,23 +176,28 @@ public actor ModelInspector {
         }
         guard FileManager.default.fileExists(atPath: resolved.path) else { return .missingBlob }
         let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? 0
-        if fileURL.pathExtension.lowercased() == "tffp6", !Self.validTFQ6Header(at: resolved, fileSize: size) {
-            return .present(sizeBytes: size, header: .failure(.init(message: "Invalid or truncated TFQ6 shard header")))
+        if fileURL.pathExtension.lowercased() == "tffp6" {
+            guard let rates = Self.tfq6Rates(at: resolved, fileSize: size) else {
+                return .present(sizeBytes: size, header: .failure(.init(message: "Invalid or truncated TFQ6 metadata")))
+            }
+            return .present(sizeBytes: size, header: nil, tfq6Rates: rates)
         }
         guard fileURL.pathExtension.lowercased() == "safetensors" else { return .present(sizeBytes: size, header: nil) }
         return .present(sizeBytes: size, header: Self.readSafetensors(at: resolved, fileSize: size))
     }
 
-    private static func validTFQ6Header(at url: URL, fileSize: Int64) -> Bool {
+    private static func tfq6Rates(at url: URL, fileSize: Int64) -> Set<Int>? {
         guard fileSize >= TFQ6Constants.headerBytes,
-              let file = try? TopologyFileGuard.openRegularFileNoFollow(at: url, under: nil, allowMissing: false) else { return false }
+              let file = try? TopologyFileGuard.openRegularFileNoFollow(at: url, under: nil, allowMissing: false) else { return nil }
         defer { _ = Darwin.close(file.fd) }
         let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
         guard file.fileSize == fileSize, let before = try? StreamingShardStamp(file.fd),
               let prefix = try? handle.read(upToCount: TFQ6Constants.headerBytes),
-              let header = try? prefix.withUnsafeBytes({ try TFQ6ShardHeader.parse(prefix: $0, fileSize: UInt64(fileSize)) })
-        else { return false }
-        return header.numTensors > 0 && (try? StreamingShardStamp(file.fd)) == before
+              let header = try? prefix.withUnsafeBytes({ try TFQ6ShardHeader.parse(prefix: $0, fileSize: UInt64(fileSize)) }),
+              header.numTensors > 0,
+              let rates = try? TFQ6ParsedShard.inspectedRates(header: header, file: handle),
+              (try? StreamingShardStamp(file.fd)) == before else { return nil }
+        return rates
     }
 
     private func resolveModelDirectory(modelIdOrPath: String, quant: String?) -> (URL?, String) {
@@ -186,5 +209,14 @@ public actor ModelInspector {
         let dir = ModelCache.resolve(repoId: modelIdOrPath, quant: quant)
             ?? ModelCache.cacheDir(for: modelIdOrPath).appendingPathComponent(quant ?? "")
         return (dir, modelIdOrPath)
+    }
+}
+
+extension ModelInspector.Report {
+    package var displayBitWidth: String {
+        if let value = nominalBitsPerWeight, value != Double(detectedBitWidth) {
+            return "\(value)-bit"
+        }
+        return "\(detectedBitWidth)-bit"
     }
 }

@@ -24,7 +24,7 @@ public struct CaleCarveSpec: Sendable, Codable, Equatable {
     public var carveTraces, evalPrompts: [String]
     public var ngramSize: Int
     public var geometry: CaleCartridgeGeometry
-    public var donorWeightsPath, activationsPath, recoveryWeightsPath: String?
+    public var donorWeightsPath, activationsPath, recoveryWeightsPath, gramVaultPath: String?
     public var expertScores, recoveryScores: [[[Float]]]?
     public var floorPerExpert: Int?
     public var accordionFlat: Bool?
@@ -33,7 +33,7 @@ public struct CaleCarveSpec: Sendable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case alias, geometry, sourceCheckpoint = "source_ckpt", carveTraces = "carve_traces", evalPrompts = "eval_prompts"
         case ngramSize = "ngram_size", donorWeightsPath = "donor_weights_path", activationsPath = "activations_path"
-        case recoveryWeightsPath = "recovery_weights_path", expertScores = "expert_scores", recoveryScores = "recovery_scores"
+        case recoveryWeightsPath = "recovery_weights_path", gramVaultPath = "gram_vault_path", expertScores = "expert_scores", recoveryScores = "recovery_scores"
         case floorPerExpert = "floor_per_expert", accordionFlat = "accordion_flat", bucketWidths = "bucket_widths", recoveryAlpha = "recovery_alpha"
     }
     public init(
@@ -53,6 +53,7 @@ public struct CaleCarveSpec: Sendable, Codable, Equatable {
         donorWeightsPath = try c.decodeIfPresent(String.self, forKey: .donorWeightsPath)
         activationsPath = try c.decodeIfPresent(String.self, forKey: .activationsPath)
         recoveryWeightsPath = try c.decodeIfPresent(String.self, forKey: .recoveryWeightsPath)
+        gramVaultPath = try c.decodeIfPresent(String.self, forKey: .gramVaultPath)
         expertScores = try c.decodeIfPresent([[[Float]]].self, forKey: .expertScores)
         recoveryScores = try c.decodeIfPresent([[[Float]]].self, forKey: .recoveryScores)
         floorPerExpert = try c.decodeIfPresent(Int.self, forKey: .floorPerExpert)
@@ -77,23 +78,28 @@ public struct CaleCarveWrittenArtifacts: Sendable, Codable, Equatable {
 }
 
 public struct CaleCarveExecutionReport: Sendable, Codable, Equatable {
-    public let alias: String
-    public let mode: CaleCarveMode
-    public let auditOnly: Bool
-    public let auditReport: CaleOverlapAuditReport
-    public let plan: CaleCarvePlan?
-    public let artifacts: CaleCarveWrittenArtifacts?
-    enum CodingKeys: String, CodingKey { case alias, mode, plan, artifacts, auditOnly = "audit_only", auditReport = "audit_report" }
+    public let alias: String; public let mode: CaleCarveMode; public let auditOnly: Bool
+    public let auditReport: CaleOverlapAuditReport; public let plan: CaleCarvePlan?; public let artifacts: CaleCarveWrittenArtifacts?
+    public var gramVaultVerified: Bool = false; public var reloadVerification: CaleCarveReloadVerification?
+    enum CodingKeys: String, CodingKey {
+        case alias, mode, plan, artifacts, auditOnly = "audit_only", auditReport = "audit_report"
+        case gramVaultVerified = "gram_vault_verified", reloadVerification = "reload_verification"
+    }
     public init(
         alias: String, mode: CaleCarveMode, auditOnly: Bool, auditReport: CaleOverlapAuditReport,
         plan: CaleCarvePlan? = nil, artifacts: CaleCarveWrittenArtifacts? = nil
     ) {
         (self.alias, self.mode, self.auditOnly, self.auditReport, self.plan, self.artifacts) = (alias, mode, auditOnly, auditReport, plan, artifacts)
     }
-    public var outputDirectory: String? { artifacts?.outputDirectory }
-    public var safetensorsPath: String? { artifacts?.safetensorsPath }
-    public var manifestPath: String? { artifacts?.manifestPath }
-    public var packedTensorCount: Int { artifacts?.packedTensorCount ?? 0 }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        (alias, mode, auditOnly, auditReport) = (try c.decode(String.self, forKey: .alias), try c.decode(CaleCarveMode.self, forKey: .mode), try c.decode(Bool.self, forKey: .auditOnly), try c.decode(CaleOverlapAuditReport.self, forKey: .auditReport))
+        (plan, artifacts) = (try c.decodeIfPresent(CaleCarvePlan.self, forKey: .plan), try c.decodeIfPresent(CaleCarveWrittenArtifacts.self, forKey: .artifacts))
+        gramVaultVerified = try c.decodeIfPresent(Bool.self, forKey: .gramVaultVerified) ?? false
+        reloadVerification = try c.decodeIfPresent(CaleCarveReloadVerification.self, forKey: .reloadVerification)
+    }
+    public var outputDirectory: String? { artifacts?.outputDirectory }; public var safetensorsPath: String? { artifacts?.safetensorsPath }
+    public var manifestPath: String? { artifacts?.manifestPath }; public var packedTensorCount: Int { artifacts?.packedTensorCount ?? 0 }
     public var safetensorsBytes: Int64 { artifacts?.safetensorsBytes ?? 0 }
 }
 

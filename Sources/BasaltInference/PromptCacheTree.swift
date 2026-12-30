@@ -105,9 +105,8 @@ struct PromptCacheTree {
     var tailEvictFirst = false
     var qwenTail: Qwen4TailCheckpoint? {
         didSet {
-            let delta = (qwenTail?.bytes ?? 0) - (oldValue?.bytes ?? 0)
-            byteCount += delta
-            snapshotByteCount += delta
+            byteCount += (qwenTail?.bytes ?? 0) - (oldValue?.bytes ?? 0)
+            snapshotByteCount += (qwenTail?.snapshotBytes ?? 0) - (oldValue?.snapshotBytes ?? 0)
         }
     }
     var spreadEviction = false

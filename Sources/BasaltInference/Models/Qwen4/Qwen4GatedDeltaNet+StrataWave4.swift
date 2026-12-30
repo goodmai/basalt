@@ -108,7 +108,7 @@ extension Qwen4GatedDeltaNet {
             seqLen: s,
             dtype: dtype
         )
-        let allowKernel = useKernel ?? !training
+        let allowKernel = (useKernel ?? !training) && Device.defaultDevice() == .gpu
         let newRecState = runStateOnlyRecurrence(
             Qwen4GDNChunkedInputs(
                 q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,

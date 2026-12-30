@@ -40,7 +40,7 @@ def pin(identity, **state):
 
 
 class OSVScanTest(unittest.TestCase):
-    def scan(self, pins):
+    def scan(self, pins, source=None):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
         curl = os.path.join(d, "curl")
@@ -52,12 +52,33 @@ class OSVScanTest(unittest.TestCase):
             json.dump({"pins": pins, "version": 2}, f)
         queries = os.path.join(d, "queries")
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], OSV_QUERIES=queries)
-        result = subprocess.run(["bash", AUDIT, "--osv-only", resolved], capture_output=True, text=True, env=env, timeout=30)
+        args = ["bash", AUDIT]
+        if source is None:
+            args.extend(["--osv-only", resolved])
+        else:
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+            os.mkdir(os.path.join(d, "Sources"))
+            with open(os.path.join(d, ".gitignore"), "w") as f:
+                f.write(".env\n")
+            with open(os.path.join(d, "Sources", "Sample.swift"), "w") as f:
+                f.write(source)
+        result = subprocess.run(args, cwd=d, capture_output=True, text=True, env=env, timeout=30)
         sent = []
         if os.path.exists(queries):
             with open(queries) as stream:
                 sent = [json.loads(line) for line in stream]
         return result, sent
+
+    def test_sql_desc_is_not_des(self):
+        sql = 'let order = "SELECT n FROM t ORDER BY n DESC;"\nlet index = "CREATE INDEX idx ON t(n DESC);"'
+        pins = [pin("lib", version="1.0.0")]
+        clean, _ = self.scan(pins, sql)
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+        for name in ("DES", "kCCAlgorithm3DES", "DESCipher", "Insecure.MD5", "Insecure.SHA1", "RC4"):
+            with self.subTest(name=name):
+                result, _ = self.scan(pins, sql + "; let algorithm = " + name)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Weak cryptographic algorithms detected", result.stdout)
 
     def test_a_revision_only_pin_is_queried_by_its_commit(self):
         result, sent = self.scan([pin("lib", revision="0123abcd", version=None), pin("nio", revision="ffff", version="2.1.0")])

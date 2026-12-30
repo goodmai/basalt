@@ -31,6 +31,9 @@ public struct CaleSurgeryCarveCommand: AsyncParsableCommand {
     @Option(name: [.customLong("out"), .customLong("out-dir")], help: "Output directory for packed_moe safetensors and cartridge_meta.json")
     public var out: String?
 
+    @Flag(name: .customLong("no-verify-reload"), help: "Skip reloading the exported packed_moe bundle through CaleNativeLoader")
+    public var noVerifyReload: Bool = false
+
     public init() {}
 
     public func buildSurgeryArguments() -> [String] {
@@ -54,24 +57,15 @@ public struct CaleSurgeryCarveCommand: AsyncParsableCommand {
         } catch {
             throw ValidationError(error.localizedDescription)
         }
-        let carveSpec = try CaleCircuitCarverMLX.loadSpec(from: options.specPath, allowedRoots: allowedRoots)
-        let config = Self.buildCarveConfig(mode: options.mode, spec: carveSpec)
-        let donorWeights: CaleDonorMoEWeights?
-        if options.auditOnly {
-            donorWeights = nil
-        } else {
-            _ = try CaleCircuitCarverMLX.auditOverlap(spec: carveSpec)
-            donorWeights = try CaleCircuitCarverMLX.loadDonorWeights(
-                from: carveSpec, specPath: options.specPath, allowedRoots: allowedRoots
-            )
-        }
-        let outURL = options.outDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        let report = try CaleCircuitCarverMLX.carve(
-            spec: carveSpec,
-            donorWeights: donorWeights,
-            config: config,
+        let request = CaleSurgeryCarveRequest(
+            specPath: options.specPath,
+            mode: options.mode.rawValue,
             auditOnly: options.auditOnly,
-            outputDirectory: outURL,
+            outDir: options.outDir,
+            verifyReload: !noVerifyReload
+        )
+        let (report, _) = try CaleCircuitCarverMLX.executeFromSpecFile(
+            request: request,
             allowedRoots: allowedRoots
         )
         return (report, try Self.encodeJSON(report))

@@ -144,6 +144,12 @@ public enum CaleCheckpointManifestCore: Sendable {
         return manifest
     }
     public static func load(from checkpointRoot: URL) throws(CaleManifestError) -> CaleCheckpointManifest {
+        try loadSource(from: checkpointRoot).manifest
+    }
+
+    static func loadSource(
+        from checkpointRoot: URL
+    ) throws(CaleManifestError) -> (manifest: CaleCheckpointManifest, data: Data) {
         guard let rootCan = PosixIO.realpath(checkpointRoot.path), PosixIO.isDirectory(path: rootCan) else { throw .ioError("checkpoint root is not an accessible directory") }
         let entries: [String]
         do { entries = try FileManager.default.contentsOfDirectory(atPath: rootCan).sorted() }
@@ -152,7 +158,8 @@ public enum CaleCheckpointManifestCore: Sendable {
         let manifestData = try readContainedFile(relativePath: manifestName, under: checkpointRoot, maxBytes: maxManifestBytes)
         var pleData: Data?
         if entries.contains("ple-store.json") { pleData = try readContainedFile(relativePath: "ple-store.json", under: checkpointRoot, maxBytes: maxPLEStoreBytes) }
-        return try parse(manifestData: manifestData, pleStoreData: pleData, checkpointRoot: checkpointRoot, requireExistingFiles: true)
+        let manifest = try parse(manifestData: manifestData, pleStoreData: pleData, checkpointRoot: checkpointRoot, requireExistingFiles: true)
+        return (manifest, manifestData)
     }
     public static func validate(_ manifest: CaleCheckpointManifest, checkpointRoot: URL? = nil, requireExistingFiles: Bool = false) -> [CaleManifestValidationIssue] {
         var issues: [CaleManifestValidationIssue] = []

@@ -160,7 +160,7 @@ public struct ModelCache: Sendable {
         json("generation_config.json", at: dir)
     }
 
-    private static let maxConfigBytes = 4_194_304
+    private static let maxConfigBytes = 16_777_216
 
     private static func json(_ name: String, at dir: URL) -> [String: Any]? {
         let fileURL = dir.appendingPathComponent(name)

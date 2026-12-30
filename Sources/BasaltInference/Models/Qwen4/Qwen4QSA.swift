@@ -436,7 +436,7 @@ package final class Qwen4Attention: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "q_norm") var qNorm: Qwen4RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: Qwen4RMSNorm
-    @ModuleInfo(key: "indexer") var indexer: Qwen4QSAIndexer
+    @ModuleInfo(key: "indexer") var indexer: Qwen4QSAIndexer?
 
     package init(_ config: Qwen4Configuration) {
         self.numHeads = config.numAttentionHeads
@@ -497,7 +497,7 @@ package final class Qwen4Attention: Module {
            let qM = qProj as? MACaQQuantizedLinear,
            let kM = kProj as? MACaQQuantizedLinear,
            let vM = vProj as? MACaQQuantizedLinear,
-           let iM = indexer.indexQKProj as? MACaQQuantizedLinear,
+           let iM = indexer?.indexQKProj as? MACaQQuantizedLinear,
            Self.isStandardMACaQ(qM), Self.isStandardMACaQ(kM), Self.isStandardMACaQ(vM), Self.isStandardMACaQ(iM),
            let rots = Qwen4TierB2Kernels.quadWHT64(
                hiddenStates, preQ: qM.preScale, preK: kM.preScale, preV: vM.preScale, preI: iM.preScale

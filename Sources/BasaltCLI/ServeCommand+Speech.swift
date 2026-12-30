@@ -101,6 +101,7 @@ extension ServeCommand {
         } ?? servedDecisions(loadedDecisions, gate: boot.orchestrator.gate, besideDecode: plan.runsBesideDecode("decide"))
 
         try await load(boot.orchestrator, from: boot.resolvedPath)
+        let cale = try await configureCaleRuntime(engine: boot.engine, orchestrator: boot.orchestrator, modelPath: boot.resolvedPath)
         var stages = try await loadPipelineStages(perceivePaths, plan: plan)
         let start = ComposeStart(
             chat: boot.orchestrator,
@@ -134,16 +135,12 @@ extension ServeCommand {
         try await prepare(boot.orchestrator, virtualKeys: boot.config.virtualKeys, memory: memory)
         if startREST { log("REST → http://\(boot.config.host):\(boot.config.restPort)") }
         if startMCP  { log("MCP → JSON-RPC 2.0 on stdin/stdout") }
-        let mcpServer = startMCP ? try makeMCPServer(
-            orchestrator: boot.orchestrator, resolvedPath: boot.resolvedPath, decisions: decisions, stages: stages,
-            pipelines: host?.registry, imageSynthesizer: activeImage).withVideoSynthesizer(activeVideo).withEmbeddings(embeddings) : nil
-        let launch = ServerLaunch(
-            config: boot.config, startREST: startREST, mcpServer: mcpServer, embeddings: embeddings, decisions: decisions,
-            pipeline: stages, pipelines: host?.registry, compose: host.map(\.control),
-            statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
-            announceReady: network.announceReady, speechSynthesizer: activeSpeech, duplexSpeech: activeDuplex, imageSynthesizer: activeImage,
-            videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter(), postizBaseURL: mcpOptions.resolvedPostizBaseURL()
+        let runtime = DirectServeRuntimeBundle(
+            embeddings: embeddings, decisions: decisions, stages: stages,
+            pipelines: host?.registry, compose: host.map(\.control), caleCartridges: cale.cartridges
         )
+        let media = DirectServeMediaBundle(speech: activeSpeech, duplex: activeDuplex, image: activeImage, video: activeVideo)
+        let launch = try buildDirectLaunch(boot: boot, startREST: startREST, startMCP: startMCP, runtime: runtime, media: media)
         duplexTransferred = true
         try await Self.runServers(launch, orchestrator: boot.orchestrator)
     }

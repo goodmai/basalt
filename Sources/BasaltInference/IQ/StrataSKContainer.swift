@@ -3,59 +3,12 @@ import CryptoKit
 import Foundation
 import MLX
 
-public struct StrataSKSectionEntry: Sendable, Equatable {
-    public let fileOffset: UInt64
-    public let byteLength: UInt64
-    public let sha256: Data
-    public let sectionID: UInt32
-    public let flags: UInt32
-    public let reserved: UInt64
+public typealias StrataSKSectionEntry = BasaltCore::StrataSKSectionEntry
+public typealias StrataSKExpertEntry = BasaltCore::StrataSKExpertEntry
+public typealias StrataSKTrunkTensorDescriptor = BasaltCore::StrataSKTrunkTensorDescriptor
+public typealias StrataSKManifest = BasaltCore::StrataSKManifest
 
-    public init(
-        fileOffset: UInt64,
-        byteLength: UInt64,
-        sha256: Data,
-        sectionID: UInt32,
-        flags: UInt32 = 0,
-        reserved: UInt64 = 0
-    ) {
-        self.fileOffset = fileOffset
-        self.byteLength = byteLength
-        self.sha256 = sha256
-        self.sectionID = sectionID
-        self.flags = flags
-        self.reserved = reserved
-    }
-}
-
-public struct StrataSKExpertEntry: Sendable, Equatable {
-    public let expertID: UInt16
-    public let guCode: UInt8
-    public let dnCode: UInt8
-    public var classID: UInt16 = 0
-    public var flags: UInt16 = 0
-    public let bodyOffset: UInt64
-    public let bodyBytes: UInt32
-    public let dnOffset: UInt32
-    public var aux0: UInt32 = 0
-    public var aux1: UInt32 = 0
-
-    public init(
-        expertID: UInt16,
-        guCode: UInt8,
-        dnCode: UInt8,
-        bodyOffset: UInt64,
-        bodyBytes: UInt32,
-        dnOffset: UInt32
-    ) {
-        self.expertID = expertID
-        self.guCode = guCode
-        self.dnCode = dnCode
-        self.bodyOffset = bodyOffset
-        self.bodyBytes = bodyBytes
-        self.dnOffset = dnOffset
-    }
-
+extension StrataSKExpertEntry {
     public var skDescriptor: SKExpertDescriptor? {
         guard let gu = SKCode(rawValue: Int32(guCode)),
               let dn = SKCode(rawValue: Int32(dnCode))
@@ -70,71 +23,9 @@ public struct StrataSKExpertEntry: Sendable, Equatable {
     }
 }
 
-public struct StrataSKTrunkTensorDescriptor: Sendable, Codable, Equatable {
-    public let name: String
-    public let format: String
-    public let shape: [Int]
-    public let offset: Int
-    public let bytes: Int
-    public let rotated: Bool?
-
-    public init(
-        name: String,
-        format: String,
-        shape: [Int],
-        offset: Int,
-        bytes: Int,
-        rotated: Bool? = nil
-    ) {
-        self.name = name
-        self.format = format
-        self.shape = shape
-        self.offset = offset
-        self.bytes = bytes
-        self.rotated = rotated
-    }
-}
-
-public struct StrataSKManifest: Sendable, Codable, Equatable {
-    public let formatVersion: Int
-    public let architecture: String?
-    public let targetBPW: Double?
-    public let hasSxd: Bool?
-    public let denseRot: Bool?
-    public let trunkTensors: [StrataSKTrunkTensorDescriptor]
-    public let sidecars: [String: String]?
-
-    enum CodingKeys: String, CodingKey {
-        case formatVersion = "format_version"
-        case architecture
-        case targetBPW = "target_bpw"
-        case hasSxd = "has_sxd"
-        case denseRot = "dense_rot"
-        case trunkTensors = "trunk_tensors"
-        case sidecars
-    }
-
-    public init(
-        architecture: String? = nil,
-        targetBPW: Double? = nil,
-        hasSxd: Bool? = nil,
-        denseRot: Bool? = nil,
-        trunkTensors: [StrataSKTrunkTensorDescriptor],
-        sidecars: [String: String]? = nil
-    ) {
-        self.formatVersion = 1
-        self.architecture = architecture
-        self.targetBPW = targetBPW
-        self.hasSxd = hasSxd
-        self.denseRot = denseRot
-        self.trunkTensors = trunkTensors
-        self.sidecars = sidecars
-    }
-}
-
 public struct StrataSKContainerFile: Sendable {
-    public static let magicBytes: [UInt8] = Array("STRATA\u{00}\u{01}".utf8)
-    public static let headerFrameBytes = 4096
+    public static let magicBytes = StrataSKContainerIndex.magicBytes
+    public static let headerFrameBytes = StrataSKContainerIndex.headerFrameBytes
 
     public let flags: UInt32
     public let profile: UInt16
@@ -215,38 +106,17 @@ extension StrataSKContainerFile {
         } catch {
             throw .weightsCorrupted(path: url.path, reason: error.localizedDescription)
         }
-        guard data.count >= headerFrameBytes,
-              Array(data.prefix(8)) == magicBytes
-        else {
-            throw .weightsCorrupted(path: url.path, reason: "Not a valid .strata v1.1 container")
-        }
-        let flags = readLE(data, at: 8, as: UInt32.self)
-        let profile = readLE(data, at: 12, as: UInt16.self)
-        let nsec = Int(readLE(data, at: 14, as: UInt16.self))
-        guard nsec >= 6, 32 + nsec * 64 <= headerFrameBytes else {
-            throw .weightsCorrupted(path: url.path, reason: "Invalid .strata section count \(nsec)")
-        }
-        let probe = readLE(data, at: 0x10, as: UInt64.self)
-        let tableOffset = probe < UInt64(headerFrameBytes) ? 0x20 : 0x10
-        let sections = try parseSections(data: data, count: nsec, tableOffset: tableOffset)
-        let s0 = sliceSection(sections[0], from: data)
-        let manifest = try parseManifest(section0: s0, fileURL: url)
-        let s1 = sliceSection(sections[1], from: data)
-        let s2 = sliceSection(sections[2], from: data)
-        let s3 = sliceSection(sections[3], from: data)
-        let s4 = sliceSection(sections[4], from: data)
-        let s5 = sliceSection(sections[5], from: data)
-        let dir = try parseExpertDirectory(s3)
+        let index = try StrataSKContainerIndex.read(data: data, url: url)
         return StrataSKContainerFile(
-            flags: flags,
-            profile: profile,
-            sections: sections,
-            manifest: manifest,
-            expertDirectory: dir,
-            trunkData: s1,
-            preKnowingData: s2,
-            expertBodyData: s4,
-            selfCheckData: s5
+            flags: index.flags,
+            profile: index.profile,
+            sections: index.sections,
+            manifest: index.manifest,
+            expertDirectory: index.expertDirectory,
+            trunkData: StrataSKContainerIndex.sliceSection(index.sections[1], from: data),
+            preKnowingData: StrataSKContainerIndex.sliceSection(index.sections[2], from: data),
+            expertBodyData: StrataSKContainerIndex.sliceSection(index.sections[4], from: data),
+            selfCheckData: StrataSKContainerIndex.sliceSection(index.sections[5], from: data)
         )
     }
 
@@ -333,12 +203,9 @@ extension StrataSKContainerFile {
         guard let desc = manifest.trunkTensors.first(where: { $0.name == name }) else {
             throw .weightsCorrupted(path: name, reason: "Missing trunk tensor in .strata manifest")
         }
-        let end = desc.offset + desc.bytes
-        guard desc.offset >= 0, desc.bytes >= 0, end <= trunkData.count else {
-            throw .weightsCorrupted(path: name, reason: "Out-of-bounds trunk slice")
-        }
-        let slice = Data(trunkData[desc.offset ..< end])
-        var floats = try decodeTensorSlice(slice, descriptor: desc)
+        let count = try desc.validatedCount(limit: trunkData.count)
+        let slice = Data(trunkData[desc.offset ..< desc.offset + desc.bytes])
+        var floats = try decodeTensorSlice(slice, descriptor: desc, count: count)
         let shouldUnrotate = desc.rotated ?? (manifest.denseRot == true && desc.shape.count == 2 && (desc.shape.last ?? 0).isMultiple(of: 128))
         if shouldUnrotate, desc.shape.count == 2, (desc.shape[1]).isMultiple(of: 128) {
             let mat = MLXArray(floats, desc.shape)
@@ -353,14 +220,15 @@ extension StrataSKContainerFile {
         guard let desc = manifest.trunkTensors.first(where: { $0.name == name }) else {
             throw .weightsCorrupted(path: name, reason: "Missing trunk tensor in .strata manifest")
         }
-        let end = desc.offset + desc.bytes
-        guard desc.offset >= 0, desc.bytes >= 0, end <= trunkData.count else {
-            throw .weightsCorrupted(path: name, reason: "Out-of-bounds trunk slice")
-        }
-        let slice = Data(trunkData[desc.offset ..< end])
         let shape = desc.shape
-        let count = shape.reduce(1, *)
         let fmt = desc.format.uppercased()
+        if !["U8", "U16", "I32", "U32"].contains(fmt) {
+            let floats = try decodeTrunkFloats(named: name, useMetal: useMetal)
+            let targetDType: DType = fmt == "F32" ? .float32 : (fmt == "F16" ? .float16 : .bfloat16)
+            return MLXArray(floats, shape).asType(targetDType)
+        }
+        let count = try desc.validatedCount(limit: trunkData.count)
+        let slice = Data(trunkData[desc.offset ..< desc.offset + desc.bytes])
         if fmt == "U32" {
             let vals = (0 ..< count).map { i in Self.readLE(slice, at: i * 4, as: UInt32.self) }
             return MLXArray(vals, shape)
@@ -369,100 +237,15 @@ extension StrataSKContainerFile {
             let vals = (0 ..< count).map { i in Int32(bitPattern: Self.readLE(slice, at: i * 4, as: UInt32.self)) }
             return MLXArray(vals, shape)
         }
-        if fmt == "U8" {
-            return MLXArray(Array(slice.prefix(count)), shape)
+        if fmt == "U16" {
+            let vals = (0 ..< count).map { i in Self.readLE(slice, at: i * 2, as: UInt16.self) }
+            return MLXArray(vals, shape)
         }
-        let floats = try decodeTrunkFloats(named: name, useMetal: useMetal)
-        let targetDType: DType = fmt == "F32" ? .float32 : (fmt == "F16" ? .float16 : .bfloat16)
-        return MLXArray(floats, shape).asType(targetDType)
+        return MLXArray(Array(slice.prefix(count)), shape)
     }
 }
 
 extension StrataSKContainerFile {
-    private static func parseSections(data: Data, count: Int, tableOffset: Int) throws(BasaltError) -> [StrataSKSectionEntry] {
-        var list: [StrataSKSectionEntry] = []
-        list.reserveCapacity(count)
-        for i in 0 ..< count {
-            let base = tableOffset + i * 64
-            let fileOffset = readLE(data, at: base, as: UInt64.self)
-            let byteLength = readLE(data, at: base + 8, as: UInt64.self)
-            let sha = Data(data[(base + 16) ..< (base + 48)])
-            let sectionID = readLE(data, at: base + 48, as: UInt32.self)
-            let flags = readLE(data, at: base + 52, as: UInt32.self)
-            let reserved = readLE(data, at: base + 56, as: UInt64.self)
-            guard fileOffset <= UInt64(data.count),
-                  byteLength <= UInt64(data.count) - fileOffset
-            else {
-                throw .weightsCorrupted(path: "section_\(i)", reason: "Corrupt .strata section bounds")
-            }
-            if byteLength > 0, sha.contains(where: { $0 != 0 }) {
-                let actual = Data(SHA256.hash(data: data[Int(fileOffset) ..< Int(fileOffset + byteLength)]))
-                guard actual == sha else {
-                    throw .weightsCorrupted(path: "section_\(sectionID)", reason: "SHA-256 mismatch on .strata section \(sectionID)")
-                }
-            }
-            list.append(StrataSKSectionEntry(
-                fileOffset: fileOffset,
-                byteLength: byteLength,
-                sha256: sha,
-                sectionID: sectionID,
-                flags: flags,
-                reserved: reserved
-            ))
-        }
-        return list.sorted { $0.sectionID < $1.sectionID }
-    }
-
-    private static func sliceSection(_ entry: StrataSKSectionEntry, from data: Data) -> Data {
-        guard entry.byteLength > 0 else { return Data() }
-        return Data(data[Int(entry.fileOffset) ..< Int(entry.fileOffset + entry.byteLength)])
-    }
-
-    private static func parseManifest(section0: Data, fileURL: URL) throws(BasaltError) -> StrataSKManifest {
-        let jsonData: Data
-        if let firstNonWS = section0.first(where: { $0 != 0x20 && $0 != 0x0A && $0 != 0x0D && $0 != 0x09 }),
-           firstNonWS == UInt8(ascii: "{") {
-            jsonData = section0
-        } else {
-            let sidecarURL = URL(fileURLWithPath: fileURL.path + ".manifest.json")
-            guard let sidecar = try? Data(contentsOf: sidecarURL) else {
-                throw .weightsCorrupted(path: sidecarURL.path, reason: "Compressed .strata S0 requires .manifest.json sidecar")
-            }
-            jsonData = sidecar
-        }
-        do {
-            return try JSONDecoder().decode(StrataSKManifest.self, from: jsonData)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "Malformed .strata manifest JSON: \(error.localizedDescription)")
-        }
-    }
-
-    private static func parseExpertDirectory(_ data: Data) throws(BasaltError) -> [StrataSKExpertEntry] {
-        guard data.count.isMultiple(of: 32) else {
-            throw .weightsCorrupted(path: "S3", reason: "Corrupt .strata S3 expert directory size \(data.count)")
-        }
-        let count = data.count / 32
-        var entries: [StrataSKExpertEntry] = []
-        entries.reserveCapacity(count)
-        for i in 0 ..< count {
-            let b = i * 32
-            var entry = StrataSKExpertEntry(
-                expertID: readLE(data, at: b, as: UInt16.self),
-                guCode: data[b + 2],
-                dnCode: data[b + 3],
-                bodyOffset: readLE(data, at: b + 8, as: UInt64.self),
-                bodyBytes: readLE(data, at: b + 16, as: UInt32.self),
-                dnOffset: readLE(data, at: b + 20, as: UInt32.self)
-            )
-            entry.classID = readLE(data, at: b + 4, as: UInt16.self)
-            entry.flags = readLE(data, at: b + 6, as: UInt16.self)
-            entry.aux0 = readLE(data, at: b + 24, as: UInt32.self)
-            entry.aux1 = readLE(data, at: b + 28, as: UInt32.self)
-            entries.append(entry)
-        }
-        return entries
-    }
-
     private static func serializeExpertDirectory(_ entries: [StrataSKExpertEntry]) -> Data {
         var data = Data(count: entries.count * 32)
         for (i, e) in entries.enumerated() {
@@ -481,8 +264,7 @@ extension StrataSKContainerFile {
         return data
     }
 
-    private func decodeTensorSlice(_ data: Data, descriptor: StrataSKTrunkTensorDescriptor) throws(BasaltError) -> [Float] {
-        let count = descriptor.shape.reduce(1, *)
+    private func decodeTensorSlice(_ data: Data, descriptor: StrataSKTrunkTensorDescriptor, count: Int) throws(BasaltError) -> [Float] {
         let fmt = descriptor.format.uppercased()
         if fmt == "F32" {
             return (0 ..< count).map { i in Float(bitPattern: Self.readLE(data, at: i * 4, as: UInt32.self)) }

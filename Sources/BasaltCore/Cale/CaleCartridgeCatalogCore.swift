@@ -317,6 +317,20 @@ public struct CaleSwapState: Sendable, Codable, Equatable {
     public var kvCacheFenceKey: String { "\(activeAlias ?? "backbone"):\(promptCacheEpoch)" }
 }
 
+package struct CaleRequestFence: Sendable, Equatable {
+    package let key: String
+
+    package init(_ key: String) {
+        self.key = key
+    }
+
+    package func validate(current: String?) throws(BasaltError) {
+        guard !key.isEmpty, key == (current ?? CaleSwapState().kvCacheFenceKey) else {
+            throw .serverBusy(retryAfterSeconds: 1)
+        }
+    }
+}
+
 public struct CaleSwapTransition: Sendable, Codable, Equatable {
     public let kind: CaleSwapTransitionKind
     public let token: CaleSwapToken

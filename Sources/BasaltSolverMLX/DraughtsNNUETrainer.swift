@@ -105,10 +105,14 @@ public struct DraughtsNNUETrainConfig: Sendable, Equatable {
     public var epochs: Int = 10
     public var batchSize: Int = 32
     public var learningRate: Float = 0.01
+    public var minLearningRateRatio: Float = 0.10
     public var weightDecay: Float = 1e-4
     public var maxGradNorm: Float = 10.0
     public var seed: UInt64 = 2026
     public var lossConfig: NNUELossConfig = NNUELossConfig()
+    public var checkersCpScale: Float = 240.0
+    public var quantizationAwareRounding: Bool = true
+    public var tierWeights: DraughtsCorpusTierWeights = .default
     public var qa: Int32 = 255
     public var qb: Int32 = 64
     public var scale: Int32 = 400
@@ -122,18 +126,39 @@ public struct DraughtsNNUETrainConfig: Sendable, Equatable {
         catch { throw .invalidConfig("qa, qb, and scale must be positive") }
     }
 
+    public func effectiveLossConfig(for spec: DraughtsVariantSpec) -> NNUELossConfig {
+        var adjusted = lossConfig
+        if spec.prefix == "checkers" {
+            adjusted.cpScale = max(1.0, checkersCpScale)
+        }
+        return adjusted
+    }
+
+    public func scheduledLearningRate(epoch: Int) -> Float {
+        guard epochs > 1, minLearningRateRatio < 1.0 else { return learningRate }
+        let clamped = max(0, min(epochs - 1, epoch))
+        let holdEnd = (epochs - 1) / 2
+        guard clamped > holdEnd else { return learningRate }
+        let span = max(1, (epochs - 1) - holdEnd)
+        let progress = Double(clamped - holdEnd) / Double(span)
+        let cosine = 0.5 * (1.0 + cos(Double.pi * progress))
+        let ratio = Double(minLearningRateRatio) + (1.0 - Double(minLearningRateRatio)) * cosine
+        return Float(Double(learningRate) * ratio)
+    }
+
+    public func safeFeatureWeightLimit(for spec: DraughtsVariantSpec, requested: Float) -> Float {
+        let denom = Double(max(1, (spec.maxPieces + 1) * Int(qa)))
+        let maxSafe = Float(Double(Int16.max - 1) / denom)
+        return min(requested, maxSafe)
+    }
+
+    public func safeOutputWeightLimit(requested: Float) -> Float {
+        let maxSafe = Float(Double(Int16.max - 1) / Double(max(1, Int(qb))))
+        return min(maxSafe, max(requested * 4.0, 8.0))
+    }
+
     public func validate() throws(DraughtsNNUETrainerError) {
-        guard epochs >= 1, batchSize >= 1 else { throw .invalidConfig("epochs and batchSize must be positive") }
-        guard learningRate.isFinite, learningRate > 0, weightDecay.isFinite, weightDecay >= 0 else {
-            throw .invalidConfig("learningRate must be > 0 and weightDecay >= 0")
-        }
-        guard maxGradNorm.isFinite, maxGradNorm > 0 else { throw .invalidConfig("maxGradNorm must be finite and positive") }
-        guard lossConfig.lambda.isFinite, lossConfig.gamma.isFinite, lossConfig.cpScale.isFinite, lossConfig.wdlWeight.isFinite else {
-            throw .invalidConfig("lossConfig scalars must be finite")
-        }
-        if let limit = lossConfig.quantWeightLimit, (!limit.isFinite || limit <= 0) {
-            throw .invalidConfig("quantWeightLimit must be finite and positive")
-        }
+        try validateHyperparameters()
         _ = try quantization()
         let maxQaSquared = Int64(Int32.max) / Int64(Int16.max)
         let qaSq = Int64(qa).multipliedReportingOverflow(by: Int64(qa))
@@ -144,6 +169,27 @@ public struct DraughtsNNUETrainConfig: Sendable, Equatable {
         }
         try Self.validateSpec(draughts100Spec, prefix: "draughts100", squares: 50)
         try Self.validateSpec(checkersSpec, prefix: "checkers", squares: 32)
+    }
+
+    private func validateHyperparameters() throws(DraughtsNNUETrainerError) {
+        guard epochs >= 1, batchSize >= 1 else { throw .invalidConfig("epochs and batchSize must be positive") }
+        guard learningRate.isFinite, learningRate > 0, weightDecay.isFinite, weightDecay >= 0 else {
+            throw .invalidConfig("learningRate must be > 0 and weightDecay >= 0")
+        }
+        guard minLearningRateRatio.isFinite, (0 ... 1).contains(minLearningRateRatio) else {
+            throw .invalidConfig("minLearningRateRatio must be finite within 0...1")
+        }
+        guard maxGradNorm.isFinite, maxGradNorm > 0 else { throw .invalidConfig("maxGradNorm must be finite and positive") }
+        guard checkersCpScale.isFinite, checkersCpScale > 0 else {
+            throw .invalidConfig("checkersCpScale must be finite and positive")
+        }
+        guard lossConfig.lambda.isFinite, lossConfig.gamma.isFinite, lossConfig.cpScale.isFinite, lossConfig.wdlWeight.isFinite else {
+            throw .invalidConfig("lossConfig scalars must be finite")
+        }
+        if let limit = lossConfig.quantWeightLimit, (!limit.isFinite || limit <= 0) {
+            throw .invalidConfig("quantWeightLimit must be finite and positive")
+        }
+        do { try tierWeights.validate() } catch { throw .invalidConfig(error.description) }
     }
 
     private static func validateSpec(_ spec: DraughtsVariantSpec, prefix: String, squares: Int) throws(DraughtsNNUETrainerError) {
@@ -168,6 +214,10 @@ public struct DraughtsNNUETrainResult: Sendable, Codable, Equatable {
     public let draughts100SampleCount: Int
     public let checkersSampleCount: Int
     public let exportedPath: String?
+    public let exportedSHA256: String?
+    public let verification: DraughtsNNUEVerificationReport?
+    public let draughts100MaxQuantErrorCp: Float?
+    public let checkersMaxQuantErrorCp: Float?
     public let architecture: String
 }
 
@@ -187,13 +237,14 @@ public final class DraughtsVariantNNUEModel: Module {
         let ftStd = Float(0.08 / sqrt(Double(max(1, spec.hiddenDims))))
         let outStd = Float(0.08 / sqrt(Double(max(1, spec.hiddenDims * 2))))
         _ftWeight.wrappedValue = MLXRandom.normal([spec.featureCount, spec.hiddenDims], dtype: .float32, key: MLXRandom.key(seed)) * MLXArray(ftStd)
-        _ftBias.wrappedValue = MLXArray.zeros([spec.hiddenDims], dtype: .float32)
+        _ftBias.wrappedValue = MLXArray([Float](repeating: 0.15, count: spec.hiddenDims), [spec.hiddenDims])
         _outWeight.wrappedValue = MLXRandom.normal([spec.phaseBucketCount, spec.hiddenDims * 2], dtype: .float32, key: MLXRandom.key(seed &+ 1)) * MLXArray(outStd)
         _outBias.wrappedValue = MLXArray.zeros([spec.phaseBucketCount], dtype: .float32)
         _wdlHead.wrappedValue = Linear(spec.hiddenDims * 2, 3)
         super.init()
         let wdlInit = MLXRandom.normal([3, spec.hiddenDims * 2], dtype: .float32, key: MLXRandom.key(seed &+ 2)) * MLXArray(outStd)
         wdlHead.update(parameters: ModuleParameters.unflattened(["weight": wdlInit, "bias": MLXArray.zeros([3], dtype: .float32)]))
+        eval(self)
     }
 
     public init(dequantizedFrom variant: DraughtsVariantNNUE) {
@@ -209,23 +260,52 @@ public final class DraughtsVariantNNUEModel: Module {
         super.init()
     }
 
-    public func forward(stmMatrix: MLXArray, nstmMatrix: MLXArray, bucketIndices: MLXArray) -> (scoreCp: MLXArray, wdlLogits: MLXArray) {
-        let stmAct = SolverMath.screlu(matmul(stmMatrix, ftWeight) + ftBias)
-        let nstmAct = SolverMath.screlu(matmul(nstmMatrix, ftWeight) + ftBias)
+    public func forward(
+        stmMatrix: MLXArray,
+        nstmMatrix: MLXArray,
+        bucketIndices: MLXArray,
+        quantization: DraughtsNNUEQuantization? = nil
+    ) -> (scoreCp: MLXArray, wdlLogits: MLXArray) {
+        let wFt: MLXArray
+        let bFt: MLXArray
+        let wOut: MLXArray
+        let bOut: MLXArray
+        if let quantization {
+            let qaF = Float(quantization.qa)
+            let qbF = Float(quantization.qb)
+            wFt = Self.fakeQuantize(ftWeight, scale: qaF)
+            bFt = Self.fakeQuantize(ftBias, scale: qaF)
+            wOut = Self.fakeQuantize(outWeight, scale: qbF)
+            bOut = Self.fakeQuantize(outBias, scale: qaF * qbF)
+        } else {
+            wFt = ftWeight; bFt = ftBias; wOut = outWeight; bOut = outBias
+        }
+        let stmAct = SolverMath.screlu(matmul(stmMatrix, wFt) + bFt)
+        let nstmAct = SolverMath.screlu(matmul(nstmMatrix, wFt) + bFt)
         let features = concatenated([stmAct, nstmAct], axis: -1)
-        let wBucket = outWeight.take(bucketIndices, axis: 0)
-        let bBucket = outBias.take(bucketIndices, axis: 0)
+        let wBucket = wOut.take(bucketIndices, axis: 0)
+        let bBucket = bOut.take(bucketIndices, axis: 0)
         let scoreCp = (MLX.sum(features * wBucket, axis: -1) + bBucket) * MLXArray(scoreScale)
         return (scoreCp, wdlHead(features))
     }
 
     public func clampWeights(limit: Float) {
+        clampWeights(featureLimit: limit, outputLimit: max(limit * 4.0, 8.0))
+    }
+
+    public func clampWeights(featureLimit: Float, outputLimit: Float) {
         update(parameters: ModuleParameters.unflattened([
-            "ft_weight": SolverMath.clampQuantizationAware(ftWeight, limit: limit),
-            "ft_bias": SolverMath.clampQuantizationAware(ftBias, limit: limit),
-            "out_weight": SolverMath.clampQuantizationAware(outWeight, limit: limit),
+            "ft_weight": SolverMath.clampQuantizationAware(ftWeight, limit: featureLimit),
+            "ft_bias": SolverMath.clampQuantizationAware(ftBias, limit: featureLimit),
+            "out_weight": SolverMath.clampQuantizationAware(outWeight, limit: outputLimit),
             "out_bias": SolverMath.clampQuantizationAware(outBias, limit: 64.0),
         ]))
+    }
+
+    private static func fakeQuantize(_ x: MLXArray, scale: Float) -> MLXArray {
+        let s = MLXArray(scale)
+        let q = MLX.round(x * s) / s
+        return x + stopGradient(q - x)
     }
 
     public func evaluateFloatCp(samples: [DraughtsNNUETrainSample]) throws(DraughtsNNUETrainerError) -> [Float] {
@@ -248,7 +328,7 @@ public final class DraughtsVariantNNUEModel: Module {
     }
 }
 
-private struct NNUEBatchTensors {
+struct NNUEBatchTensors {
     let stmMatrix, nstmMatrix, bucketIndices, teacherEvalCp, outcomeZ, mask: MLXArray
     let totalWeight: Float
 }
@@ -272,11 +352,28 @@ public enum DraughtsNNUETrainer {
         let nnue: DraughtsNNUE
         do { nnue = try DraughtsNNUE(draughts100: d100Variant, checkers: chkVariant) }
         catch { throw .invalidConfig("Failed to construct DraughtsNNUE bundle") }
-        if let exportURL { try exportSafetensors(nnue, to: exportURL) }
+        let d100QuantErr = try maxQuantErrorCp(model: d100Run.model, variant: d100Variant, samples: draughts100Samples)
+        let chkQuantErr = try maxQuantErrorCp(model: chkRun.model, variant: chkVariant, samples: checkersSamples)
+        let verification: DraughtsNNUEVerificationReport
+        if let exportURL {
+            verification = try exportAndVerifySafetensors(nnue, to: exportURL)
+        } else {
+            let encoded = try encodeSafetensors(nnue)
+            do {
+                verification = try DraughtsNNUE.verifySafetensorsData(encoded).report
+            } catch {
+                throw .invalidConfig("In-memory safetensors verification failed: \(error)")
+            }
+        }
+        guard verification.draughts100.int16AccumulatorSafe, verification.checkers.int16AccumulatorSafe else {
+            throw .quantizationOverflow("Quantized weights exceed safe INT16 accumulator bounds")
+        }
         let result = DraughtsNNUETrainResult(
             draughts100Metrics: d100Run.metrics, checkersMetrics: chkRun.metrics,
             draughts100SampleCount: draughts100Samples.count, checkersSampleCount: checkersSamples.count,
-            exportedPath: exportURL?.path, architecture: architectureName
+            exportedPath: exportURL?.path, exportedSHA256: verification.sha256, verification: verification,
+            draughts100MaxQuantErrorCp: d100QuantErr, checkersMaxQuantErrorCp: chkQuantErr,
+            architecture: architectureName
         )
         return (nnue, result)
     }
@@ -295,6 +392,7 @@ public enum DraughtsNNUETrainer {
         var metrics: [DraughtsNNUEEpochMetrics] = []
         metrics.reserveCapacity(config.epochs)
         for epoch in 0 ..< config.epochs {
+            optimizer.learningRate = config.scheduledLearningRate(epoch: epoch)
             let order = shuffledIndices(count: samples.count, seed: config.seed &+ seedOffset &+ UInt64(epoch) &* 0x9E37_79B9_7F4A_7C15)
             metrics.append(try runEpoch(model: model, optimizer: optimizer, samples: samples, order: order, config: config, epochIndex: epoch))
         }
@@ -305,6 +403,11 @@ public enum DraughtsNNUETrainer {
         model: DraughtsVariantNNUEModel, optimizer: AdamW, samples: [DraughtsNNUETrainSample],
         order: [Int], config: DraughtsNNUETrainConfig, epochIndex: Int
     ) throws(DraughtsNNUETrainerError) -> DraughtsNNUEEpochMetrics {
+        let qatQuant: DraughtsNNUEQuantization? = if config.quantizationAwareRounding {
+            try config.quantization()
+        } else {
+            nil
+        }
         var (totalSum, scoreSum, wdlSum, weightSum) = (0.0, 0.0, 0.0, 0.0)
         var start = 0
         while start < order.count {
@@ -317,7 +420,7 @@ public enum DraughtsNNUETrainer {
                 start = end
                 continue
             }
-            let step = try trainStep(model: model, optimizer: optimizer, batch: batch, config: config)
+            let step = try trainStep(model: model, optimizer: optimizer, batch: batch, config: config, quantization: qatQuant)
             let w = Double(batch.totalWeight)
             totalSum += Double(step.total) * w; scoreSum += Double(step.score) * w
             wdlSum += Double(step.wdl) * w; weightSum += w
@@ -331,21 +434,31 @@ public enum DraughtsNNUETrainer {
     }
 
     private static func trainStep(
-        model: DraughtsVariantNNUEModel, optimizer: AdamW, batch: NNUEBatchTensors, config: DraughtsNNUETrainConfig
+        model: DraughtsVariantNNUEModel, optimizer: AdamW, batch: NNUEBatchTensors,
+        config: DraughtsNNUETrainConfig, quantization: DraughtsNNUEQuantization?
     ) throws(DraughtsNNUETrainerError) -> (total: Float, score: Float, wdl: Float) {
+        let lossCfg = config.effectiveLossConfig(for: model.spec)
         let vg = valueAndGrad(model: model) { mod, _ -> [MLXArray] in
-            let out = mod.forward(stmMatrix: batch.stmMatrix, nstmMatrix: batch.nstmMatrix, bucketIndices: batch.bucketIndices)
+            let out = mod.forward(
+                stmMatrix: batch.stmMatrix, nstmMatrix: batch.nstmMatrix,
+                bucketIndices: batch.bucketIndices, quantization: quantization
+            )
             let losses = SolverLosses.nnueCombinedLoss(
                 scorePredCp: out.scoreCp, wdlLogits: out.wdlLogits,
                 teacherEvalCp: batch.teacherEvalCp, outcomeZ: batch.outcomeZ,
-                mask: batch.mask, config: config.lossConfig
+                mask: batch.mask, config: lossCfg
             )
             return [losses.total, losses.score, losses.wdl]
         }
         let (vals, grads) = vg(model, [])
         let (clipped, _) = clipGradNorm(gradients: grads, maxNorm: config.maxGradNorm)
         optimizer.update(model: model, gradients: clipped)
-        if let limit = config.lossConfig.quantWeightLimit { model.clampWeights(limit: limit) }
+        if let limit = config.lossConfig.quantWeightLimit {
+            model.clampWeights(
+                featureLimit: config.safeFeatureWeightLimit(for: model.spec, requested: limit),
+                outputLimit: config.safeOutputWeightLimit(requested: limit)
+            )
+        }
         eval(vals, optimizer, model.parameters())
         let (total, score, wdl) = (vals[0].item(Float.self), vals[1].item(Float.self), vals[2].item(Float.self))
         guard total.isFinite, score.isFinite, wdl.isFinite else {
@@ -359,44 +472,18 @@ public enum DraughtsNNUETrainer {
     }
 
     public static func exportSafetensors(_ nnue: DraughtsNNUE, to url: URL) throws(DraughtsNNUETrainerError) {
+        _ = try exportAndVerifySafetensors(nnue, to: url)
+    }
+
+    public static func exportAndVerifySafetensors(
+        _ nnue: DraughtsNNUE,
+        to url: URL
+    ) throws(DraughtsNNUETrainerError) -> DraughtsNNUEVerificationReport {
         try DraughtsNNUECodec.exportSafetensors(nnue, to: url, architecture: architectureName)
     }
 }
 
 extension DraughtsNNUETrainer {
-    public static func samplesFromCorpusRecords(
-        _ records: [DraughtsCorpusRecord], cpScale: Float = 410.0
-    ) throws(DraughtsNNUETrainerError) -> (draughts100: [DraughtsNNUETrainSample], checkers: [DraughtsNNUETrainSample]) {
-        guard cpScale.isFinite, cpScale > 0 else { throw .invalidConfig("cpScale must be finite and positive") }
-        var d100: [DraughtsNNUETrainSample] = []
-        var chk: [DraughtsNNUETrainSample] = []
-        for record in records {
-            let (cp, z) = try resolveTargets(record: record, cpScale: cpScale)
-            do {
-                if record.variant == .draughts100 {
-                    d100.append(.from(position: try Draughts100(pdn: record.pdn), teacherEvalCp: cp, outcomeZ: z))
-                } else {
-                    chk.append(.from(position: try Checkers(pdn: record.pdn), teacherEvalCp: cp, outcomeZ: z))
-                }
-            } catch { throw .invalidSample("Failed to parse PDN for record '\(record.id)'") }
-        }
-        return (d100, chk)
-    }
-
-    private static func resolveTargets(record: DraughtsCorpusRecord, cpScale: Float) throws(DraughtsNNUETrainerError) -> (cp: Float, z: Float) {
-        if let cp = record.teacherCP {
-            guard cp.isFinite else { throw .nonFiniteValue("record '\(record.id)' teacher_cp") }
-            let z = record.wdl?.expectedScore ?? Float(1.0 / (1.0 + exp(-Double(cp) / Double(cpScale))))
-            guard z.isFinite, (0 ... 1).contains(z) else { throw .nonFiniteValue("record '\(record.id)' outcomeZ") }
-            return (cp, z)
-        }
-        guard let wdl = record.wdl else { throw .invalidSample("Record '\(record.id)' lacks both teacher_cp and wdl") }
-        let z = wdl.expectedScore
-        guard z.isFinite, (0 ... 1).contains(z) else { throw .nonFiniteValue("record '\(record.id)' wdl") }
-        let p = min(0.99, max(0.01, Double(z)))
-        return (Float(Double(cpScale) * log(p / (1.0 - p))), z)
-    }
-
     static func validateSamples(_ samples: [DraughtsNNUETrainSample], for spec: DraughtsVariantSpec) throws(DraughtsNNUETrainerError) {
         var totalWeight = 0.0
         for sample in samples {
@@ -423,7 +510,7 @@ extension DraughtsNNUETrainer {
         return Double(t.weight)
     }
 
-    fileprivate static func buildBatch(spec: DraughtsVariantSpec, samples: [DraughtsNNUETrainSample]) throws(DraughtsNNUETrainerError) -> NNUEBatchTensors {
+    static func buildBatch(spec: DraughtsVariantSpec, samples: [DraughtsNNUETrainSample]) throws(DraughtsNNUETrainerError) -> NNUEBatchTensors {
         guard !samples.isEmpty else { throw .emptyDataset(spec.prefix) }
         try validateSamples(samples, for: spec)
         let (n, fCount) = (samples.count, spec.featureCount)

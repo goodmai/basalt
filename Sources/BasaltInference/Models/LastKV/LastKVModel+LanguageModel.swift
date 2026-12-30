@@ -88,7 +88,7 @@ private extension LastKVModel {
         if let typed = parameters.kvCache {
             return try resolveTypedDeepQuantSpec(typed, quantizedKVStart: parameters.quantizedKVStart)
         }
-        return resolveLegacyDeepQuantSpec(parameters)
+        return try resolveLegacyDeepQuantSpec(parameters)
     }
 
     func resolveTypedDeepQuantSpec(_ typed: KVCacheConfiguration, quantizedKVStart: Int) throws(BasaltError) -> LastKVDeepQuantSpec? {
@@ -107,21 +107,28 @@ private extension LastKVModel {
         )
     }
 
-    func resolveLegacyDeepQuantSpec(_ parameters: GenerateParameters) -> LastKVDeepQuantSpec? {
-        guard let requested = Self.legacyQuantRequest(parameters),
-              LastKVDeepQuantSpec.supportedBits.contains(requested.bits),
-              let groupSize = Self.compatibleDeepGroupSize(requested: requested.groupSize, headDim: config.headDim) else {
+    func resolveLegacyDeepQuantSpec(_ parameters: GenerateParameters) throws(BasaltError) -> LastKVDeepQuantSpec? {
+        guard let requested = try Self.legacyQuantRequest(parameters) else { return nil }
+        guard LastKVDeepQuantSpec.supportedBits.contains(requested.bits) else {
+            throw .invalidRequestStructure(
+                details: "LastKV deep KV quantization supports only 4-bit or 8-bit affine, got \(requested.bits)-bit"
+            )
+        }
+        guard let groupSize = Self.compatibleDeepGroupSize(requested: requested.groupSize, headDim: config.headDim) else {
             return nil
         }
-        return try? LastKVDeepQuantSpec(bits: requested.bits, groupSize: groupSize)
+        return try LastKVDeepQuantSpec(bits: requested.bits, groupSize: groupSize)
     }
 
-    static func legacyQuantRequest(_ parameters: GenerateParameters) -> (bits: Int, groupSize: Int)? {
+    static func legacyQuantRequest(_ parameters: GenerateParameters) throws(BasaltError) -> (bits: Int, groupSize: Int)? {
         if let rawScheme = parameters.kvScheme {
             switch rawScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "affine4": return (4, 64)
             case "affine8": return (8, 64)
-            default: return nil
+            default:
+                throw .invalidRequestStructure(
+                    details: "LastKV deep KV quantization supports only affine4 or affine8 schemes, got \(rawScheme)"
+                )
             }
         }
         guard let bits = parameters.kvBits else { return nil }

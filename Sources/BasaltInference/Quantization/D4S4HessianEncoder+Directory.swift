@@ -52,10 +52,11 @@ extension D4S4HessianEncoder {
         }
         try Task.checkCancellation()
         guard let container = await engine.container else { return [:] }
-        let corpus = (calibrationText?.isEmpty == false ? calibrationText : nil) ?? PVTuner.defaultCalibrationCorpus
+        let customCorpus = calibrationText?.isEmpty == false ? calibrationText : nil
         return try await container.perform { ctx in
             guard !MLXInferenceEngine.skipsTeacherForcedProbe(ctx.model) else { return [:] }
-            let tokens = ctx.tokenizer.encode(text: corpus, addSpecialTokens: false)
+            let tokens = customCorpus.map { ctx.tokenizer.encode(text: $0, addSpecialTokens: false) }
+                ?? Self.buildDefaultCalibrationTokens(using: ctx.tokenizer, config: config)
             let batches = try calibrationTokenBatches(
                 tokens, vocabSize: inputVocabularySize(ctx.model), config: config)
             return try calibrateModel(
@@ -161,6 +162,7 @@ private extension D4S4HessianEncoder {
         root.train(false)
         let blockGroups = MACaQRefiner.groupedBlockKeys(
             in: root, stepSize: config.blockGroupSize, maxHessianBytes: config.maxHessianBytes)
+        let sampleCount = effectiveCalibrationSamples(batches: batches)
         var encodedByBase: [String: D4S4CalibratedPayload] = [:]
         for (gIdx, group) in blockGroups.enumerated() {
             try Task.checkCancellation()
@@ -184,7 +186,8 @@ private extension D4S4HessianEncoder {
                 let (dense, bias) = QTIPQuantizer.extractDenseWeight(target.entry.module)
                 let signs = D4S4MathCore.hadamardSigns(columns: dense.dim(1), seedKey: target.specBase)
                 let encoded = try quantizeProjection(
-                    weight: dense, hessian: rawH, seedKey: target.specBase, config: config)
+                    weight: dense, hessian: rawH, seedKey: target.specBase,
+                    config: config, sampleCount: sampleCount)
                 encodedByBase[target.specBase] = encoded.toCalibratedPayload(signs: signs)
                 try PVTuner.swapModule(target.entry.path, with: D4S4Linear(encoded.storage, bias: bias), in: root)
             }
@@ -200,7 +203,7 @@ private extension D4S4HessianEncoder {
         blocks: Set<String>,
         specBases: Set<String>
     ) -> [(entry: MACaQRefiner.LinearEntry, specBase: String)] {
-        var out: [(MACaQRefiner.LinearEntry, String)] = []
+        var out: [(entry: MACaQRefiner.LinearEntry, specBase: String)] = []
         for (path, mod) in root.namedModules() {
             guard let bKey = MACaQRefiner.blockKey(path), blocks.contains(bKey),
                   type(of: mod) == Linear.self, let lin = mod as? Linear,
@@ -212,7 +215,7 @@ private extension D4S4HessianEncoder {
                 path: path, groupKey: gKey, module: lin, outFeatures: outF, inFeatures: inF)
             out.append((entry, specBase))
         }
-        return out
+        return out.sorted { $0.entry.path < $1.entry.path }
     }
 
     static func resolveSpecBase(for path: String, in specBases: Set<String>) -> String? {
