@@ -104,14 +104,33 @@ jobs:
         output = self.check(1)
         self.assertIn("zizmor match in blob", output)
         self.assertNotIn("private-marker", output)
-        source.write_text(source.read_text().replace("      - run:", "        with:\n          persist-credentials: false\n      - run:"))
+        source.write_text(source.read_text().replace(
+            "      - run:", "        with:\n          persist-credentials: false\n      - run:"))
         self.assertIn("Matches: 0", self.check(0))
+
+    def test_composite_action_location(self):
+        source = self.repo / ".github/actions/private-marker/action.yml"
+        source.parent.mkdir(parents=True)
+        source.write_text("""name: Composite fixture
+description: Synthetic credential persistence test
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - shell: bash
+      run: echo private-marker
+""")
+        output = self.check(1)
+        oid = self.git("rev-parse", "HEAD:.github/actions/private-marker/action.yml")
+        self.assertIn(f"zizmor match in blob {oid[:12]} line", output)
+        self.assertNotIn("private-marker", output)
 
     def test_metadata(self):
         (self.repo / "Metadata.swift").write_text(r'''
-func metadata() {
+func metadata() async throws {
     print(apiKey != nil)
     logger.info("token count \(tokenCount)")
+    logger.info("tokens \(response.tokenCount) of \(request.maxTokens)")
     log("session count \(sessions.count)")
     print("headers \(request.allHTTPHeaderFields?.count ?? 0)")
     let catalog = ModelScopeHubClient(token: BasaltEnvironment.live.msToken)
