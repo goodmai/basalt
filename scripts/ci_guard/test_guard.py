@@ -79,6 +79,20 @@ class GuardTests(unittest.TestCase):
             'let key = network.virtualKeys[0].key\n logger.error(key)',
         ])
 
+    def test_subscription_sessions(self):
+        self.expect_blocked_samples([
+            'let item = try await subscription.currentSession()\n print(item)',
+            'dump(try await subscription.activeSession)',
+            'guard let item = account.sessionKey else { return }\n logger.warn(item)',
+            'if let item = try await account.getSession() { print(item) }',
+            'let item: SubscriptionSession = stored\n dump(item)',
+            'var item: AuthSession = stored\n logger.info(item)',
+            'func record(_ item: OAuthSession) { logger.error(item) }',
+            'let item: SubscriptionSession? = stored\n guard let copy = item else { return }\n debugPrint(copy)',
+            'let item: Foundation.URLCredential = stored\n dump(item)',
+            'let item: HTTPCookie = stored\n debugPrint(item)',
+        ])
+
     def expect_blocked_samples(self, samples):
         for n, body in enumerate(samples):
             (self.repo / f"private-marker-{n}.swift").write_text(
@@ -160,6 +174,10 @@ func metadata() async throws {
     logger.info("token count \(tokenCount)")
     logger.info("tokens \(response.tokenCount) of \(request.maxTokens)")
     log("session count \(sessions.count)")
+    let active = subscription.currentSession
+    print(active != nil)
+    if let value = subscription.activeSession { debugPrint(value.isEmpty) }
+    func request(_ client: URLSession) { print(client.configuration.timeoutIntervalForRequest) }
     print("headers \(request.allHTTPHeaderFields?.count ?? 0)")
     let catalog = ModelScopeHubClient(token: BasaltEnvironment.live.msToken)
     let models = try await catalog.searchModels(filter: query)
