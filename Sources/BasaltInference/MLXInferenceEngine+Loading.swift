@@ -149,6 +149,7 @@ extension MLXInferenceEngine {
         try ModelCapabilities.refuseIncompleteCheckpoint(at: directory, modelType: modelType, path: modelPath)
         try ModelCapabilities.refuseUnsupportedPEFTKVCoDesign(
             configuration.peftKVCoDesign, config: ModelCache.config(at: directory), modelType: modelType, path: modelPath)
+        try LastKVRetentionCacheFactory.validateModelType(modelType, options: configuration.lastKVRetention)
     }
 
     private func gaugeRoPEPlan(_ directory: URL, modelPath: String) throws(BasaltError) -> (layout: GaugeRoPELayout?, codecs: [Int: GaugeRoPECodec]) {
@@ -240,6 +241,7 @@ extension MLXInferenceEngine {
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
         let (activeBytes, turnToken) = try await loaded.perform {
             try Self.validateLoadedModel($0.model, modelPath: modelPath)
+            try LastKVRetentionCacheFactory.configureLoadedModel($0.model, options: cfg.lastKVRetention)
             try PrismHadamard.prepareLoaded($0.model)
             MACaQSwitchLinear.runInScaleDType($0.model)
             if let photon = $0.model as? PHOTONModel, cfg.photonDecodeBoost.isActive {

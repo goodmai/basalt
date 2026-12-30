@@ -85,15 +85,19 @@ extension UniversalModelConverter {
         var out: [String: String] = [:]
         for root in [stagedDir, sourceURL] {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { continue }
-            for name in names where name.hasSuffix(".json") || name.hasSuffix(".txt") || name == "tokenizer.model" {
+            for name in names where isStrataSidecar(name) {
                 guard out[name] == nil else { continue }
-                let file = root.appending(component: name)
+                guard let file = UniversalSourceReader.sidecarFile(named: name, in: root) else { continue }
                 if let text = try? String(contentsOf: file, encoding: .utf8) {
                     out[name] = text
                 }
             }
         }
         return out
+    }
+
+    private static func isStrataSidecar(_ name: String) -> Bool {
+        name.hasSuffix(".json") || name.hasSuffix(".txt") || name == "tokenizer.model" || name == "chat_template.jinja"
     }
 
     static func validateStrataOutputDirectory(source: URL, output: URL) throws(BasaltError) {

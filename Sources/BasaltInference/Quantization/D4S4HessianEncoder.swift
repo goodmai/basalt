@@ -215,7 +215,9 @@ private extension D4S4HessianEncoder {
         eval(samples)
         var cfg = EMeansConfig(clusters: targetK, epochs: 2.5, finalizer: .lastEpochMean, seed: seed)
         if samples.dim(0) < targetK * 2 { cfg.revivalInterval = 0 }
-        guard let result = try? EMeans.fit(samples, config: cfg) else { return centeredTableFit() }
+        guard let result = try? EMeans.fit(samples, config: cfg, denseClusterLimit: targetK) else {
+            return centeredTableFit()
+        }
         var cb = concatenated([MLXArray.zeros([1, 4], dtype: .float32), result.centroids.asType(.float32)], axis: 0)
         if emSteps > 0 {
             cb = refineCodebookEM(cb: cb, wRot: wRot, gRMS: gRMS, hDiag: hDiag, steps: emSteps)
@@ -243,14 +245,15 @@ private extension D4S4HessianEncoder {
         let sFlat = scaleVec.reshaped(-1, 1)
         let wFlat = wRot.reshaped(-1, 4)
         let hs = hBroad * sFlat
-        let denomBase = hs * sFlat
+        let contributions = concatenated([hs * wFlat, hs * sFlat], axis: -1)
         let zeroRow = MLXArray.zeros([1, 4], dtype: .float32)
         var current = cb
         for _ in 0 ..< steps {
             let codes = MACaQVQHessianRefiner.assignHessianWeighted(
                 vectors: norm3D, codebook: current, hVec: hVec).reshaped(-1)
-            let numer = MLXArray.zeros([D4S4Constants.codebookSize, 4], dtype: .float32).at[codes].add(hs * wFlat)
-            let denom = MLXArray.zeros([D4S4Constants.codebookSize, 4], dtype: .float32).at[codes].add(denomBase)
+            let sums = codebookSums(contributions, codes: codes)
+            let numer = sums[0..., ..<4]
+            let denom = sums[0..., 4...]
             let ratio = numer / maximum(denom, Float(1e-12))
             let updated = which(isFinite(ratio) .&& (denom .> Float(1e-12)), ratio, current)
             current = concatenated([zeroRow, updated[1...]], axis: 0)
@@ -295,6 +298,19 @@ private extension D4S4HessianEncoder {
 }
 
 extension D4S4HessianEncoder {
+    static func codebookSums(_ values: MLXArray, codes: MLXArray) -> MLXArray {
+        let k = D4S4Constants.codebookSize
+        let ids = MLXArray((0 ..< k).map(Int32.init)).reshaped(k, 1)
+        let chunk = 4_194_304 / k
+        var sums = MLXArray.zeros([k, values.dim(1)], dtype: .float32)
+        for start in stride(from: 0, to: codes.dim(0), by: chunk) {
+            let range = start ..< min(start + chunk, codes.dim(0))
+            let mask = (ids .== codes[range].expandedDimensions(axis: 0)).asType(.float32)
+            sums = sums + matmul(mask, values[range])
+        }
+        return sums
+    }
+
     static func dequantizeRotated(
         codes: MLXArray, rowScales: MLXArray, ladderIndices: MLXArray, ladderF: MLXArray, tableF: MLXArray
     ) -> MLXArray {

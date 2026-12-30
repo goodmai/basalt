@@ -70,14 +70,17 @@ public enum HubPathContainment {
     }
 
     public static func isContainedOrHubBlob(_ fileURL: URL, under directory: URL) -> Bool {
+        containedPath(fileURL, under: directory) != nil
+    }
+
+    package static func containedPath(_ fileURL: URL, under directory: URL) -> String? {
         guard hasRealIntermediateDirectories(fileURL, under: directory),
               let resolvedFile = canonicalPath(fileURL.path),
-              let resolvedRoot = canonicalPath(directory.path) else {
-            return false
-        }
+              let resolvedRoot = canonicalPath(directory.path) else { return nil }
         let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
-        if resolvedFile.hasPrefix(resolvedPrefix) { return true }
-        return isUnderHubBlobs(canonicalPath: resolvedFile, directory: directory)
+        guard resolvedFile.hasPrefix(resolvedPrefix)
+            || isUnderHubBlobs(canonicalPath: resolvedFile, directory: directory) else { return nil }
+        return resolvedFile
     }
 
     public static func isUnderHubBlobs(canonicalPath resolvedFile: String, directory: URL) -> Bool {
@@ -98,8 +101,7 @@ public enum HubPathContainment {
         under directory: URL,
         maxBytes: Int = 16_777_216
     ) throws(BasaltError) -> Data {
-        guard isContainedOrHubBlob(fileURL, under: directory),
-              let resolvedPath = canonicalPath(fileURL.path) else {
+        guard let resolvedPath = containedPath(fileURL, under: directory) else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path escapes model directory")
         }
         do throws(BasaltError) {

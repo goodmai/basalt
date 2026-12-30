@@ -55,6 +55,7 @@ struct GenerationPlan: Equatable, Sendable {
         var defaultReasoningEffort: String? = nil
         var ropeLabel: String? = nil
         var usesTucker3DKV = false
+        var usesLastKVRetention = false
         var lookupChain = false
         var loopCacheTag: String? = nil
     }
@@ -125,7 +126,7 @@ struct GenerationPlan: Equatable, Sendable {
         var plan = cache(precision: precision, settings)
         applySpeculative(to: &plan, request, precision: precision, settings, facts)
         applyCoDesign(to: &plan, tokensOnly: !facts.carriesMoreThanTokens, precision: precision, settings: settings, facts: facts)
-        plan.batchable = settings.capabilities.allows(.batchedDecode) && !settings.usesTucker3DKV && batchable(plan, request, precision: precision, facts)
+        plan.batchable = settings.capabilities.allows(.batchedDecode) && !settings.usesTucker3DKV && !settings.usesLastKVRetention && batchable(plan, request, precision: precision, facts)
         return plan
     }
 
@@ -231,7 +232,7 @@ extension GenerationPlan {
         reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
         guard sameEpoch, cacheEnabled, settings.cacheStorePolicy.allowStore,
-              !settings.ringDistributed, !settings.usesTucker3DKV,
+              !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention,
               settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
         return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: true)

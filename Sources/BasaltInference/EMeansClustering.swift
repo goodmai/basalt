@@ -87,6 +87,12 @@ public enum EMeans {
     }
 
     public static func fit(_ points: MLXArray, config: EMeansConfig) throws(EMeansError) -> EMeansResult {
+        try fit(points, config: config, denseClusterLimit: 64)
+    }
+
+    static func fit(
+        _ points: MLXArray, config: EMeansConfig, denseClusterLimit: Int
+    ) throws(EMeansError) -> EMeansResult {
         guard points.ndim == 2 else {
             throw .invalidRank(expected: 2, actual: points.ndim)
         }
@@ -103,7 +109,9 @@ public enum EMeans {
         var rng = SplitMix64(seed: config.seed)
         let xF32 = points.asType(.float32)
         var state = makeInitialState(points: xF32, config: config, rng: &rng)
-        runEpochs(points: xF32, state: &state, config: config, schedule: schedule, rng: &rng)
+        let k = config.clusters
+        let clusterIds = k <= denseClusterLimit ? MLXArray((0 ..< k).map(Int32.init)).reshaped(k, 1) : nil
+        runEpochs(points: xF32, state: &state, config: config, schedule: schedule, rng: &rng, clusterIds: clusterIds)
         let finalCentroids = finalizedCentroids(state: state, finalizer: config.finalizer, countAxisExpanded: false)
         let summary = evaluateFinal(points: xF32, centroids: finalCentroids, precision: config.assignmentDType)
         eval(finalCentroids, summary.counts)
@@ -275,11 +283,10 @@ private extension EMeans {
         state: inout EMeansLoopState,
         config: EMeansConfig,
         schedule: EMeansSchedule,
-        rng: inout SplitMix64
+        rng: inout SplitMix64,
+        clusterIds: MLXArray?
     ) {
         let n = points.dim(0)
-        let k = config.clusters
-        let clusterIds = k <= 64 ? MLXArray((0 ..< k).map(Int32.init)).reshaped(k, 1) : nil
         let signs = alternatingSigns(dim: points.dim(1))
         var permutation: [Int32] = []
         let useLastEpoch = config.finalizer == .lastEpochMean

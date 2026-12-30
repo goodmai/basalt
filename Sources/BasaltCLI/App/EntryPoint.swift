@@ -111,6 +111,8 @@ public struct BasaltCLI: AsyncParsableCommand {
             DatasetsCommand.self,
             PublishCommand.self,
             MediaAdapterCommand.self,
+            CaleCartridgesCommand.self,
+            CaleSurgeryCommand.self,
             ChangelogCommand.self,
             UpdateCommand.self,
         ],

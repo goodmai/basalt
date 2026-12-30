@@ -5,15 +5,19 @@ import BasaltInference
 
 extension ServeCommand {
     func load(_ orchestrator: some ModelOrchestrating, from path: String) async throws {
-        try validateResidualAdapter(at: URL(fileURLWithPath: path))
+        let modelDirectory = URL(fileURLWithPath: path)
+        try validateResidualAdapter(at: modelDirectory)
+        let probeSchedule = try startupProbeSchedule(at: modelDirectory)
         if let banner = clusteredHead.startupBanner { log(banner) }
         log("Loading model from \(bold(path))…")
+        var loadedModel = false
         do {
-            try await orchestrator.loadModel(path: path)
+            try await orchestrator.loadModel(path: path, deferProbe: probeSchedule.defersBaseProbe)
             await orchestrator.setModelId(targetModel)
-            log("Model ready.")
+            loadedModel = true
+            if !probeSchedule.defersBaseProbe { log("Model ready.") }
         } catch {
-            if targetModel.lowercased().hasSuffix(".gguf") { throw error }
+            if stagedGGUF || targetModel.lowercased().hasSuffix(".gguf") || kvCache.lastKVRetention.budget != nil { throw error }
             switch error {
             case .modelConfigurationInvalid, .modelProbeFailed:
                 log("\(red("[error]")) \(error.localizedDescription)")
@@ -25,8 +29,40 @@ extension ServeCommand {
             }
         }
         try await loadAdapters(into: orchestrator)
+        if loadedModel, let adapterName = probeSchedule.postMountAdapterName {
+            try await runDeferredAdapterProbe(into: orchestrator, adapterName: adapterName)
+            log("Model ready.")
+        }
         try await loadOverlays(into: orchestrator)
         try await loadDKEOverlays(into: orchestrator)
+    }
+
+    func startupProbeSchedule(at directory: URL) throws -> AdapterProbeOrderPolicy.Schedule {
+        let adapterNames = try Self.adapterSources(adapters).keys.sorted()
+        let method = PEFTBaseContext.detect(fromModelDirectory: directory).quantAlignedInitMethod
+        return AdapterProbeOrderPolicy.schedule(
+            probesModel: modelProbe,
+            quantAlignedInitMethod: method,
+            startupAdapterNames: adapterNames,
+            defaultAdapter: defaultAdapter
+        )
+    }
+
+    private func runDeferredAdapterProbe(
+        into orchestrator: some ModelOrchestrating,
+        adapterName: String
+    ) async throws {
+        log("Running ModelProbe post-adapter mount with '\(adapterName)'…")
+        do {
+            try await orchestrator.probeModel(adapterName: adapterName)
+        } catch {
+            await withTaskCancellationShield {
+                await orchestrator.unloadModel()
+            }
+            if stagedGGUF || targetModel.lowercased().hasSuffix(".gguf") { throw error }
+            log("\(red("[error]")) \(error.localizedDescription)")
+            throw ExitCode.failure
+        }
     }
 
     func validateResidualAdapter(at directory: URL) throws {

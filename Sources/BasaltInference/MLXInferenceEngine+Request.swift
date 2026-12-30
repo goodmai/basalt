@@ -457,6 +457,7 @@ extension MLXInferenceEngine {
             defaultReasoningEffort: configuration.reasoningEffort,
             ropeLabel: modelFacts.ropeStatus.ropeLabel,
             usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty,
+            usesLastKVRetention: configuration.lastKVRetention.isEnabled,
             lookupChain: configuration.lookupChain,
             loopCacheTag: configuration.loopCacheTag)
     }

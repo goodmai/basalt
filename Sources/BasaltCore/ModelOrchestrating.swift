@@ -47,6 +47,8 @@ public protocol ModelOrchestrating: Actor {
     func setDocumentTranscriber(_ transcriber: (any DocumentTranscriber)?, imageFallback: Bool)
     func setSpeechFallback(_ fallback: (any AudioTranscriber)?)
     func loadModel(path: String) async throws(BasaltError)
+    func loadModel(path: String, deferProbe: Bool) async throws(BasaltError)
+    func probeModel(adapterName: String?) async throws(BasaltError)
     func unloadModel() async
     func switchModel(to modelId: String) async throws(BasaltError)
     func loadAdapters(_ directories: [String: URL]) async throws(BasaltError)
@@ -97,6 +99,15 @@ public protocol ModelOrchestrating: Actor {
 extension ModelOrchestrating {
     public var supportsResearchTools: Bool { false }
     public var modelEpoch: Int { 0 }
+
+    public func loadModel(path: String, deferProbe: Bool) async throws(BasaltError) {
+        _ = deferProbe
+        try await loadModel(path: path)
+    }
+
+    public func probeModel(adapterName: String?) async throws(BasaltError) {
+        _ = adapterName
+    }
 
     public func activeModelBinding() -> ModelBindingSnapshot {
         ModelBindingSnapshot(modelId: currentModelId, epoch: modelEpoch)

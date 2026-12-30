@@ -2,17 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 
-package struct HiFloat4TensorMeta: Sendable, Codable, Equatable {
-    package var layout: HiFloat4Layout
-    package var originalDType: String
-    package var is3D: Bool?
-
-    package init(layout: HiFloat4Layout, originalDType: String, is3D: Bool? = nil) {
-        self.layout = layout
-        self.originalDType = originalDType
-        self.is3D = is3D
-    }
-
+extension HiFloat4TensorMeta {
     package var resolvedDType: DType {
         switch originalDType.lowercased() {
         case "float16", "f16": .float16
@@ -31,7 +21,7 @@ package struct HiFloat4TensorMeta: Sendable, Codable, Equatable {
 }
 
 package enum FisherQuantHiFloat4MLX {
-    package static let metadataPrefix = "hifloat4."
+    package static let metadataPrefix = HiFloat4TensorMeta.metadataPrefix
     package static let codesSuffix = ".codes"
     package static let s0Suffix = ".s0"
     package static let s1Suffix = ".s1"
@@ -93,21 +83,7 @@ package enum FisherQuantHiFloat4MLX {
         guard codes.dtype == .uint8, s0.dtype == .float32, s1.dtype == .uint8, s2.dtype == .uint16 else {
             throw .corruptedPayload(reason: "unexpected tensor dtype")
         }
-        let layout = meta.layout
-        let is3D = meta.is3D ?? (layout.experts > 1)
-        let padded = try FisherQuantHiFloat4Core.paddedColumnCount(columns: layout.originalColumns, group1Size: layout.group1Size)
-        guard layout.paddedColumns == padded, padded.isMultiple(of: 2), layout.group2Size > 0,
-              layout.experts > 0, layout.originalRows > 0, is3D || layout.experts == 1,
-              layout.paddedColumns.isMultiple(of: layout.group1Size),
-              layout.group1Size.isMultiple(of: layout.group2Size) else {
-            throw .corruptedPayload(reason: "invalid HiFloat4 layout")
-        }
-        let codeShape = is3D ? [layout.experts, layout.originalRows, layout.paddedColumns / 2] : [layout.originalRows, layout.paddedColumns / 2]
-        let g1Shape = is3D ? [layout.experts, layout.originalRows, layout.paddedColumns / layout.group1Size] : [layout.originalRows, layout.paddedColumns / layout.group1Size]
-        let g2Shape = is3D ? [layout.experts, layout.originalRows, layout.paddedColumns / layout.group2Size] : [layout.originalRows, layout.paddedColumns / layout.group2Size]
-        guard codes.shape == codeShape, s0.shape == [layout.experts], s1.shape == g1Shape, s2.shape == g2Shape else {
-            throw .corruptedPayload(reason: "unexpected HiFloat4 tensor shape")
-        }
+        try meta.validateStorage(codes: codes.shape, s0: s0.shape, s1: s1.shape, s2: s2.shape)
     }
 
     package static func decodeWeight(
