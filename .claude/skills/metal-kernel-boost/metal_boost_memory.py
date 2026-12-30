@@ -7,7 +7,6 @@ import datetime
 import fcntl
 import io
 import json
-import math
 import pathlib
 import subprocess
 import sys
@@ -15,7 +14,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, Protocol, TypedDict
+from typing import Any, Final, Literal, Protocol, TypedDict, TypeGuard
 
 EntryKind = Literal["baseline", "hypothesis", "win", "dead_end", "regression", "lesson"]
 BottleneckRegime = Literal[
@@ -402,8 +401,10 @@ class NormalizedRecordDict(_NormalizedRecordOptional):
     tags: list[str]
 
 
-def _is_finite_non_negative_number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(float(value)) and float(value) >= 0.0
+def _is_finite_non_negative_number(value: object) -> TypeGuard[int | float]:
+    if type(value) is not int and type(value) is not float:
+        return False
+    return 0 <= value <= sys.float_info.max
 
 
 def _legacy_record(raw: Mapping[str, object]) -> NormalizedRecordDict:
@@ -470,6 +471,26 @@ def _legacy_record(raw: Mapping[str, object]) -> NormalizedRecordDict:
     }
 
 
+def _record_fields(raw: Mapping[str, object]) -> Mapping[str, object]:
+    if "timestamp" not in raw or ("ts" in raw and raw.get("chip") in CHIPS):
+        return raw
+    legacy = _legacy_record(raw)
+    if "ts" not in raw:
+        return legacy
+    metrics = raw.get("metrics", {})
+    if raw["ts"] != legacy["ts"] or legacy["chip"] == "other" or not isinstance(metrics, dict):
+        raise ValueError("invalid mixed Metal record")
+    if any(not _is_finite_non_negative_number(value) for value in metrics.values()):
+        raise ValueError("invalid mixed Metal metrics")
+    return {
+        **legacy,
+        **raw,
+        "chip": legacy["chip"],
+        "metrics": {**legacy["metrics"], **metrics},
+        "summary": raw.get("summary") or legacy["summary"],
+    }
+
+
 @dataclass(frozen=True)
 class MetalBoostRecord:
     ts: str
@@ -480,7 +501,7 @@ class MetalBoostRecord:
     pattern: BoostPattern
     kernel: str
     summary: str
-    metrics: BoostMetricsDict = field(default_factory=dict)
+    metrics: BoostMetricsDict = field(default_factory=BoostMetricsDict)
     issue: str | None = None
     commit: str | None = None
     parity_ok: bool | None = None
@@ -511,11 +532,7 @@ class MetalBoostRecord:
     def from_json_dict(cls, raw: Mapping[str, object]) -> MetalBoostRecord:
         if not isinstance(raw, Mapping):
             raise ValueError("expected an object")
-        source: Mapping[str, object]
-        if "ts" not in raw and "timestamp" in raw:
-            source = _legacy_record(raw)
-        else:
-            source = raw
+        source = _record_fields(raw)
         metrics_raw = source.get("metrics")
         metrics: BoostMetricsDict = metrics_raw if isinstance(metrics_raw, dict) else {}  # type: ignore[assignment]
         tags_raw = source.get("tags")
@@ -889,7 +906,15 @@ def run_self_test() -> None:
             {"ts": base.ts, "kind": "lesson", "model": "local", "chip": "M4_Pro"}
         )
         assert partial_ts.regime == "unknown" and partial_ts.pattern == "other" and partial_ts.kernel == "unknown"
-        for damaged in [dict(legacy, speedup=True), dict(legacy, speedup=float("inf")),
+        mixed = dict(legacy, ts=base.ts, kernel="decode", summary="", metrics={}, issue="#1800")
+        recovered = MetalBoostRecord.from_json_dict(mixed)
+        assert recovered.chip == "M4_Pro" and recovered.kernel == "decode" and recovered.issue == "#1800"
+        assert recovered.metrics["decode_speedup"] == 1.5 and "bounded tiles" in recovered.summary
+        enriched = MetalBoostRecord.from_json_dict(dict(mixed, summary="new", metrics={"ttft_ms": 8.0}))
+        assert enriched.summary == "new" and enriched.metrics == {**recovered.metrics, "ttft_ms": 8.0}
+        for damaged in [dict(mixed, ts="wrong"), dict(mixed, chip="imaginary"), dict(mixed, metrics=[]),
+                        dict(mixed, metrics={"ttft_ms": float("nan")}),
+                        dict(legacy, speedup=True), dict(legacy, speedup=float("inf")), dict(legacy, speedup=10**400),
                         dict(legacy, decode_tok_s=3), dict(base.to_json_dict(), parity_ok="false"), {}]:
             store.path.write_bytes(original + json.dumps(damaged).encode() + b"\n")
             try:
