@@ -293,6 +293,38 @@ extension HFMultiBitQuantTests {
         #expect(homogeneous?.detectedFormatLabel == "hf:compressed-tensors:4:128")
     }
 
+    @Test("Both integer parsers reject float-only, nested and incompatible compressed weight layouts")
+    func incompatibleCompressedWeights() throws {
+        let integer: [String: Any] = ["type": "int", "num_bits": 4, "strategy": "group", "group_size": 128]
+        let float: [String: Any] = ["type": "float", "num_bits": 8]
+        let a: [String: Any] = ["weights": integer]
+        var invalid: [[String: Any]] = [
+            ["a": ["weights": float]],
+            ["a": ["weights": integer, "nested": ["weights": float]]],
+            ["a": ["weights": integer, "config_groups": ["nested": ["weights": float]]]],
+            ["a": a, "b": ["weights": integer, "format": "float-quantized"]],
+        ]
+        let changes: [String: Any] = [
+            "num_bits": 8, "strategy": "channel", "group_size": 64, "symmetric": false,
+            "block_structure": [128, 128], "zero_point_signed": true,
+        ]
+        for (key, value) in changes {
+            var other = integer
+            other[key] = value
+            invalid.append(["a": a, "b": ["weights": other]])
+        }
+        for groups in invalid {
+            let quant: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": groups]
+            #expect(throws: BasaltError.self) { try HFMultiBitConfigParser.parse(quantizationConfig: quant) }
+            #expect(throws: BasaltError.self) { try HFExternalQuantParser.parse(quantizationConfig: quant) }
+        }
+        let config: [String: Any] = ["quant_method": "compressed-tensors", "config_groups": ["a": a, "b": a]]
+        #expect(try HFExternalQuantParser.parse(quantizationConfig: config)?.detectedFormatLabel == "hf:compressed-tensors:4:128")
+        var gptq = config
+        gptq["format"] = "gptq"
+        #expect(try HFMultiBitConfigParser.parse(quantizationConfig: gptq)?.layout.packingAxis == .inputRows)
+    }
+
     @Test("Canonical directory export converts INT8 W8A8 compressed-tensors shards cleanly")
     func canonicalInt8DirectoryExport() throws {
         let root = FileManager.default.temporaryDirectory.appending(component: "basalt-1747-mb-\(UUID().uuidString)")

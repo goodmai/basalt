@@ -479,24 +479,61 @@ public enum HFMultiBitConfigParser {
     }
 
     static func compressedWeights(_ quant: [String: Any], path: String) throws(BasaltError) -> [String: Any]? {
-        let format = (quant["format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard format != "mixed-precision" else {
-            throw .modelConfigurationInvalid(path: path, reason: "Mixed-precision compressed-tensors requires per-group decoding; a single integer layout cannot represent this checkpoint")
+        let format = (quant["format"] as? String)?.lowercased() ?? "pack-quantized"
+        guard ["pack-quantized", "int-quantized", "gptq"].contains(format) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Unsupported compressed-tensors format requires per-group decoding; expected an integer layout")
         }
-        guard let groups = quant["config_groups"] as? [String: Any] else { return nil }
+        guard let raw = quant["config_groups"] else { return nil }
+        guard let groups = raw as? [String: Any] else {
+            throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors config_groups")
+        }
         var first: [String: Any]?
+        var layout: CompressedLayout?
         for key in groups.keys.sorted() {
-            guard let group = groups[key] as? [String: Any], let weights = group["weights"] as? [String: Any] else { continue }
-            if let first {
-                guard parseInt(first["num_bits"]) == parseInt(weights["num_bits"]),
-                      (first["type"] as? String) == (weights["type"] as? String) else {
-                    throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight types or bit widths require per-group decoding")
-                }
-            } else {
-                first = weights
+            guard let group = groups[key] as? [String: Any],
+                  group["config_groups"] == nil,
+                  !group.values.contains(where: { ($0 as? [String: Any])?["weights"] != nil }) else {
+                throw .modelConfigurationInvalid(path: path, reason: "Invalid or nested compressed-tensors group requires per-group decoding")
             }
+            guard let value = group["weights"], !(value is NSNull) else { continue }
+            guard let weights = value as? [String: Any],
+                  ((group["format"] as? String)?.lowercased() ?? format) == format else {
+                throw .modelConfigurationInvalid(path: path, reason: "Invalid compressed-tensors weights or packing format")
+            }
+            let current = try compressedLayout(weights, quant: quant, path: path)
+            guard layout == nil || layout == current else {
+                throw .modelConfigurationInvalid(path: path, reason: "Mixed compressed-tensors weight layouts require per-group decoding")
+            }
+            layout = current
+            if first == nil { first = weights }
         }
         return first
+    }
+
+    private struct CompressedLayout: Equatable {
+        let bits: Int
+        let strategy: String
+        let groupSize: Int
+        let symmetric: Bool
+        let signedZeroPoint: Bool
+    }
+
+    private static func compressedLayout(
+        _ weights: [String: Any], quant: [String: Any], path: String
+    ) throws(BasaltError) -> CompressedLayout {
+        let strategy = (weights["strategy"] as? String)?.lowercased() ?? "group"
+        guard weights["type"] == nil || (weights["type"] as? String)?.lowercased() == "int",
+              ["group", "channel", "tensor"].contains(strategy),
+              weights["block_structure"] == nil || weights["block_structure"] is NSNull else {
+            throw .modelConfigurationInvalid(path: path, reason: "Expected integer compressed-tensors weights without block scaling")
+        }
+        return CompressedLayout(
+            bits: parseInt(weights["num_bits"] ?? quant["bits"]) ?? 4,
+            strategy: strategy,
+            groupSize: parseInt(weights["group_size"] ?? quant["group_size"]) ?? 128,
+            symmetric: parseBool(weights["symmetric"]) ?? true,
+            signedZeroPoint: parseBool(weights["zero_point_signed"] ?? quant["signed_zp"]) ?? false
+        )
     }
 
     private static func parseIgnored(_ quant: [String: Any]) -> [String] {
