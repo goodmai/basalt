@@ -7,20 +7,24 @@ extension CaleRawWeights {
         exp(-exp(al.asType(.float32)) * softplus(a + bias))
     }
 
+    static func activateDepthwise(_ window: MLXArray, weight: MLXArray) -> MLXArray {
+        let raw: MLXArray
+        if window.dim(1) == weight.dim(1) {
+            let kernel = weight.squeezed(axis: 2).T.asType(.float32)
+            raw = (window.asType(.float32) * kernel).sum(axis: 1, keepDims: true)
+        } else {
+            raw = conv1d(window, weight, groups: weight.dim(0)).asType(.float32)
+        }
+        return silu(raw).asType(window.dtype)
+    }
+
     func linearAttention(_ x: MLXArray, _ p: String, cache: inout CaleRawCoreModel.Cache) throws(BasaltError) -> MLXArray {
         let t = x.dim(0)
         let qkv = try project(x, p + "in_proj_qkv").reshaped([1, t, 8192])
         let window = concatenated([cache.convolution ?? MLXArray.zeros([1, 3, 8192], dtype: x.dtype), qkv], axis: 1)
         cache.convolution = window[0..., (-3)..., 0...]
         let taps = try self(p + "conv1d.weight")
-        let raw: MLXArray
-        if t == 1 {
-            let kernel = taps.squeezed(axis: 1).T.asType(.float32)
-            raw = (window.asType(.float32) * kernel).sum(axis: 1, keepDims: true)
-        } else {
-            raw = conv1d(window, taps.swappedAxes(1, 2), groups: 8192).asType(.float32)
-        }
-        let qkvOut = silu(raw).asType(x.dtype).reshaped([1, t, 64, 128])
+        let qkvOut = Self.activateDepthwise(window, weight: taps.swappedAxes(1, 2)).reshaped([1, t, 64, 128])
         let q = Self.unit(qkvOut[0..., 0..., ..<16, 0...]) * (1 / Float(128).squareRoot())
         let k = Self.unit(qkvOut[0..., 0..., 16 ..< 32, 0...])
         let v = qkvOut[0..., 0..., 32..., 0...]

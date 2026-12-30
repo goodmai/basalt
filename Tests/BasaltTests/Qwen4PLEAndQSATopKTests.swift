@@ -326,10 +326,19 @@ extension Qwen4PLEAndQSATopKTests {
         let fastCache = Qwen4GDNCache()
         _ = layer(prompt, cache: fastCache, useKernel: true)
         _ = layer(verify, cache: fastCache, useKernel: true)
-        #expect(fastCache.verifyWindow?.steps == 6)
+        func verifyPrefix(steps: Int) throws {
+            #expect(fastCache.offset == prompt.dim(1) + steps)
+            if Device.defaultDevice() == .gpu {
+                let window = try #require(fastCache.verifyWindow)
+                #expect(window.steps == steps)
+                #expect(window.inputs.qkv.dim(1) == steps)
+            } else {
+                #expect(fastCache.verifyWindow == nil)
+            }
+        }
+        try verifyPrefix(steps: 6)
         #expect(fastCache.trim(2) == 2)
-        #expect(fastCache.verifyWindow?.steps == 4)
-        #expect(fastCache.verifyWindow?.inputs.qkv.dim(1) == 4)
+        try verifyPrefix(steps: 4)
 
         let ref4Cache = Qwen4GDNCache()
         _ = layer(prompt, cache: ref4Cache, useKernel: false)
@@ -340,8 +349,7 @@ extension Qwen4PLEAndQSATopKTests {
         #expect(abs(fastCache[1]! - ref4Cache[1]!).max().item(Float.self) <= 1e-4)
 
         #expect(fastCache.trim(2) == 2)
-        #expect(fastCache.verifyWindow?.steps == 2)
-        #expect(fastCache.verifyWindow?.inputs.qkv.dim(1) == 2)
+        try verifyPrefix(steps: 2)
         let fastNext = layer(probe, cache: fastCache, useKernel: true)
 
         let ref2Cache = Qwen4GDNCache()

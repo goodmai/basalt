@@ -3,6 +3,12 @@ import Foundation
 import MLX
 import MLXNN
 
+extension Qwen4ExpTextModel {
+    func rotaryDType(_ dtype: DType) -> DType {
+        dtype == .bfloat16 && embedTokens is CaleCompactEmbedding && Device.defaultDevice() == .cpu ? .float32 : dtype
+    }
+}
+
 extension Qwen4ExpModel {
     func installRawCore(
         _ payload: CaleLoadedPayload, from directory: URL

@@ -515,9 +515,15 @@ package final class Qwen4Attention: Module {
         let gate = qGate[0..., 0..., 0..., headDim...].reshaped(b, s, numHeads * headDim)
         let kNormed = kNorm(kOut.reshaped(b, s, numKVHeads, headDim)).transposed(0, 2, 1, 3)
         let v = vOut.reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
-        let qRot = Qwen4RotaryEmbedding.apply(to: qNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
-        let kRot = Qwen4RotaryEmbedding.apply(to: kNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
-        return (qRot, kRot, v, gate, preIdxRot)
+        func rotate(_ input: MLXArray) -> MLXArray {
+            if indexer == nil, cos.dtype == .float32, input.dtype == .bfloat16, Device.defaultDevice() == .cpu {
+                return Qwen4RotaryEmbedding.apply(
+                    to: input.asType(.float32), cos: cos, sin: sin, unsqueezeAxis: 1
+                ).asType(input.dtype)
+            }
+            return Qwen4RotaryEmbedding.apply(to: input, cos: cos, sin: sin, unsqueezeAxis: 1)
+        }
+        return (rotate(qNormed), rotate(kNormed), v, gate, preIdxRot)
     }
 
     private static func isStandardMACaQ(_ layer: MACaQQuantizedLinear) -> Bool {

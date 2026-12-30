@@ -295,7 +295,7 @@ public final class Qwen4ExpTextModel: Module {
             MLXArray(Int32(pastOffset) ..< Int32(pastOffset + s)).reshaped(1, s),
             to: [b, s]
         )
-        let (cos, sin) = rotaryEmb.cosSin(positions: pos, dtype: embeds.dtype)
+        let (cos, sin) = rotaryEmb.cosSin(positions: pos, dtype: rotaryDType(embeds.dtype))
 
         var hyper = (!training ? Qwen4FusedGatedOpsKernel.gatedResidualExpand(embeds, hcCount: hcCount) : nil)
             ?? MLX.tiled(embeds, repetitions: [1, 1, hcCount])
