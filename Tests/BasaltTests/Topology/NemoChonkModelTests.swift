@@ -14,6 +14,33 @@ struct NemoChonkModelTests {
 
     private typealias Stream = NemoChonkExpertStream
 
+    @Test(.enabled(if: path != nil && environment["BASALT_E2E_NANO_STACKED_PATH"] != nil,
+                   "Requires original and stacked Nano checkpoints"))
+    func stackedRoutes() async throws {
+        let original = try #require(Self.path)
+        let stacked = try #require(Self.environment["BASALT_E2E_NANO_STACKED_PATH"])
+        let log = try await ModelRunLog("nano-stacked", modelPath: stacked)
+        defer { log.releaseGPU() }
+        let reference = try LazyWeightStore(directory: URL(fileURLWithPath: original), maxTensorBytes: 1_610_612_736)
+        defer { await withTaskCancellationShield { await reference.close() } }
+        var stream = try Stream(directory: URL(fileURLWithPath: stacked), cacheBytes: 13 << 20)
+        defer { stream.close() }
+        let ids = [0, 31, 32, 511, 31]
+        for group in NemoChonkExpertLayout.groups.sorted() {
+            let index = try #require(Int(group.split(separator: ".")[1]))
+            let layer: Stream.Layer = group == "mtp_layers.0" ? .mtp : .decoder(index)
+            let selected = try await stream.select(layer, ids: ids)
+            try #require(selected.map(\.id) == ids)
+            try #require(selected.allSatisfy { $0.tensors.count == 4 })
+            #expect(stream.bytesRead == 13_369_344)
+            try await compare(selected, layer: layer, with: reference)
+            let hits = try await stream.select(layer, ids: ids.reversed())
+            #expect(hits.elementsEqual(selected.reversed()))
+            #expect(stream.bytesRead == 0)
+        }
+        log.record("routes", "\(NemoChonkExpertLayout.groups.count) groups, original MXFP4 slice equality and cache reuse")
+    }
+
     @Test(.enabled(if: path != nil, "Requires BASALT_E2E=1 and BASALT_E2E_NANO_STREAM_MODEL_PATH"))
     func expertRoutes() async throws {
         let path = try #require(Self.path)

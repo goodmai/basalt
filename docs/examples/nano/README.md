@@ -18,6 +18,17 @@ Run the same command with `--cache-mib 0` for the uncached path. One invocation 
 
 For the 3-bit PV-MACaQ checkpoint, the first route reads 27,622,400 bytes. The next route needs 5,524,480 new bytes if the ten prior pairs fit. An MXFP4 pair uses 3,342,336 bytes, so use at least 32 MiB to hold ten pairs. The byte limit covers retained tensor payload. Caller-owned results, metadata, freshly staged misses and filesystem caching add to process or system memory. A single route can stage at most ten distinct misses.
 
+## Checking duplicate IDs and cache reuse
+
+Set `NANO` to the original MXFP4 checkpoint or the stacked `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` directory and run both selections in one process. Use the original layer numbers for both formats. For example, layer 12 maps to MLX block 7. The stacked reader checks all 28 routed blocks and MTP, then reads only the selected slots. It returns the same byte layout, names and shapes as the original MXFP4 reader.
+
+```sh
+basalt models nano-route "$NANO" --cache-mib 13 \
+  --route 12:0,31,32,511,31 --route 12:511,32,31,0,511
+```
+
+Each result contains five IDs in request order. The first selection reads four distinct pairs (13,369,344 bytes); the second reads zero bytes. With `--cache-mib 0`, both selections read 13,369,344 bytes. These counters measure requested tensor payload, independent of the filesystem cache.
+
 ## Swift API
 
 Use one `NemoChonkExpertStream` value per decoding session in BasaltInference. Select `.decoder(12)` or `.mtp`. Each result contains the expert ID and the original packed slices for w1 followed by w2. MXFP4 uses weight and weight_scale. PV-MACaQ uses weight, scales, biases and pre_scale. A caller must apply the encoding-specific transform before treating them as projections. `clear()` evicts payloads. `close()` also discards the directory index and stops future reads.
@@ -31,6 +42,13 @@ When both the full PV3 directory and the original MXFP4 sample are available, th
 ```sh
 BASALT_E2E=1 BASALT_E2E_NANO_STREAM_MODEL_PATH="$NANO" \
   swift test -c release --filter NemoChonkModelTests
+```
+
+To compare stacked reads with the original checkpoint, set `NANO` to the complete original directory and `STACKED` to the MLX directory. This checks slots 0, 31, 32 and 511 in every routed group and MTP, including a duplicate selection and cache hits.
+
+```sh
+BASALT_E2E=1 BASALT_E2E_NANO_STREAM_MODEL_PATH="$NANO" BASALT_E2E_NANO_STACKED_PATH="$STACKED" \
+  swift test --filter NemoChonkModelTests.stackedRoutes
 ```
 
 Use the shared machine reservation and GPU lock protocol before running real-model checks. Timings cover warm slice selection on the host. A reduction in logical bytes does not establish a cold SSD speedup or a change in end-to-end inference throughput.
