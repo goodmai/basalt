@@ -39,9 +39,18 @@ public enum CaleNativeLoader: Sendable {
     }
 
     public static func loadBucketedLayers(from directory: URL, layout: CaleLoadedLayout) throws(BasaltError) -> CaleLoadedPayload {
-        guard layout.manifest.rawCore == nil, layout.rawCore == nil else { throw invalid(layout.manifestURL.path, "Raw Cale core requires the standalone runtime, not bucket replacements") }
+        guard layout.manifest.rawCore == nil, layout.rawCore == nil else {
+            throw invalid(layout.manifestURL.path, "Raw Cale core requires the standalone runtime, not bucket replacements")
+        }
+        return try loadBucketedLayers(from: directory, layout: layout, scope: .checkpoint)
+    }
+
+    static func loadBucketedLayers(from directory: URL, layout: CaleLoadedLayout, scope: CaleLoadScope) throws(BasaltError) -> CaleLoadedPayload {
+        guard scope != .cartridge || (layout.manifest.rawCore == nil && layout.rawCore == nil) else {
+            throw invalid(layout.manifestURL.path, "Raw Cale core requires the standalone runtime, not bucket replacements")
+        }
         let rootCan = try canonicalRoot(directory), rootURL = URL(fileURLWithPath: rootCan, isDirectory: true)
-        let merged = try loadMergedWeightShards(urls: layout.weightFileURLs, rootCanonical: rootCan)
+        let merged = try loadMergedWeightShards(layout: layout, rootCanonical: rootCan)
         var layers: [Int: BucketedRaggedSwitchGLU] = [:], liveMasks: [Int: MLXArray] = [:], sharedDeltas: [Int: MLXArray] = [:], consumed: Set<String> = []
         for spec in layout.manifest.layers {
             let built = try buildLayerModule(spec: spec, tensors: merged, topology: layout.manifest.topology, path: layout.manifestURL.path)
@@ -49,6 +58,9 @@ public enum CaleNativeLoader: Sendable {
             if let mask = built.liveMask { liveMasks[spec.layerIndex] = mask }
             if let delta = built.sharedDelta { sharedDeltas[spec.layerIndex] = delta }
             consumed.formUnion(built.consumedKeys)
+        }
+        if scope == .cartridge {
+            return CaleLoadedPayload(layout: layout, bucketedLayers: layers, liveExpertMasks: liveMasks, sharedExpertDownDeltas: sharedDeltas)
         }
         let pleStore = try openPLEStore(layout: layout, rootURL: rootURL, rootCanonical: rootCan)
         do throws(BasaltError) {
@@ -60,10 +72,15 @@ public enum CaleNativeLoader: Sendable {
     static func readContainedConfigOrManifestData(in directory: URL, manifestURL: URL) throws(BasaltError) -> (data: Data, path: String) {
         let rootCan = try canonicalRoot(directory)
         if let cfg = try readOptionalContainedBytes(relativePath: "config.json", rootCanonical: rootCan, maxBytes: maxConfigBytes) { return (cfg.data, cfg.url.path) }
+        return (try readManifestData(in: directory, manifestURL: manifestURL), manifestURL.path)
+    }
+
+    static func readManifestData(in directory: URL, manifestURL: URL) throws(BasaltError) -> Data {
+        let rootCan = try canonicalRoot(directory)
         let prefix = rootPrefix(rootCan)
         guard manifestURL.isFileURL, manifestURL.path.hasPrefix(prefix) else { throw invalid(manifestURL.path, "manifest URL escapes root") }
         let res = try readContainedBytes(relativePath: String(manifestURL.path.dropFirst(prefix.count)), rootCanonical: rootCan, maxBytes: CaleCheckpointManifestCore.maxManifestBytes)
-        return (res.data, res.url.path)
+        return res.data
     }
 }
 
@@ -139,16 +156,18 @@ private extension CaleNativeLoader {
         return (VerifiedShard(url: url, rawCore: rawCore, stamp: before), loaded)
     }
 
-    static func loadPinnedSafetensors(url: URL, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
+    static func loadPinnedSafetensors(url: URL, rootCanonical: String, layout: CaleLoadedLayout? = nil) throws(BasaltError) -> [String: MLXArray] {
         let prefix = rootPrefix(rootCanonical)
         guard url.isFileURL, url.path.hasPrefix(prefix) else { throw invalid(url.path, "shard path escapes root") }
-        return try withPinnedSafetensors(relativePath: String(url.path.dropFirst(prefix.count)), rootCanonical: rootCanonical, load: true).arrays
+        let shard = try withPinnedSafetensors(relativePath: String(url.path.dropFirst(prefix.count)), rootCanonical: rootCanonical, load: true, manifest: layout?.manifest)
+        guard shard.info.rawCore == layout?.rawCore else { throw corrupt(url.path, "Raw Cale maps changed during load") }
+        return shard.arrays
     }
 
-    static func loadMergedWeightShards(urls: [URL], rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
+    static func loadMergedWeightShards(layout: CaleLoadedLayout, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
         var merged: [String: MLXArray] = [:]
-        for shardURL in urls {
-            for (key, tensor) in try loadPinnedSafetensors(url: shardURL, rootCanonical: rootCanonical) {
+        for shardURL in layout.weightFileURLs {
+            for (key, tensor) in try loadPinnedSafetensors(url: shardURL, rootCanonical: rootCanonical, layout: layout) {
                 guard merged.updateValue(tensor, forKey: key) == nil else { throw corrupt(shardURL.path, "duplicate tensor key '\(key)'") }
             }
         }
@@ -525,9 +544,7 @@ private extension CaleNativeLoader {
 
     static func loadBackboneTensors(layout: CaleLoadedLayout, merged: [String: MLXArray], consumed: Set<String>, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
         if layout.format == .coldStandaloneRCMBF16v2 {
-            var remaining: [String: MLXArray] = [:]
-            for (k, v) in merged where !consumed.contains(k) { remaining[k] = v }
-            return remaining
+            return merged.filter { !consumed.contains($0.key) }
         }
         guard let backboneURL = layout.backboneURL else { return [:] }
         return try loadPinnedSafetensors(url: backboneURL, rootCanonical: rootCanonical)

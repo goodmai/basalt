@@ -227,12 +227,12 @@ extension W48SimReadyScultaAdapterTests {
 extension W48SimReadyScultaAdapterTests {
     @Test("SimReadyPhysicsConsistencyLoss matches FP64 reference in FP32 and handles invalid hull masks without NaN")
     func consistencyLossReferenceParityAndMasking() throws {
-        let sampleA = try SimReadyScultaSample.from(manifest: Self.makeDishwasherManifest(), semanticCategoryID: 3, semanticVocabSize: 32, maxTokens: 16)
-        let sampleBBase = try SimReadyScultaSample.from(manifest: Self.makeCabinetManifest(), semanticCategoryID: 5, semanticVocabSize: 32, maxTokens: 16)
+        let sampleA = try SimReadyScultaSample.from(manifest: Self.makeDishwasherManifest(), semanticCategoryID: 3, semanticVocabSize: 32)
+        let sampleBBase = try SimReadyScultaSample.from(manifest: Self.makeCabinetManifest(), semanticCategoryID: 5, semanticVocabSize: 32)
         let sampleBInvalid = try SimReadyScultaSample(
             assetID: sampleBBase.assetID, tokenIDs: sampleBBase.tokenIDs, physics: sampleBBase.physics, partHullValid: [true, false]
         )
-        let batcher = try SimReadyScultaBatcher(batchSize: 2, maxSequenceLength: 16, semanticVocabSize: 32, maxParts: 4)
+        let batcher = try SimReadyScultaBatcher(batchSize: 2, semanticVocabSize: 32, maxParts: 4)
         let batch = try batcher.makeBatches(from: [sampleA, sampleBInvalid], order: .preserveOrder)[0]
         let seqLen = batch.inputTokens.dim(1)
         let logits = MLXRandom.normal([2, seqLen, SimReadyScultaTokenizer.vocabSize], dtype: .float32, key: MLXRandom.key(4810)) * Float(0.25)
@@ -307,9 +307,9 @@ extension W48SimReadyScultaAdapterTests {
     @Test("SimReadyScultaAdapter end-to-end valueAndGradStep produces finite non-zero gradients and lowers loss across optimizer steps")
     func adapterEndToEndValueAndGradInTrainMode() throws {
         let encCfg = SimReadyPhysicsEncoderConfig(condDim: 16, hiddenDim: 24, semanticVocabSize: 32, semanticEmbedDim: 8)
-        let sampleA = try SimReadyScultaSample.from(manifest: Self.makeDishwasherManifest(), semanticCategoryID: 2, semanticVocabSize: 32, maxTokens: 32)
-        let sampleB = try SimReadyScultaSample.from(manifest: Self.makeCabinetManifest(), semanticCategoryID: 5, semanticVocabSize: 32, maxTokens: 32)
-        let batcher = try SimReadyScultaBatcher(batchSize: 2, maxSequenceLength: 32, semanticVocabSize: 32, maxParts: 8)
+        let sampleA = try SimReadyScultaSample.from(manifest: Self.makeDishwasherManifest(), semanticCategoryID: 2, semanticVocabSize: 32)
+        let sampleB = try SimReadyScultaSample.from(manifest: Self.makeCabinetManifest(), semanticCategoryID: 5, semanticVocabSize: 32)
+        let batcher = try SimReadyScultaBatcher(batchSize: 2, semanticVocabSize: 32, maxParts: 8)
         let batch = try batcher.makeBatches(from: [sampleA, sampleB], order: .sortedByAssetID, padToMultipleOf: 8)[0]
 
         let adapterCfg = SimReadyScultaAdapterConfig(vocabSize: SimReadyScultaTokenizer.vocabSize, modelDim: 24, physicsEncoder: encCfg)

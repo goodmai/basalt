@@ -135,8 +135,10 @@ public enum ModelFilterMatcher {
         if let primary = facets.quantization {
             candidates.insert(ModelFacetExtractor.normalizeQuantToken(primary))
         }
-        for tag in facets.tags {
-            candidates.insert(ModelFacetExtractor.normalizeQuantToken(tag))
+        if facets.hasPackedManifest != true {
+            for tag in facets.tags {
+                candidates.insert(ModelFacetExtractor.normalizeQuantToken(tag))
+            }
         }
         for raw in requested {
             let wanted = ModelFacetExtractor.normalizeQuantToken(raw)

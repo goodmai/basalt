@@ -7,23 +7,47 @@ import Testing
 
 @Suite("MCPToolFilter expands groups, enforces deny-overrides precedence, and matches the full MCP catalog (#484)")
 struct MCPToolFilterValueTests {
-    @Test("Group.all covers the exact 98 tools in MCPToolCatalog, partitioned into 42 base (39 text + 2 image + 1 video) and 56 experiment tools")
+    @Test("CLI and MCP identify the same CALE manifest that the catalog opens")
+    func caleManifestDiscovery() throws {
+        let filename = CaleCartridgeCatalog.manifestFileName
+        let options = CaleServeOptions.helpMessage(columns: 200).components(separatedBy: "--")
+        for name in ["cartridge ", "cartridge-dir "] {
+            let option = try #require(options.last { $0.hasPrefix(name) })
+            #expect(option.contains(filename))
+        }
+
+        let swap = try #require(MCPToolCatalog.caleToolDescriptors.first { $0.name == "cale_cartridges_swap" })
+        let schema = try #require(swap.inputSchema.rawValue as? [String: Any])
+        let properties = try #require(schema["properties"] as? [String: Any])
+        let alias = try #require(properties["alias"] as? [String: Any])
+        let description = try #require(alias["description"] as? String)
+        #expect(description.contains(filename))
+    }
+
+    @Test("Group.all covers the exact 102 tools in MCPToolCatalog, partitioned into 44 base (41 text + 2 image + 1 video) and 58 experiment tools")
     func catalogCoverage() {
         let fullCatalog = Set(MCPToolCatalog.catalog(researchTools: true, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let baseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let textBaseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: false, includeVideoTools: false).tools.map(\.name))
         #expect(fullCatalog == MCPToolFilter.allTools)
-        #expect(fullCatalog.count == 98)
+        #expect(fullCatalog.count == 102)
         #expect(baseCatalog == MCPToolFilter.defaultBaseTools)
-        #expect(baseCatalog.count == 42)
-        #expect(textBaseCatalog.count == 39)
-        #expect(MCPToolFilter.experimentTools.count == 56)
+        #expect(baseCatalog.count == 44)
+        #expect(textBaseCatalog.count == 41)
+        #expect(MCPToolFilter.experimentTools.count == 58)
         #expect(MCPToolFilter.Group.surgery.tools.isSubset(of: MCPToolFilter.Group.research.tools))
-        #expect(MCPToolFilter.Group.surgery.tools.count == 15)
+        #expect(MCPToolFilter.Group.surgery.tools.count == 17)
+        #expect(MCPToolFilter.Group.serving.tools.contains("cale_cartridges_list"))
+        #expect(MCPToolFilter.Group.serving.tools.contains("cale_cartridges_swap"))
+        #expect(MCPToolFilter.Group.surgery.tools.contains("cale_cartridges_compose"))
+        #expect(MCPToolFilter.Group.surgery.tools.contains("surgery_carve"))
         #expect(MCPToolFilter.Group.surgery.tools.contains("sarm_steer"))
         #expect(MCPToolFilter.Group.surgery.tools.contains("concept_control"))
         #expect(MCPToolFilter.Group.surgery.tools.contains("heretic_pareto_abliterate"))
         #expect(MCPToolFilter.Group.research.tools.contains("sarm_attribute"))
+        #expect(HITLToolPolicy.defaultMutatingTools.contains("cale_cartridges_swap"))
+        #expect(HITLToolPolicy.defaultMutatingTools.contains("cale_cartridges_compose"))
+        #expect(HITLToolPolicy.defaultMutatingTools.contains("surgery_carve"))
     }
 
     @Test("Comma-separated and repeatable selectors expand groups and single tools, and disable overrides enable and researchTools")

@@ -3,11 +3,13 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 
 protocol PrefillTailObservable: LanguageModel {
     var tailModelFamily: PrefillTailModelFamily { get }
     var tailScheduleKind: PrefillTailStrideKind { get }
     var supportsTailCapture: Bool { get }
+    var allowsStatefulTextTailCapture: Bool { get }
     func admitsTailLayer(_ layer: any KVCache) -> Bool
     func prepareObservedTail(
         _ input: LMInput,
@@ -80,28 +82,30 @@ enum HybridTailCheckpointAdapter {
         in tree: PromptCacheTree,
         allowStore: Bool = true
     ) -> Bool {
-        let existingTail = tree.qwenTail?.bytes ?? .zero
-        let budget = PrefillTailBudget.fromByteCounts(
-            byteBudget: tree.byteBudget,
-            ordinaryBytes: tree.byteCount.remaining(after: existingTail),
-            sharedABytes: tree.sharedA.byteCount,
-            snapshotBudget: tree.snapshotByteBudget,
-            snapshotBytes: tree.snapshotByteCount.remaining(after: existingTail)
-        )
         var reducer = PrefillTailSlotReducer()
-        return reducer.install(slot, budget: budget, allowStore: allowStore)
+        return reducer.install(slot, budget: tree.prefillTailBudget(), allowStore: allowStore)
     }
 
     static func coldStartBudget(
         tree: PromptCacheTree,
         observedSnapshotBytes: ByteCount
     ) -> ByteCount {
+        let byteRoom = tree.byteBudget.remaining(after: tree.byteCount + tree.sharedA.byteCount)
+        let snapshotRoom = (tree.snapshotByteBudget ?? tree.byteBudget).remaining(after: tree.snapshotByteCount)
+        guard byteRoom > ByteCount(1), snapshotRoom > ByteCount(1), observedSnapshotBytes >= .zero else {
+            return .zero
+        }
         let reducer = PrefillTailSlotReducer()
-        let allowed = reducer.shouldCaptureOnColdStart(
-            availableRoom: Int(clamping: tree.tailRoom.rawValue),
+        let allowedBytes = reducer.shouldCaptureOnColdStart(
+            availableRoom: Int(clamping: byteRoom.rawValue),
             observedSnapshotBytes: Int(clamping: observedSnapshotBytes.rawValue)
         )
-        return ByteCount(Int64(allowed))
+        let allowedSnapshots = reducer.shouldCaptureOnColdStart(
+            availableRoom: Int(clamping: snapshotRoom.rawValue),
+            observedSnapshotBytes: Int(clamping: observedSnapshotBytes.rawValue)
+        )
+        guard allowedBytes > 0, allowedSnapshots > 0 else { return .zero }
+        return ByteCount(Int64(allowedBytes))
     }
 
     static func admitsLayer(_ layer: any KVCache, family: PrefillTailModelFamily) -> Bool {
@@ -174,7 +178,8 @@ extension HybridTailCheckpointAdapter {
     static func captureDetachedTailSnapshot(
         from cache: PromptCache,
         at end: Int,
-        budget: ByteCount
+        budget: ByteCount,
+        state: LMOutput.State? = nil
     ) -> PromptCache? {
         guard end > 0, budget > .zero, estimatedTailBytes(cache.layers, upTo: end) <= budget else {
             return nil
@@ -187,7 +192,7 @@ extension HybridTailCheckpointAdapter {
         }
         eval(copied.flatMap { $0.innerState() })
         let saved = PromptCache(copied)
-        saved.state = nil
+        saved.state = state
         guard saved.isSnapshot(of: end), saved.tokenCount == end,
               saved.byteCount > .zero, saved.byteCount <= budget
         else { return nil }
@@ -203,8 +208,29 @@ extension HybridTailCheckpointAdapter {
 
     private static func cloneSnapshotLayer(_ layer: any KVCache, at end: Int) -> (any KVCache)? {
         let clone = layer.copy()
+        clone.finalize()
+        if let rotating = clone as? RotatingKVCache {
+            compactRotatingSnapshot(rotating)
+        }
         syncSnapshotOffset(clone, to: end)
         return clone.offset == end ? clone : nil
+    }
+
+    private static func compactRotatingSnapshot(_ rotating: RotatingKVCache) {
+        guard let maxSize = rotating.maxSize, maxSize > 0 else { return }
+        var meta = rotating.metaState
+        guard meta.count >= 7, meta[6] == "false", let keep = Int(meta[0]), keep >= 0, keep < maxSize else { return }
+        let tensors = rotating.state
+        guard tensors.count == 2 else { return }
+        let length = tensors[0].dim(2)
+        guard length > maxSize, Int(meta[4]) == length else { return }
+        let trim = length - maxSize
+        rotating.state = tensors.map { tensor in
+            guard keep > 0 else { return contiguous(tensor[.ellipsis, trim..., 0...]) }
+            return contiguous(concatenated([tensor[.ellipsis, ..<keep, 0...], tensor[.ellipsis, (keep + trim)..., 0...]], axis: 2))
+        }
+        meta[4] = String(maxSize)
+        rotating.metaState = meta
     }
 
     private static func syncSnapshotOffset(_ clone: any KVCache, to end: Int) {
@@ -234,12 +260,37 @@ extension HybridTailCheckpointAdapter {
         return nil
     }
 
+    struct ObservedTailChunk {
+        let end: Int
+        let state: LMOutput.State?
+    }
+
     static func prepareObservedText(
         model: any LanguageModel,
         input: LMInput,
         cache: [any KVCache],
         prefill: PrefillParameters,
         didChunk: (Int) -> Void
+    ) throws -> PrepareResult {
+        var state: LMOutput.State? = nil
+        return try prepareObservedText(
+            model: model,
+            input: input,
+            cache: cache,
+            state: &state,
+            prefill: prefill
+        ) { chunk in
+            if chunk.state == nil { didChunk(chunk.end) }
+        }
+    }
+
+    static func prepareObservedText(
+        model: any LanguageModel,
+        input: LMInput,
+        cache: [any KVCache],
+        state: inout LMOutput.State?,
+        prefill: PrefillParameters,
+        didChunk: (ObservedTailChunk) -> Void
     ) throws -> PrepareResult {
         let stepSize = prefill.resolvedStepSize()
         let y = input.text
@@ -250,21 +301,22 @@ extension HybridTailCheckpointAdapter {
         guard total > stepSize else {
             return .tokens(LMInput.Text(tokens: flatTokens, mask: flatMask))
         }
-        var activeState: LMOutput.State? = nil
+        var activeState = state
         let reserved = prefill.chunking == .remainder ? stepSize : 1
         let activeCache = cache.isEmpty ? nil : cache
-        let processed = try withPreparedCache(cache, lengths: y.sequenceLengths) {
+        let processed = try withPreparedCache(
+            cache, lengths: observedSequenceLengths(for: y, singleRow: singleRow, flatMask: flatMask)
+        ) {
             try prefill.forEachChunk(total: total, reserving: reserved) { range in
                 let chunk = Qwen4Model.slicedTextInput(
                     tokens: flatTokens, mask: flatMask, singleRow: singleRow, range: range
                 ).batchedForForward
                 activeState = model(chunk, cache: activeCache, state: activeState).state ?? activeState
                 asyncEval(cache)
-                if activeState == nil {
-                    didChunk(range.upperBound)
-                }
+                didChunk(ObservedTailChunk(end: range.upperBound, state: activeState))
             }
         }
+        state = activeState
         if processed > 0 { eval(cache) }
         return .tokens(
             Qwen4Model.slicedTextSuffix(tokens: flatTokens, mask: flatMask, singleRow: singleRow, from: processed)
@@ -275,6 +327,7 @@ extension HybridTailCheckpointAdapter {
 extension PrefillTailObservable {
     var tailScheduleKind: PrefillTailStrideKind { .balanced }
     var supportsTailCapture: Bool { true }
+    var allowsStatefulTextTailCapture: Bool { false }
 
     func admitsTailLayer(_ layer: any KVCache) -> Bool {
         HybridTailCheckpointAdapter.admitsLayer(layer, family: tailModelFamily)
@@ -298,35 +351,63 @@ extension PrefillTailObservable {
         budget: ByteCount,
         anchors: inout [PromptCache]
     ) throws -> PrepareResult {
+        var state: LMOutput.State? = nil
+        return try prepareTail(
+            input, cache: cache, state: &state, prefill: prefill, budget: budget, anchors: &anchors
+        )
+    }
+
+    func prepareTail(
+        _ input: LMInput,
+        cache: PromptCache,
+        state: inout LMOutput.State?,
+        prefill: PrefillParameters,
+        budget: ByteCount,
+        anchors: inout [PromptCache]
+    ) throws -> PrepareResult {
         let promptLength = input.text.tokens.ndim > 0 ? input.text.tokens.dim(-1) : 0
         let minWindow = cache.layers.compactMap(\.maxSize).min()
         let schedule = HybridTailCheckpointAdapter.scheduleOptions(
             prefill: prefill, hasPacer: false, strideKind: tailScheduleKind
         )
         guard supportsTailCapture,
+              input.image == nil, input.video == nil, input.audio == nil,
               budget > .zero,
               promptLength >= tailModelFamily.minimumPromptLength(slidingWindow: minWindow),
               let target = PrefillTailScheduleCore.captureBoundary(
                   promptLength: promptLength, hasExistingCut: false, schedule: schedule
               )
         else {
-            return try prepare(input, cache: cache.layers, state: nil, prefill: prefill)
+            return try prepare(input, cache: cache.layers, state: state, prefill: prefill)
         }
         var previous = 0
-        return try prepareObservedTail(input, cache: cache.layers, prefill: prefill) { end in
-            guard end - previous == target.stride else { return }
-            previous = end
-            guard end == target.offset,
+        func recordAnchor(_ chunk: HybridTailCheckpointAdapter.ObservedTailChunk) {
+            guard chunk.end - previous == target.stride else { return }
+            previous = chunk.end
+            guard chunk.end == target.offset,
                   HybridTailCheckpointAdapter.layersReadyForTailCapture(
-                      cache.layers, at: end, admits: admitsTailLayer
+                      cache.layers, at: chunk.end, admits: self.admitsTailLayer
                   ),
                   let saved = HybridTailCheckpointAdapter.captureDetachedTailSnapshot(
-                      from: cache, at: end, budget: budget
+                      from: cache, at: chunk.end, budget: budget, state: chunk.state
                   )
             else { return }
             saved.tailStride = target.stride
-            saved.tailSchedule = tailScheduleKind
+            saved.tailSchedule = self.tailScheduleKind
             anchors.append(saved)
+        }
+        if allowsStatefulTextTailCapture {
+            return try HybridTailCheckpointAdapter.prepareObservedText(
+                model: self,
+                input: input,
+                cache: cache.layers,
+                state: &state,
+                prefill: prefill,
+                didChunk: recordAnchor
+            )
+        }
+        return try prepareObservedTail(input, cache: cache.layers, prefill: prefill) { end in
+            recordAnchor(HybridTailCheckpointAdapter.ObservedTailChunk(end: end, state: nil))
         }
     }
 }
@@ -359,7 +440,7 @@ extension NemotronLightningModel: PrefillTailObservable {
     ) throws -> PrepareResult {
         let armed = Self.hasArmedMamba(in: cache)
         let singleSequence = (input.text.tokens.ndim < 2 || input.text.tokens.dim(0) == 1)
-            && input.text.sequenceLengths == nil
+            && input.text.mask == nil
         let pruneHead = !training
             && singleSequence
             && prefill.lastRowLogitsOnly
@@ -386,6 +467,15 @@ extension GatedDeltaNet2Model: PrefillTailObservable {
 
 extension Qwen35TextModel: PrefillTailObservable {
     var tailModelFamily: PrefillTailModelFamily { .arraysCacheGDN }
+}
+
+extension MLXLLM::Qwen35Model: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .arraysCacheGDN }
+}
+
+extension MLXVLM::Qwen35: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .arraysCacheGDN }
+    var allowsStatefulTextTailCapture: Bool { true }
 }
 
 extension Qwen3NextModel: PrefillTailObservable {
@@ -424,11 +514,27 @@ extension Gemma4TextModel: PrefillTailObservable {
     var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
 }
 
+extension MLXLLM::Gemma4Model: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
+}
+
+extension MLXVLM::Gemma4: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
+}
+
+extension MLXVLM::Gemma4Unified: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
+}
+
 extension Gemma3TextModel: PrefillTailObservable {
     var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
 }
 
 extension MuseGlimmerTextModel: PrefillTailObservable {
+    var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
+}
+
+extension MuseGlimmerVLM: PrefillTailObservable {
     var tailModelFamily: PrefillTailModelFamily { .swaHybrid }
 }
 

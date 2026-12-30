@@ -400,6 +400,10 @@ extension MCPServer {
         case surgeryChallengeVerify = "surgery_challenge_verify"
         case quantCertifyE8M0 = "quant_certify_e8m0"
         case hereticParetoAbliterate = "heretic_pareto_abliterate"
+        case caleCartridgesList = "cale_cartridges_list"
+        case caleCartridgesSwap = "cale_cartridges_swap"
+        case caleCartridgesCompose = "cale_cartridges_compose"
+        case surgeryCarve = "surgery_carve"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -411,6 +415,9 @@ extension MCPServer {
             return result
         }
         if let result = try await runFormalVerificationDiagnostic(tool, args: args) {
+            return result
+        }
+        if let result = try await runCaleExtraDiagnostic(tool, args: args) {
             return result
         }
         return try await runControlExtraDiagnostic(tool, args: args)

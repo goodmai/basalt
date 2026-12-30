@@ -48,7 +48,7 @@ public enum SimReadyUSDAParser {
         try parser.parse(into: &stage)
     }
 
-    fileprivate static func invalid(_ details: String) -> BasaltError { .invalidRequestStructure(details: details) }
+    static func invalid(_ details: String) -> BasaltError { .invalidRequestStructure(details: details) }
 }
 
 private enum USDAToken: Equatable, Sendable {
@@ -58,8 +58,8 @@ private enum USDAToken: Equatable, Sendable {
 
 private struct LocatedUSDAToken: Sendable { let token: USDAToken; let line: Int }
 
-private indirect enum USDAValue: Sendable {
-    case string(String), path(String), asset(String), number(Double), word(String)
+indirect enum USDAValue: Sendable {
+    case string(String), path(String), asset(String), number(Double), word(String), unbounded(positive: Bool)
     case tuple([USDAValue]), array([USDAValue]), dict([(String, USDAValue)])
 }
 
@@ -203,6 +203,14 @@ private struct USDALexer {
 }
 
 private struct USDALayerParser {
+    private static let unboundedAllowedProperties: Set<String> = [
+        "physics:breakForce",
+        "physics:breakTorque",
+        "pxr:usd:physics:breakForce",
+        "pxr:usd:physics:breakTorque",
+        "physics:lowerLimit",
+        "physics:upperLimit",
+    ]
     let tokens: [LocatedUSDAToken]
     let label: String
     let isBase: Bool
@@ -277,7 +285,10 @@ private struct USDALayerParser {
     private mutating func parseProperty(into stage: inout USDAStageState, primPath: String) throws(BasaltError) {
         let propName = try scanDeclarationName(context: "property in '\(primPath)'")
         var value: USDAValue?
-        if current == .equals { index += 1; value = try parseValue() }
+        if current == .equals {
+            index += 1
+            value = try parseValue(allowUnbounded: Self.unboundedAllowedProperties.contains(propName))
+        }
         if current == .lParen { _ = try parseParenMetadata() }
         if current == .semicolon { index += 1 }
         if let value, var record = stage.prims[primPath] {
@@ -303,7 +314,7 @@ private struct USDALayerParser {
         return entries
     }
 
-    private mutating func parseValue() throws(BasaltError) -> USDAValue {
+    private mutating func parseValue(allowUnbounded: Bool = false) throws(BasaltError) -> USDAValue {
         switch current {
         case .string(let s): index += 1; return .string(s)
         case .path(let p): index += 1; return .path(p)
@@ -313,7 +324,7 @@ private struct USDALayerParser {
             if current == .lParen { _ = try parseParenMetadata() }
             return .asset(a)
         case .number(let raw): index += 1; return .number(try Self.parseFiniteDouble(raw, label: label))
-        case .word(let w): index += 1; try Self.rejectNonFiniteToken(w, label: label); return .word(w)
+        case .word(let w): index += 1; return try Self.classifyWordToken(w, allowUnbounded: allowUnbounded, label: label)
         case .lParen: return try parseSequence(close: .rParen, isTuple: true)
         case .lBracket: return try parseSequence(close: .rBracket, isTuple: false)
         case .lBrace: return try parseDictionaryValue()
@@ -437,150 +448,24 @@ private extension USDALayerParser {
     }
 
     static func parseFiniteDouble(_ raw: String, label: String) throws(BasaltError) -> Double {
-        try rejectNonFiniteToken(raw, label: label)
+        _ = try classifyWordToken(raw, allowUnbounded: false, label: label)
         guard let value = Double(raw), value.isFinite else { throw SimReadyUSDAParser.invalid("SimReady \(label) invalid or non-finite float '\(raw)'") }
         return value
     }
 
-    static func rejectNonFiniteToken(_ raw: String, label: String) throws(BasaltError) {
+    static func classifyWordToken(_ raw: String, allowUnbounded: Bool, label: String) throws(BasaltError) -> USDAValue {
         let lower = raw.lowercased()
-        let stripped = lower.hasPrefix("+") || lower.hasPrefix("-") ? String(lower.dropFirst()) : lower
-        if stripped == "nan" || stripped == "inf" || stripped == "infinity" { throw SimReadyUSDAParser.invalid("SimReady \(label) non-finite float '\(raw)' is not permitted") }
-    }
-}
-
-private enum USDAPropertyApplier {
-    private static let axisVectors: [String: SIMD3<Double>] = [
-        "X": SIMD3(1, 0, 0), "Y": SIMD3(0, 1, 0), "Z": SIMD3(0, 0, 1),
-        "-X": SIMD3(-1, 0, 0), "-Y": SIMD3(0, -1, 0), "-Z": SIMD3(0, 0, -1),
-    ]
-
-    static func apply(name: String, value: USDAValue, to record: inout USDAPrimRecord) throws(BasaltError) {
-        if case .word("None") = value { return }
-        if try applyGeometry(name: name, value: value, to: &record) { return }
-        if try applyPhysics(name: name, value: value, to: &record) { return }
-        try applyJointAndSemantics(name: name, value: value, to: &record)
-    }
-
-    private static func applyGeometry(name: String, value: USDAValue, to record: inout USDAPrimRecord) throws(BasaltError) -> Bool {
-        switch name {
-        case "extent": record.extent = try parseExtent(value)
-        case "points": try applyPoints(value, to: &record)
-        case "xformOp:translate": record.translate = try parseVec3(value, name: name)
-        case "xformOp:scale": record.scale = try parseVec3(value, name: name)
-        case "size": record.cubeSize = try parseBounded(value, name: name, positive: true)
-        case "radius": record.radius = try parseBounded(value, name: name, positive: true)
-        case "height": record.height = try parseBounded(value, name: name, positive: true)
-        case "axis":
-            guard case .string(let s) = value, s == "X" || s == "Y" || s == "Z" else {
-                throw SimReadyUSDAParser.invalid("Property 'axis' must be \"X\", \"Y\", or \"Z\"")
+        let isNegative = lower.hasPrefix("-")
+        let stripped = lower.hasPrefix("+") || isNegative ? String(lower.dropFirst()) : lower
+        if stripped == "nan" {
+            throw SimReadyUSDAParser.invalid("SimReady \(label) non-finite float '\(raw)' is not permitted")
+        }
+        if stripped == "inf" || stripped == "infinity" {
+            guard allowUnbounded else {
+                throw SimReadyUSDAParser.invalid("SimReady \(label) non-finite float '\(raw)' is not permitted")
             }
-            record.geomAxis = s
-        default: return false
+            return .unbounded(positive: !isNegative)
         }
-        return true
-    }
-
-    private static func applyPhysics(name: String, value: USDAValue, to record: inout USDAPrimRecord) throws(BasaltError) -> Bool {
-        switch name {
-        case "physics:mass": record.massKg = try parseBounded(value, name: name, positive: false)
-        case "newton:mass": record.newtonMassKg = try parseBounded(value, name: name, positive: false)
-        case "physics:staticFriction": record.staticFriction = try parseBounded(value, name: name, positive: false)
-        case "physics:dynamicFriction": record.dynamicFriction = try parseBounded(value, name: name, positive: false)
-        case "physics:restitution": record.restitution = try parseRestitution(value, name: name)
-        case "newton:staticFriction": record.newtonStaticFriction = try parseBounded(value, name: name, positive: false)
-        case "newton:dynamicFriction": record.newtonDynamicFriction = try parseBounded(value, name: name, positive: false)
-        case "newton:restitution": record.newtonRestitution = try parseRestitution(value, name: name)
-        case "material:binding:physics": record.physicsMaterialBinding = try parseTargetPath(value, name: name, allowEmpty: true)
-        case "material:binding": record.materialBinding = try parseTargetPath(value, name: name, allowEmpty: true)
-        default: return false
-        }
-        return true
-    }
-
-    private static func applyJointAndSemantics(name: String, value: USDAValue, to record: inout USDAPrimRecord) throws(BasaltError) {
-        switch name {
-        case "physics:body0": record.jointBody0 = try parseTargetPath(value, name: name, allowEmpty: true)
-        case "physics:body1": record.jointBody1 = try parseTargetPath(value, name: name, allowEmpty: false)
-        case "physics:axis": record.jointAxis = try parseJointAxis(value)
-        case "physics:lowerLimit": record.jointLowerLimit = try parseNumber(value, name: name)
-        case "physics:upperLimit": record.jointUpperLimit = try parseNumber(value, name: name)
-        case "physics:localPos0": record.jointLocalPos0 = try parseVec3(value, name: name)
-        case "semantic:class", "semantics:labels:class":
-            if case .string(let s) = value, !s.isEmpty { record.semanticClass = s }
-        case "wikidata", "semantics:labels:wikidata":
-            if case .string(let s) = value, !s.isEmpty { record.wikidataID = s }
-        default: break
-        }
-    }
-
-    private static func parseNumber(_ value: USDAValue, name: String) throws(BasaltError) -> Double {
-        guard case .number(let v) = value, v.isFinite else { throw SimReadyUSDAParser.invalid("Property '\(name)' must be a finite number") }
-        return v
-    }
-
-    private static func parseBounded(_ value: USDAValue, name: String, positive: Bool) throws(BasaltError) -> Double {
-        let v = try parseNumber(value, name: name)
-        guard positive ? v > 0 : v >= 0 else { throw SimReadyUSDAParser.invalid("Property '\(name)' must be \(positive ? "> 0" : ">= 0")") }
-        return v
-    }
-
-    private static func parseRestitution(_ value: USDAValue, name: String) throws(BasaltError) -> Double {
-        let v = try parseNumber(value, name: name)
-        guard (0.0 ... 1.0).contains(v) else { throw SimReadyUSDAParser.invalid("Property '\(name)' must be in [0, 1]") }
-        return v
-    }
-
-    private static func parseVec3(_ value: USDAValue, name: String) throws(BasaltError) -> SIMD3<Double> {
-        guard case .tuple(let items) = value, items.count == 3 else { throw SimReadyUSDAParser.invalid("Property '\(name)' must be a 3-element numeric tuple") }
-        return SIMD3(try parseNumber(items[0], name: name), try parseNumber(items[1], name: name), try parseNumber(items[2], name: name))
-    }
-
-    private static func parseExtent(_ value: USDAValue) throws(BasaltError) -> (min: SIMD3<Double>, max: SIMD3<Double>) {
-        guard case .array(let pair) = value, pair.count == 2 else { throw SimReadyUSDAParser.invalid("Property 'extent' must contain [min, max] 3-tuples") }
-        let lo = try parseVec3(pair[0], name: "extent"), hi = try parseVec3(pair[1], name: "extent")
-        guard lo.x <= hi.x, lo.y <= hi.y, lo.z <= hi.z else { throw SimReadyUSDAParser.invalid("Property 'extent' has min > max") }
-        return (lo, hi)
-    }
-
-    private static func applyPoints(_ value: USDAValue, to record: inout USDAPrimRecord) throws(BasaltError) {
-        guard case .array(let items) = value, !items.isEmpty else { return }
-        var lo = SIMD3<Double>(repeating: Double.infinity), hi = SIMD3<Double>(repeating: -Double.infinity)
-        for item in items {
-            let p = try parseVec3(item, name: "points")
-            lo = SIMD3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
-            hi = SIMD3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
-        }
-        (record.pointsMin, record.pointsMax) = (lo, hi)
-    }
-
-    private static func parseJointAxis(_ value: USDAValue) throws(BasaltError) -> SIMD3<Double> {
-        if case .string(let token) = value {
-            guard let axis = axisVectors[token] else { throw SimReadyUSDAParser.invalid("Invalid physics:axis token '\(token)'") }
-            return axis
-        }
-        let v = try parseVec3(value, name: "physics:axis")
-        let mag = (v.x * v.x + v.y * v.y + v.z * v.z).squareRoot()
-        guard mag.isFinite, mag > 0 else { throw SimReadyUSDAParser.invalid("physics:axis vector must be non-zero and finite") }
-        return v / mag
-    }
-
-    private static func parseTargetPath(_ value: USDAValue, name: String, allowEmpty: Bool) throws(BasaltError) -> String? {
-        let raw: String
-        switch value {
-        case .path(let p): raw = p
-        case .array(let items):
-            if items.isEmpty, allowEmpty { return nil }
-            guard let first = items.first, case .path(let p) = first else {
-                throw SimReadyUSDAParser.invalid("Relationship '\(name)' must reference a prim path")
-            }
-            raw = p
-        default: throw SimReadyUSDAParser.invalid("Relationship '\(name)' must reference a prim path")
-        }
-        let normalized = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-        guard normalized.hasPrefix("/"), !normalized.contains("//"), normalized.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F }) else {
-            throw SimReadyUSDAParser.invalid("Relationship '\(name)' has invalid prim path '\(raw)'")
-        }
-        return normalized
+        return .word(raw)
     }
 }

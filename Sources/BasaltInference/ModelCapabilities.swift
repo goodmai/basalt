@@ -286,13 +286,22 @@ struct ModelCapabilities: Equatable, Sendable {
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
             (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType] + LTX25AVDiTModel.supportedModelTypes + Ideogram46Model.supportedModelTypes + Flux3KleinModel.supportedModelTypes + KandinskyImageSR2Model.supportedModelTypes + MagentaRealtime3Model.supportedModelTypes, ModelCapabilities(verified: [])),
-            ([LastKVModel.modelType], ModelCapabilities(verified: [.promptCacheReuse])),
+            ([LastKVModel.modelType], ModelCapabilities(verified: [.promptCacheReuse, .kvQuantization])),
             (PHOTONModel.supportedModelTypes, prefixAndGrammar),
         ]
     }
 }
 
 extension ModelCapabilities {
+    static func refuseStandaloneDFlash2Draft(_ config: [String: Any]?, path: String) throws(BasaltError) {
+        guard let names = config?["architectures"] as? [String], !names.isEmpty,
+              names.allSatisfy({ $0 == "DFlash2DraftModel" }) else { return }
+        throw .modelConfigurationInvalid(
+            path: path,
+            reason: "DFlash2DraftModel is a drafter. Load the matching target with --model and pass this checkpoint with --mtp --mtp-model."
+        )
+    }
+
     static func refuseIncompleteCheckpoint(at directory: URL, modelType: String?, path: String) throws(BasaltError) {
         if modelType == LastKVModel.modelType { try LastKVCheckpoint.preflight(in: directory) }
         if try Inkling2Checkpoint.preflightNeutrinoIfPresent(in: directory, modelType: modelType, path: path) != nil {
@@ -308,6 +317,14 @@ extension ModelCapabilities {
     }
 
     static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
+        if let precision, let modelType, modelType.lowercased() == LastKVModel.modelType {
+            guard precision.isUniformAffine, LastKVDeepQuantSpec.supportedBits.contains(precision.keyBits) else {
+                throw .modelConfigurationInvalid(
+                    path: path,
+                    reason: "model_type '\(modelType)' quantizes only its shared LastKV deep bank in 4-bit or 8-bit affine (--kv-bits 4 or --kv-bits 8), so --kv-bits \(precision) cannot apply")
+            }
+            return
+        }
         guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
         if let modelType, (["deepseek_v3", "deepseek-v3"] + KimiK2Model.supportedModelTypes).contains(modelType.lowercased()) {
             throw .modelConfigurationInvalid(

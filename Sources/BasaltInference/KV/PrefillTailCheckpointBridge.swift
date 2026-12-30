@@ -372,6 +372,7 @@ private extension PrefillTailCheckpointBridge {
         if let arrays = copied as? ArraysCache { target = arrays }
         else if let mamba = copied as? NemotronMambaCache { target = mamba.inner }
         else { throw .layerKindMismatch(layer: index, expected: String(describing: type(of: layer)), actual: String(describing: type(of: copied))) }
+        target.finalize()
         let present = detachArraysSlots(target, slotCount: layout.slotCount, boundaryOffset: boundaryOffset)
         guard present == layout.presentSlots else {
             throw .sparseArraysSlotCountMismatch(layer: index, expected: layout, actual: PrefillTailSparseLayout(slotCount: layout.slotCount, presentSlots: present))
@@ -430,6 +431,7 @@ private extension PrefillTailCheckpointBridge {
         try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowZero: allowsUnset)
         guard !layer.innerState().isEmpty else { throw .missingLayerState(layer: index) }
         let copied = layer.copy()
+        copied.finalize()
         if copied.offset == 0 { syncCustomLayerOffset(copied, to: boundaryOffset) }
         try requireOffset(copied.offset, matches: boundaryOffset, at: index)
         return makeClonedLayer(copied, boundaryOffset: boundaryOffset, sparseLayout: nil, snapshotOnly: copied.isSnapshotOnly)

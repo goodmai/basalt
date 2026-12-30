@@ -19,18 +19,7 @@ extension LaunchOptions {
 
 enum HybridRecurrentCacheEligibility {
     static func preservesTemplateBoundary(_ model: any LanguageModel) -> Bool {
-        let exp = model as? Qwen4ExpModel
-        guard let text = exp?.model ?? (model as? Qwen4MoeVLModel)?.model.languageModel else { return false }
-        let type = text.configuration.base.modelType
-        let moe = type == Qwen4ExpModel.moeModelType || type == Qwen4ExpModel.moeTextModelType
-        return text.modules().contains { layer in
-            if layer is MACaQQuantizedLinear || layer is MACaQSwitchLinear || layer is MACaQStreamedSwitchLinear {
-                return exp != nil
-            }
-            guard moe, layer is QuantizedLinear || layer is QuantizedSwitchLinear,
-                  let linear = layer as? any Quantized else { return false }
-            return linear.mode == .affine && linear.bits == 4 && linear.groupSize == 64
-        }
+        HybridRepeatBoundaryPolicy.preservesTemplateBoundary(model)
     }
 
     static func isEligibleRecurrentLayer(_ layer: any KVCache) -> Bool {

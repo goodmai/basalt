@@ -372,6 +372,7 @@ public final class Qwen4ExpTextModel: Module {
             if layer.isLinear {
                 return Qwen4GDNCache()
             }
+            if layer.selfAttn?.indexer == nil { return KVCacheSimple() }
             return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio, kvQuantMode: kvQuantMode)
         }
     }

@@ -161,6 +161,29 @@ package struct ModelProbe: Codable, Sendable {
 
 extension ModelProbe {
     static let logger = BasaltLogger(module: "ModelProbe")
+    static let lowMemoryThresholdBytes = 12 << 30
+    static let lowMemoryGreedyPrefillStepSize = 16
+
+    static func effectiveProbeStepSize(
+        requested: Int,
+        activeMemoryBytes: Int,
+        thresholdBytes: Int = lowMemoryThresholdBytes
+    ) -> Int {
+        activeMemoryBytes >= thresholdBytes ? 1 : max(1, requested)
+    }
+
+    static func greedyGenerateParameters(
+        tokens: Int,
+        activeMemoryBytes: Int,
+        thresholdBytes: Int = lowMemoryThresholdBytes
+    ) -> GenerateParameters {
+        var prefill = PrefillParameters()
+        prefill.lastRowLogitsOnly = true
+        if activeMemoryBytes >= thresholdBytes {
+            prefill.stepSize = lowMemoryGreedyPrefillStepSize
+        }
+        return GenerateParameters(maxTokens: tokens, temperature: 0, prefill: prefill)
+    }
 
     static func facts(_ context: ModelContext) throws -> Facts {
         try facts(model: context.model, tokenizer: context.tokenizer, stopTokenIds: MLXInferenceEngine.stopTokenIds(context))
@@ -170,22 +193,39 @@ extension ModelProbe {
         model: any LanguageModel,
         tokenizer: any MLXLMCommon.Tokenizer,
         stopTokenIds: Set<Int>,
-        chunkSize: Int = probeChunkSize
+        chunkSize: Int = probeChunkSize,
+        activeMemoryBytes: Int? = nil
     ) throws -> Facts {
         let text = encoded(perplexityText, tokenizer)
         guard text.count >= 2 else {
             return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
         }
-        guard let stats = try probeLogitStats(text: text, model: model, chunkSize: chunkSize) else {
+        Memory.clearCache()
+        guard let stats = try probeLogitStats(
+            text: text,
+            model: model,
+            chunkSize: chunkSize,
+            activeMemoryBytes: activeMemoryBytes
+        ) else {
+            Memory.clearCache()
             return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
         }
+        Memory.clearCache()
         return Facts(
             template: template(tokenizer),
             echoed: tokenizer.decode(tokenIds: tokenizer.encode(text: roundTripText, addSpecialTokens: false), skipSpecialTokens: true),
             stopTokens: stopTokenIds.sorted().map { StopToken(id: $0, name: tokenizer.convertIdToToken($0)) },
             vocabularySize: stats.vocabularySize, nonFiniteLogits: stats.nonFiniteLogits,
             meanEntropy: stats.meanEntropy, perplexity: stats.perplexity,
-            answers: try knownAnswers.map { try known($0.prompt, expected: $0.expected, model: model, tokenizer: tokenizer) })
+            answers: try knownAnswers.map {
+                try known(
+                    $0.prompt,
+                    expected: $0.expected,
+                    model: model,
+                    tokenizer: tokenizer,
+                    activeMemoryBytes: activeMemoryBytes
+                )
+            })
     }
 
     private static func emptyLogitFacts(
@@ -220,7 +260,9 @@ extension ModelProbe {
             return .failed(MLXInferenceEngine.briefly(error))
         }
     }
+}
 
+extension ModelProbe {
     static func known(_ prompt: String, expected: String, context: ModelContext, tokens: Int = answerTokens) throws -> Answer {
         try known(prompt, expected: expected, model: context.model, tokenizer: context.tokenizer, tokens: tokens)
     }
@@ -230,13 +272,18 @@ extension ModelProbe {
         expected: String,
         model: any LanguageModel,
         tokenizer: any MLXLMCommon.Tokenizer,
-        tokens: Int = answerTokens
+        tokens: Int = answerTokens,
+        activeMemoryBytes: Int? = nil
     ) throws -> Answer {
         let chat = try? tokenizer.applyChatTemplate(
             messages: [["role": "user", "content": prompt]], tools: nil, additionalContext: ["enable_thinking": false])
         var answer = Answer(expected: expected, got: "")
         for ids in [chat, encoded(prompt, tokenizer)].compactMap({ $0 }) where Self.answer(answer) != nil {
-            answer = Answer(expected: expected, got: try greedy(ids, model: model, tokenizer: tokenizer, tokens: tokens))
+            let reply = try autoreleasepool {
+                try greedy(ids, model: model, tokenizer: tokenizer, tokens: tokens, activeMemoryBytes: activeMemoryBytes)
+            }
+            Memory.clearCache()
+            answer = Answer(expected: expected, got: reply)
         }
         return answer
     }
@@ -245,12 +292,35 @@ extension ModelProbe {
         _ ids: [Int],
         model: any LanguageModel,
         tokenizer: any MLXLMCommon.Tokenizer,
-        tokens: Int = answerTokens
+        tokens: Int = answerTokens,
+        activeMemoryBytes: Int? = nil
     ) throws -> String {
-        let generated = try TokenIterator(
-            input: LMInput(tokens: MLXArray(ids.map(Int32.init))), model: model,
-            parameters: GenerateParameters(maxTokens: tokens, temperature: 0))
-        return tokenizer.decode(tokenIds: Array(generated), skipSpecialTokens: true)
+        let activeBytes = activeMemoryBytes ?? Memory.activeMemory
+        let params = greedyGenerateParameters(tokens: tokens, activeMemoryBytes: activeBytes)
+        let cache = try withError { try model.newCache(parameters: params) }
+        var state: LMOutput.State? = nil
+        var startOffset = 0
+        if activeBytes >= lowMemoryThresholdBytes, !cache.isEmpty, ids.count > lowMemoryGreedyPrefillStepSize {
+            startOffset = try prefillGreedyPrefix(
+                ids: ids,
+                stepSize: lowMemoryGreedyPrefillStepSize,
+                model: model,
+                cache: cache,
+                state: &state
+            )
+        }
+        let tail = startOffset > 0 ? Array(ids[startOffset...]) : ids
+        let generated = try withError {
+            try TokenIterator(
+                input: LMInput(tokens: MLXArray(tail.map(Int32.init))),
+                model: model,
+                cache: cache,
+                state: state,
+                parameters: params
+            )
+        }
+        let result = try withError { Array(generated) }
+        return tokenizer.decode(tokenIds: result, skipSpecialTokens: true)
     }
 
     static func run(_ container: ModelContainer, family: String? = nil) async throws -> ModelProbe {
@@ -284,10 +354,92 @@ private extension ModelProbe {
         let perplexity: Float
     }
 
-    static func probeLogitStats(text: [Int], model: any LanguageModel, chunkSize: Int) throws -> LogitStats? {
-        let cache = try model.newCache(parameters: nil)
+    struct ChunkStats {
+        let vocabSize: Int
+        let nonFinite: Int
+        let entropySum: Double
+        let rows: Int
+        let nllSum: Double
+        let nllSteps: Int
+    }
+
+    static func prefillGreedyPrefix(
+        ids: [Int],
+        stepSize: Int,
+        model: any LanguageModel,
+        cache: [any KVCache],
+        state: inout LMOutput.State?
+    ) throws -> Int {
+        let limit = ids.count - 1
+        var offset = 0
+        while offset < limit {
+            let end = min(offset + stepSize, limit)
+            try autoreleasepool {
+                let chunk = LMInput.Text(tokens: MLXArray(ids[offset ..< end].map(Int32.init)).reshaped(1, -1))
+                let output = try withError { model(chunk, cache: cache, state: state) }
+                state = output.state
+                let toEval = cache.flatMap { $0.innerState() }
+                if !toEval.isEmpty { try checkedEval(toEval) }
+            }
+            Memory.clearCache()
+            offset = end
+        }
+        return offset
+    }
+
+    static func probeChunk(
+        text: [Int],
+        range: Range<Int>,
+        model: any LanguageModel,
+        cache: [any KVCache],
+        state: inout LMOutput.State?
+    ) throws -> ChunkStats? {
+        let input = LMInput.Text(tokens: MLXArray(text[range].map(Int32.init)).reshaped(1, -1))
+        let output = try withError { model(input, cache: cache, state: state) }
+        state = output.state
+        let rawLogits = output.logits
+        guard rawLogits.size > 0, rawLogits.ndim == 3 else { return nil }
+        let logits = rawLogits[0]
+        guard logits.size > 0, logits.ndim == 2, logits.dim(0) > 0, logits.dim(-1) > 0 else { return nil }
+        let vocabSize = logits.dim(-1)
+        let rows = logits.dim(0)
+        let confidence = FusedLogitConfidence.compute(logits)
+        let chunkEntropySum = MLX.where(isFinite(confidence.entropy), confidence.entropy, MLXArray(Float(0))).sum()
+        let chunkNonFinite = isNaN(logits).sum() + isPosInf(logits).sum()
+        let validSteps = min(rows, max(0, text.count - 1 - range.lowerBound))
+        var chunkNLLSum: MLXArray? = nil
+        if validSteps > 0 {
+            let targets = MLXArray(text[(range.lowerBound + 1) ..< (range.lowerBound + 1 + validSteps)].map(Int32.init))[0..., .newAxis]
+            let targetLogits = takeAlong(logits[0 ..< validSteps], targets, axis: -1).squeezed(axis: -1).asType(.float32)
+            chunkNLLSum = (confidence.logSumExp[0 ..< validSteps] - targetLogits).sum()
+        }
+        var toEval: [MLXArray] = [chunkEntropySum, chunkNonFinite]
+        if let chunkNLLSum { toEval.append(chunkNLLSum) }
+        toEval.append(contentsOf: cache.flatMap { $0.innerState() })
+        try checkedEval(toEval)
+        return ChunkStats(
+            vocabSize: vocabSize,
+            nonFinite: chunkNonFinite.item(Int.self),
+            entropySum: Double(chunkEntropySum.item(Float.self)),
+            rows: rows,
+            nllSum: chunkNLLSum.map { Double($0.item(Float.self)) } ?? 0.0,
+            nllSteps: chunkNLLSum != nil ? validSteps : 0
+        )
+    }
+
+    static func probeLogitStats(
+        text: [Int],
+        model: any LanguageModel,
+        chunkSize: Int,
+        activeMemoryBytes: Int? = nil
+    ) throws -> LogitStats? {
+        let cache = try withError { try model.newCache(parameters: nil) }
         var state: LMOutput.State? = nil
-        let stepSize = cache.isEmpty ? text.count : max(1, chunkSize)
+        let effectiveChunk = effectiveProbeStepSize(
+            requested: chunkSize,
+            activeMemoryBytes: activeMemoryBytes ?? Memory.activeMemory
+        )
+        let stepSize = cache.isEmpty ? text.count : effectiveChunk
         var vocabSize = 0
         var totalNonFinite = 0
         var entropySum = 0.0
@@ -297,36 +449,25 @@ private extension ModelProbe {
         var offset = 0
         while offset < text.count {
             let end = min(offset + stepSize, text.count)
-            let input = LMInput.Text(tokens: MLXArray(text[offset ..< end].map(Int32.init)).reshaped(1, -1))
-            let output = model(input, cache: cache, state: state)
-            state = output.state
-            let rawLogits = output.logits
-            guard rawLogits.size > 0, rawLogits.ndim == 3 else { return nil }
-            let logits = rawLogits[0]
-            guard logits.size > 0, logits.ndim == 2, logits.dim(0) > 0, logits.dim(-1) > 0 else { return nil }
-            vocabSize = logits.dim(-1)
-            let rows = logits.dim(0)
-            let confidence = FusedLogitConfidence.compute(logits)
-            let chunkEntropySum = MLX.where(isFinite(confidence.entropy), confidence.entropy, MLXArray(Float(0))).sum()
-            let chunkNonFinite = isNaN(logits).sum() + isPosInf(logits).sum()
-            let validSteps = min(rows, max(0, text.count - 1 - offset))
-            var chunkNLLSum: MLXArray? = nil
-            if validSteps > 0 {
-                let targets = MLXArray(text[(offset + 1) ..< (offset + 1 + validSteps)].map(Int32.init))[0..., .newAxis]
-                let targetLogits = takeAlong(logits[0 ..< validSteps], targets, axis: -1).squeezed(axis: -1).asType(.float32)
-                chunkNLLSum = (confidence.logSumExp[0 ..< validSteps] - targetLogits).sum()
+            let measured: ChunkStats?
+            do {
+                measured = try autoreleasepool {
+                    try withError {
+                        try probeChunk(text: text, range: offset ..< end, model: model, cache: cache, state: &state)
+                    }
+                }
+            } catch {
+                logger.warn("Model probe failed at rows \(offset)..<\(end) of \(text.count), MLX active \(Memory.activeMemory), cached \(Memory.cacheMemory), peak \(Memory.peakMemory) bytes")
+                Memory.clearCache()
+                throw error
             }
-            var toEval: [MLXArray] = [chunkEntropySum, chunkNonFinite]
-            if let chunkNLLSum { toEval.append(chunkNLLSum) }
-            toEval.append(contentsOf: cache.flatMap { $0.innerState() })
-            eval(toEval)
-            totalNonFinite += chunkNonFinite.item(Int.self)
-            entropySum += Double(chunkEntropySum.item(Float.self))
-            entropyRows += rows
-            if let chunkNLLSum {
-                nllSum += Double(chunkNLLSum.item(Float.self))
-                nllSteps += validSteps
-            }
+            guard let chunk = measured else { return nil }
+            vocabSize = chunk.vocabSize
+            totalNonFinite += chunk.nonFinite
+            entropySum += chunk.entropySum
+            entropyRows += chunk.rows
+            nllSum += chunk.nllSum
+            nllSteps += chunk.nllSteps
             if stepSize < text.count { Memory.clearCache() }
             offset = end
         }

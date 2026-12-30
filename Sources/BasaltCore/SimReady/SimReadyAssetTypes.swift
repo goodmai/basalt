@@ -24,6 +24,11 @@ public struct SimReadyPhysicsMaterial: Sendable, Codable, Equatable {
 }
 
 public struct SimReadyJointSpec: Sendable, Codable, Equatable {
+    public enum AngularUnit: String, Sendable, Codable {
+        case degrees, radians
+    }
+
+    public fileprivate(set) var angularUnit: AngularUnit?
     public let id: String
     public let kind: SimReadyJointKind
     public let parentPrimPath: String
@@ -138,7 +143,7 @@ struct USDAPrimRecord {
     var pointsMin, pointsMax, translate, scale: SIMD3<Double>?
     var cubeSize, radius, height: Double?
     var geomAxis: String?
-    var massKg, newtonMassKg: Double?
+    var massKg, newtonMassKg, pxrMassKg: Double?
     var staticFriction, dynamicFriction, restitution: Double?
     var newtonStaticFriction, newtonDynamicFriction, newtonRestitution: Double?
     var physicsMaterialBinding, materialBinding: String?
@@ -146,6 +151,9 @@ struct USDAPrimRecord {
     var jointAxis, jointLocalPos0: SIMD3<Double>?
     var jointLowerLimit, jointUpperLimit: Double?
     var semanticClass, wikidataID: String?
+    var purpose, visibility: String?
+
+    var effectiveMassKg: Double? { newtonMassKg ?? massKg ?? pxrMassKg }
 }
 
 struct USDAStageState {
@@ -250,14 +258,16 @@ enum SimReadySceneAssembler {
         guard mpu.isFinite, mpu > 0 else {
             throw .invalidRequestStructure(details: "SimReady metersPerUnit must be finite and positive")
         }
-        let joints = try buildJoints(stage: stage, metersPerUnit: mpu)
+        var normalizedStage = stage
+        propagateOverChildPhysics(&normalizedStage)
+        let joints = try buildJoints(stage: normalizedStage, metersPerUnit: mpu)
         var referencedBodies: Set<String> = []
         for joint in joints {
             if !joint.parentPrimPath.isEmpty { referencedBodies.insert(joint.parentPrimPath) }
             referencedBodies.insert(joint.childPrimPath)
         }
         let parts = try buildParts(
-            stage: stage,
+            stage: normalizedStage,
             metersPerUnit: mpu,
             metadata: metadata,
             referencedBodies: referencedBodies
@@ -279,7 +289,7 @@ enum SimReadySceneAssembler {
         var specs: [SimReadyJointSpec] = []
         for prim in stage.prims.values where prim.hasDef && !prim.isClass {
             guard let kind = jointKind(for: prim.typeName) else { continue }
-            specs.append(try makeJointSpec(prim: prim, kind: kind, metersPerUnit: metersPerUnit))
+            specs.append(try makeJointSpec(prim: prim, kind: kind, stage: stage, metersPerUnit: metersPerUnit))
         }
         specs.sort { $0.id < $1.id }
         return specs
@@ -288,12 +298,15 @@ enum SimReadySceneAssembler {
     private static func makeJointSpec(
         prim: USDAPrimRecord,
         kind: SimReadyJointKind,
+        stage: USDAStageState,
         metersPerUnit: Double
     ) throws(BasaltError) -> SimReadyJointSpec {
-        guard let child = prim.jointBody1, !child.isEmpty else {
+        guard let rawChild = prim.jointBody1, !rawChild.isEmpty else {
             throw .invalidRequestStructure(details: "Joint '\(prim.primPath)' is missing physics:body1")
         }
-        let parent = prim.jointBody0 ?? ""
+        let child = resolveJointBodyPath(rawChild, stage: stage)
+        let rawParent = prim.jointBody0 ?? ""
+        let parent = rawParent.isEmpty ? "" : resolveJointBodyPath(rawParent, stage: stage)
         guard parent != child else {
             throw .invalidRequestStructure(details: "Joint '\(prim.primPath)' cannot connect prim to itself")
         }
@@ -314,7 +327,7 @@ enum SimReadySceneAssembler {
         guard isFiniteVec3(anchor) else {
             throw .invalidRequestStructure(details: "Joint '\(prim.primPath)' localAnchor is non-finite")
         }
-        return SimReadyJointSpec(
+        var joint = SimReadyJointSpec(
             id: prim.primPath,
             kind: kind,
             parentPrimPath: parent,
@@ -322,6 +335,8 @@ enum SimReadySceneAssembler {
             axis: prim.jointAxis ?? defaultAxis,
             localAnchor: anchor
         ).withLimits(lower: lower, upper: upper)
+        if kind == .revolute { joint.angularUnit = .degrees }
+        return joint
     }
 
     private static func buildParts(
@@ -333,7 +348,9 @@ enum SimReadySceneAssembler {
         var geomBounds: [String: (min: SIMD3<Double>, max: SIMD3<Double>)] = [:]
         var partPrims: [USDAPrimRecord] = []
         for prim in stage.prims.values where prim.hasDef && !prim.isClass {
+            if isInsideExcludedScope(prim.primPath) { continue }
             if isGeometryType(prim.typeName) {
+                if isHiddenGuidePrim(prim), !referencedBodies.contains(prim.primPath) { continue }
                 geomBounds[prim.primPath] = try worldBoundsMeters(of: prim, stage: stage, metersPerUnit: metersPerUnit)
                 partPrims.append(prim)
             } else if prim.typeName == "Xform", isXformPart(prim, stage: stage, referencedBodies: referencedBodies) {
@@ -350,14 +367,15 @@ enum SimReadySceneAssembler {
             guard isFiniteVec3(size), isFiniteVec3(center) else {
                 throw .invalidRequestStructure(details: "Prim '\(prim.primPath)' has non-finite bounds")
             }
-            let (cls, wiki) = metadata.resolve(for: prim.primPath, inlineClass: prim.semanticClass, inlineWikidata: prim.wikidataID)
+            let (inlineClass, inlineWiki) = resolveInlineSemantics(for: prim.primPath, stage: stage)
+            let (cls, wiki) = metadata.resolve(for: prim.primPath, inlineClass: inlineClass, inlineWikidata: inlineWiki)
             let node = SimReadyPrimNode(
                 primPath: prim.primPath,
                 partIndex: index,
                 primitiveHint: primitiveHint(for: prim.typeName),
                 sizeMeters: size,
                 centerMeters: center
-            ).withPhysics(massKg: prim.newtonMassKg ?? prim.massKg, material: resolveMaterial(for: prim, stage: stage))
+            ).withPhysics(massKg: prim.effectiveMassKg, material: resolveMaterial(for: prim, stage: stage))
                 .withSemantics(semanticClass: cls, wikidataID: wiki)
             nodes.append(node)
         }
@@ -450,6 +468,9 @@ extension SimReadySceneAssembler {
                 break
             }
         }
+        if bound == nil {
+            bound = resolveChildMaterialPrim(for: prim.primPath, stage: stage)
+        }
         let sf = prim.newtonStaticFriction ?? prim.staticFriction ?? bound?.newtonStaticFriction ?? bound?.staticFriction
         let df = prim.newtonDynamicFriction ?? prim.dynamicFriction ?? bound?.newtonDynamicFriction ?? bound?.dynamicFriction
         let r = prim.newtonRestitution ?? prim.restitution ?? bound?.newtonRestitution ?? bound?.restitution
@@ -462,9 +483,11 @@ extension SimReadySceneAssembler {
         stage: USDAStageState,
         referencedBodies: Set<String>
     ) -> Bool {
-        if prim.extent != nil || prim.massKg != nil || prim.newtonMassKg != nil || referencedBodies.contains(prim.primPath) {
-            return true
-        }
+        if isInsideExcludedScope(prim.primPath) { return false }
+        let isJointBody = referencedBodies.contains(prim.primPath)
+        if isHiddenGuidePrim(prim), !isJointBody { return false }
+        if hasGeometryScopeParts(under: prim.primPath, stage: stage), !isJointBody { return false }
+        if prim.extent != nil || prim.effectiveMassKg != nil || isJointBody { return true }
         let prefix = prim.primPath + "/"
         if stage.prims.values.contains(where: { $0.hasDef && !$0.isClass && $0.primPath.hasPrefix(prefix) && isGeometryType($0.typeName) }) {
             return false
@@ -472,7 +495,7 @@ extension SimReadySceneAssembler {
         return prim.scale != nil || prim.staticFriction != nil || prim.newtonStaticFriction != nil
     }
 
-    private static func ancestorChain(of primPath: String) -> [String] {
+    static func ancestorChain(of primPath: String) -> [String] {
         var chain: [String] = []
         var current = ""
         for part in primPath.split(separator: "/") {
@@ -482,7 +505,7 @@ extension SimReadySceneAssembler {
         return chain
     }
 
-    private static func isGeometryType(_ typeName: String?) -> Bool {
+    static func isGeometryType(_ typeName: String?) -> Bool {
         switch typeName {
         case "Mesh", "Cube", "Cylinder", "Sphere", "Capsule", "Cone": true
         default: false

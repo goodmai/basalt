@@ -336,13 +336,14 @@ private struct SimReadyRigidTransform {
             let worldAxis = rotate(Self.normalizedUnit(Self.normalizeVector(joint.axis, upAxis: upAxis)))
             return SimReadyRigidTransform(c0: c0, c1: c1, c2: c2, translation: translation + worldAxis * value)
         case .revolute:
+            let radians = joint.angularUnit == .degrees ? value * (.pi / 180) : value
             let worldAxis = rotate(Self.normalizedUnit(Self.normalizeVector(joint.axis, upAxis: upAxis)))
             let anchor = apply(Self.normalizeVector(joint.localAnchor, upAxis: upAxis))
             return SimReadyRigidTransform(
-                c0: Self.rodrigues(c0, axis: worldAxis, angle: value),
-                c1: Self.rodrigues(c1, axis: worldAxis, angle: value),
-                c2: Self.rodrigues(c2, axis: worldAxis, angle: value),
-                translation: anchor + Self.rodrigues(translation - anchor, axis: worldAxis, angle: value)
+                c0: Self.rodrigues(c0, axis: worldAxis, angle: radians),
+                c1: Self.rodrigues(c1, axis: worldAxis, angle: radians),
+                c2: Self.rodrigues(c2, axis: worldAxis, angle: radians),
+                translation: anchor + Self.rodrigues(translation - anchor, axis: worldAxis, angle: radians)
             )
         }
     }

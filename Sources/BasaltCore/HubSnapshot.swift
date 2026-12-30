@@ -61,7 +61,10 @@ package struct HubSnapshot: Sendable {
     }
 
     package func verify(hub: HuggingFaceHub) async -> [HubFileVerdict] {
-        let names = files()
+        await verify(hub: hub, names: files())
+    }
+
+    func verify(hub: HuggingFaceHub, names: [String]) async -> [HubFileVerdict] {
         let recorded = names.map { HubSidecar.digest(for: directory.appendingPathComponent($0)) }
         let tree = recorded.contains(nil) ? await treeDigests(hub) : [:]
         return zip(names, recorded).map { name, sidecar in verdict(name, expected: sidecar ?? tree[prefix + name]) }

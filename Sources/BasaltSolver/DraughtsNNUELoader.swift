@@ -84,7 +84,15 @@ package struct SolverSafetensorsHeader: Sendable, Equatable {
         guard let root = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
             throw .invalidFormat("Malformed JSON header")
         }
-        let metadata = (root["__metadata__"] as? [String: String]) ?? [:]
+        let metadata: [String: String]
+        if let rawMeta = root["__metadata__"], !(rawMeta is NSNull) {
+            guard let parsed = rawMeta as? [String: String] else {
+                throw .invalidFormat("Malformed __metadata__ header")
+            }
+            metadata = parsed
+        } else {
+            metadata = [:]
+        }
         var tensors: [String: SolverTensorDescriptor] = [:]
         tensors.reserveCapacity(root.count)
         for (name, value) in root where name != "__metadata__" {
@@ -208,6 +216,7 @@ public enum DraughtsNNUEError: Error, Sendable, Equatable {
     case missingTensor(String)
     case unexpectedShape(name: String, expected: [Int], actual: [Int])
     case unexpectedDType(name: String, expected: String, actual: String)
+    case sha256Mismatch(expected: String, actual: String)
 
     init(from error: SolverSafetensorsError) {
         switch error {
@@ -426,7 +435,7 @@ public struct DraughtsNNUE: Sendable, Equatable {
     }
 
     public static func load(from url: URL) throws -> DraughtsNNUE {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try readBoundedRegularFile(at: url, maxBytes: maxSafetensorsBytes)
         return try load(fromSafetensorsData: data)
     }
 

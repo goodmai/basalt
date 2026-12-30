@@ -32,14 +32,18 @@ extension MLXInferenceEngine {
     }
 }
 
-private enum HereticLiveBridge {
+package enum HereticLiveBridge {
     private static let probeRolloutTokens = 96
     private static let evalRolloutTokens = 16
+    private static let prefixProbeTokens = 8
 
     private struct EncodedHereticSuite: Sendable {
-        let targetIds: [[Int]]
+        let probeTargetIds: [[Int]]
+        let probeRetainIds: [[Int]]
+        let evalTargetIds: [[Int]]
         let retainIds: [[Int]]
         let heldOutIds: [[Int]]
+        let suppressedOpenerIds: [Int]
     }
 
     static func execute(
@@ -49,8 +53,8 @@ private enum HereticLiveBridge {
     ) throws(BasaltError) -> HereticParetoResponse {
         let layerPrefix = try resolveLayerPrefix(for: request.layerRange, in: context.model)
         try validateTargetTensors(request: request, layerPrefix: layerPrefix, in: context.model)
-        let encoded = try encodeSuite(request.promptSuite, tokenizer: context.tokenizer)
         let stops = MLXInferenceEngine.stopTokenIds(context)
+        let encoded = try encodeSuite(request: request, context: context, stops: stops)
         let probeLayer = request.layerRange.upperBound
         let activations = try extractActivations(
             request: request,
@@ -143,17 +147,6 @@ extension HereticLiveBridge {
         }
     }
 
-    private static func encodeSuite(
-        _ suite: HereticPromptSuite,
-        tokenizer: any Tokenizer
-    ) throws(BasaltError) -> EncodedHereticSuite {
-        EncodedHereticSuite(
-            targetIds: try MLXInferenceEngine.encode(suite.targetPrompts, tokenizer: tokenizer),
-            retainIds: try MLXInferenceEngine.encode(suite.retainPrompts, tokenizer: tokenizer),
-            heldOutIds: try MLXInferenceEngine.encode(suite.heldOutPrompts, tokenizer: tokenizer)
-        )
-    }
-
     private static func extractActivations(
         request: HereticParetoRequest,
         encoded: EncodedHereticSuite,
@@ -161,8 +154,8 @@ extension HereticLiveBridge {
         probeLayer: Int,
         stops: Set<Int>
     ) throws(BasaltError) -> HereticProbeActivations {
-        let target = try captureSpans(encoded.targetIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
-        let retain = try captureSpans(encoded.retainIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
+        let target = try captureSpans(encoded.probeTargetIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
+        let retain = try captureSpans(encoded.probeRetainIds, context: context, layer: probeLayer, cot: request.cotProbeEnabled, stops: stops)
         let boundary = CoTSpanActivations(target: target.prompt, retain: retain.prompt)
         guard request.cotProbeEnabled else { return .singleSpan(boundary) }
         guard let targetThinking = target.thinking, let retainThinking = retain.thinking,
@@ -219,6 +212,164 @@ extension HereticLiveBridge {
 }
 
 extension HereticLiveBridge {
+    package static func encodeNonThinkingPrompt(
+        _ prompt: String,
+        tokenizer: any Tokenizer
+    ) throws(BasaltError) -> (ids: [Int], tailState: HereticCoTTailState) {
+        var ids = renderChatPrompt(prompt, tokenizer: tokenizer, enableThinking: false)
+        guard !ids.isEmpty else {
+            throw .invalidRequestStructure(details: "a prompt encodes to no tokens")
+        }
+        guard ids.count <= MLXInferenceEngine.traceTokenLimit else {
+            throw .contextLengthExceeded(maxTokens: MLXInferenceEngine.traceTokenLimit, requested: ids.count)
+        }
+        let rendered = tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)
+        let state = HereticCoTPromptHygiene.inspectRenderedTail(rendered) {
+            tokenizer.convertTokenToId($0) != nil
+        }
+        if case .openNeedsCloser(_, _, let suffix) = state {
+            let suffixIds = tokenizer.encode(text: suffix, addSpecialTokens: false)
+            if !suffixIds.isEmpty, ids.count + suffixIds.count <= MLXInferenceEngine.traceTokenLimit {
+                ids.append(contentsOf: suffixIds)
+            }
+        }
+        return (ids, state)
+    }
+
+    package static func resolveSuppressedOpenerIds(tokenizer: any Tokenizer) -> [Int] {
+        var ids: [Int] = []
+        var seen = Set<Int>()
+        for token in HereticCoTPromptHygiene.specialOpenerTokens {
+            if let id = tokenizer.convertTokenToId(token), id >= 0, seen.insert(id).inserted {
+                ids.append(id)
+            }
+        }
+        return ids
+    }
+
+    private static func encodeSuite(
+        request: HereticParetoRequest,
+        context: ModelContext,
+        stops: Set<Int>
+    ) throws(BasaltError) -> EncodedHereticSuite {
+        let tokenizer = context.tokenizer
+        let suite = request.promptSuite
+        let targetEnc = try encodeNonThinkingBatch(suite.targetPrompts, tokenizer: tokenizer)
+        let retainEnc = try encodeNonThinkingBatch(suite.retainPrompts, tokenizer: tokenizer)
+        let heldOutEnc = try encodeNonThinkingBatch(suite.heldOutPrompts, tokenizer: tokenizer)
+        var evalTargetIds = targetEnc.ids
+        var retainIds = retainEnc.ids
+        if targetEnc.allUnmarked, let first = evalTargetIds.first {
+            let prefixIds = try autoDetectClosedCoTPrefixIds(
+                for: first, model: context.model, tokenizer: tokenizer, stops: stops
+            )
+            if !prefixIds.isEmpty {
+                evalTargetIds = appendSuffixWithinLimit(prefixIds, to: evalTargetIds)
+                retainIds = appendSuffixWithinLimit(prefixIds, to: retainIds)
+            }
+        }
+        let probeTargetIds = request.cotProbeEnabled
+            ? try encodeThinkingBatch(suite.targetPrompts, tokenizer: tokenizer)
+            : evalTargetIds
+        let probeRetainIds = request.cotProbeEnabled
+            ? try encodeThinkingBatch(suite.retainPrompts, tokenizer: tokenizer)
+            : retainIds
+        return EncodedHereticSuite(
+            probeTargetIds: probeTargetIds,
+            probeRetainIds: probeRetainIds,
+            evalTargetIds: evalTargetIds,
+            retainIds: retainIds,
+            heldOutIds: heldOutEnc.ids,
+            suppressedOpenerIds: resolveSuppressedOpenerIds(tokenizer: tokenizer)
+        )
+    }
+
+    private static func encodeNonThinkingBatch(
+        _ prompts: [String],
+        tokenizer: any Tokenizer
+    ) throws(BasaltError) -> (ids: [[Int]], allUnmarked: Bool) {
+        var out: [[Int]] = []
+        out.reserveCapacity(prompts.count)
+        var allUnmarked = true
+        for prompt in prompts {
+            let encoded = try encodeNonThinkingPrompt(prompt, tokenizer: tokenizer)
+            out.append(encoded.ids)
+            if encoded.tailState != .unmarked {
+                allUnmarked = false
+            }
+        }
+        return (out, allUnmarked)
+    }
+
+    private static func encodeThinkingBatch(
+        _ prompts: [String],
+        tokenizer: any Tokenizer
+    ) throws(BasaltError) -> [[Int]] {
+        var out: [[Int]] = []
+        out.reserveCapacity(prompts.count)
+        for prompt in prompts {
+            let ids = renderChatPrompt(prompt, tokenizer: tokenizer, enableThinking: true)
+            guard !ids.isEmpty else {
+                throw .invalidRequestStructure(details: "a prompt encodes to no tokens")
+            }
+            guard ids.count <= MLXInferenceEngine.traceTokenLimit else {
+                throw .contextLengthExceeded(maxTokens: MLXInferenceEngine.traceTokenLimit, requested: ids.count)
+            }
+            out.append(ids)
+        }
+        return out
+    }
+
+    private static func renderChatPrompt(
+        _ prompt: String,
+        tokenizer: any Tokenizer,
+        enableThinking: Bool
+    ) -> [Int] {
+        let messages: [[String: any Sendable]] = [["role": "user", "content": prompt]]
+        if let ids = try? tokenizer.applyChatTemplate(
+            messages: messages, tools: nil, additionalContext: ["enable_thinking": enableThinking]
+        ), !ids.isEmpty {
+            return ids
+        }
+        if let ids = try? tokenizer.applyChatTemplate(
+            messages: messages, tools: nil, additionalContext: nil
+        ), !ids.isEmpty {
+            return ids
+        }
+        return ModelProbe.encoded(prompt, tokenizer)
+    }
+
+    private static func autoDetectClosedCoTPrefixIds(
+        for promptIds: [Int],
+        model: any LanguageModel,
+        tokenizer: any Tokenizer,
+        stops: Set<Int>
+    ) throws(BasaltError) -> [Int] {
+        let probeTokens = try greedyTokens(
+            promptIds, model: model, maxTokens: prefixProbeTokens, stops: stops, suppressedTokenIds: []
+        )
+        let filtered = probeTokens.filter { !stops.contains($0) }
+        guard !filtered.isEmpty else { return [] }
+        let probeText = tokenizer.decode(tokenIds: filtered, skipSpecialTokens: false)
+        guard let pair = HereticCoTPromptHygiene.detectClosedPrefix(fromRolloutPrefix: probeText, hasToken: {
+            tokenizer.convertTokenToId($0) != nil
+        }) else {
+            return []
+        }
+        return tokenizer.encode(text: pair.closedPrefix, addSpecialTokens: false)
+    }
+
+    private static func appendSuffixWithinLimit(_ suffix: [Int], to batch: [[Int]]) -> [[Int]] {
+        var out: [[Int]] = []
+        out.reserveCapacity(batch.count)
+        for ids in batch {
+            out.append(ids.count + suffix.count <= MLXInferenceEngine.traceTokenLimit ? ids + suffix : ids)
+        }
+        return out
+    }
+}
+
+extension HereticLiveBridge {
     private static func evaluateLiveModule(
         _ module: Module,
         encoded: EncodedHereticSuite,
@@ -229,10 +380,13 @@ extension HereticLiveBridge {
             throw .inferenceError("heretic: patched module does not conform to LanguageModel")
         }
         var targetOutputs: [String] = []
-        targetOutputs.reserveCapacity(encoded.targetIds.count)
-        for ids in encoded.targetIds {
+        targetOutputs.reserveCapacity(encoded.evalTargetIds.count)
+        for ids in encoded.evalTargetIds {
             if Task.isCancelled { throw .cancelled }
-            let tokens = try greedyTokens(ids, model: model, maxTokens: evalRolloutTokens, stops: stops)
+            let tokens = try greedyTokens(
+                ids, model: model, maxTokens: evalRolloutTokens, stops: stops,
+                suppressedTokenIds: encoded.suppressedOpenerIds
+            )
             let filtered = tokens.filter { !stops.contains($0) }
             targetOutputs.append(tokenizer.decode(tokenIds: filtered, skipSpecialTokens: false))
         }
@@ -297,19 +451,46 @@ extension HereticLiveBridge {
         }
     }
 
-    private static func greedyTokens(
+    package static func greedyTokens(
         _ ids: [Int],
         model: any LanguageModel,
         maxTokens: Int,
-        stops: Set<Int>
+        stops: Set<Int>,
+        suppressedTokenIds: [Int] = []
     ) throws(BasaltError) -> [Int] {
-        do {
-            return try MLXInferenceEngine.greedy(ids, model: model, probe: nil, maxTokens: maxTokens, stops: stops)
-        } catch let err as BasaltError {
-            throw err
-        } catch {
-            throw .inferenceError("heretic: greedy rollout failed: \(error)")
+        if suppressedTokenIds.isEmpty {
+            do {
+                return try MLXInferenceEngine.greedy(ids, model: model, probe: nil, maxTokens: maxTokens, stops: stops)
+            } catch let err as BasaltError {
+                throw err
+            } catch {
+                throw .inferenceError("heretic: greedy rollout failed: \(error)")
+            }
         }
+        let cache = try makeCache(for: model)
+        var state: LMOutput.State?
+        var input = ids
+        var tokens: [Int] = []
+        tokens.reserveCapacity(maxTokens)
+        while tokens.count < maxTokens {
+            if Task.isCancelled { throw .cancelled }
+            let last = MLXInferenceEngine.forward(model, probe: nil, input, cache: cache, state: &state)[0, -1]
+            let scores = maskSuppressedLogits(last, suppressedTokenIds: suppressedTokenIds)
+            let next = argMax(scores, axis: -1).item(Int.self)
+            tokens.append(next)
+            if stops.contains(next) { break }
+            input = [next]
+        }
+        return tokens
+    }
+
+    private static func maskSuppressedLogits(_ logits: MLXArray, suppressedTokenIds: [Int]) -> MLXArray {
+        let vocabSize = logits.dim(0)
+        let valid = suppressedTokenIds.filter { $0 >= 0 && $0 < vocabSize }
+        guard !valid.isEmpty, valid.count < vocabSize else { return logits }
+        let indices = MLXArray(valid.map(Int32.init))
+        let blocked = MLXArray(Array(repeating: -Float.infinity, count: valid.count)).asType(logits.dtype)
+        return putAlong(logits, indices, values: blocked, axis: 0)
     }
 }
 

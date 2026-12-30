@@ -16,8 +16,11 @@ enum GaugeRoPECalibration {
         let offline = GaugeRoPELayout(
             rotaryDims: layout.rotaryDims, ropeBase: layout.ropeBase, calibrationTokens: count, carrierRank: layout.carrierRank, codeRank: layout.codeRank)
         let caches = GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: nil), layout: offline)
+        var state: LMOutput.State?
         for start in stride(from: 0, to: count, by: chunk) {
-            _ = model(MLXArray(Array(tokens[start ..< min(count, start + chunk)]))[.newAxis], cache: caches)
+            let end = min(count, start + chunk)
+            let input = LMInput.Text(tokens: MLXArray(Array(tokens[start ..< end]))[.newAxis])
+            state = model(input, cache: caches, state: state).state
             eval(caches)
         }
         return Dictionary(uniqueKeysWithValues: caches.enumerated().compactMap { index, cache in

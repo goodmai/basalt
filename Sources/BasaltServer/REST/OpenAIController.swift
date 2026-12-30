@@ -8,6 +8,7 @@ struct OpenAIController: Sendable {
     let modelId: String
     var zeroCopyBody = false
     var harnessRouting: HarnessRoutingTable = .empty
+    var caleCartridges: CaleCartridgesControl? = nil
 }
 
 extension OpenAIController {

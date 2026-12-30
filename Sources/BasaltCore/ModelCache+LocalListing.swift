@@ -11,6 +11,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
     public let quantization: String?
     public let quantizationAliases: [String]
     public let bitWidth: Double?
+    public let effectiveBitsPerWeight: Double?
     public let parameterBillions: Double?
 
     enum CodingKeys: String, CodingKey {
@@ -23,6 +24,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         case quantization
         case quantizationAliases = "quantization_aliases"
         case bitWidth = "bit_width"
+        case effectiveBitsPerWeight = "effective_bits_per_weight"
         case parameterBillions = "parameter_billions"
     }
 
@@ -34,9 +36,14 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt)
         path = try c.decode(String.self, forKey: .path)
         author = try c.decodeIfPresent(String.self, forKey: .author)
-        quantization = try c.decodeIfPresent(String.self, forKey: .quantization)
-        quantizationAliases = try c.decodeIfPresent([String].self, forKey: .quantizationAliases) ?? []
-        bitWidth = try c.decodeIfPresent(Double.self, forKey: .bitWidth)
+        let label = try c.decodeIfPresent(String.self, forKey: .quantization)
+        let width = try c.decodeIfPresent(Double.self, forKey: .bitWidth)
+        let aliases = try c.decodeIfPresent([String].self, forKey: .quantizationAliases)
+        let legacy = aliases == nil && label == nil && width == nil ? ModelFacetExtractor.extract(id: id) : nil
+        quantization = label ?? legacy?.quantization
+        bitWidth = width ?? legacy?.bitWidth
+        effectiveBitsPerWeight = try c.decodeIfPresent(Double.self, forKey: .effectiveBitsPerWeight)
+        quantizationAliases = aliases ?? legacy?.quantizationAliases ?? []
         parameterBillions = try c.decodeIfPresent(Double.self, forKey: .parameterBillions)
     }
 
@@ -60,6 +67,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         self.quantization = extracted.quantization
         self.quantizationAliases = extracted.quantizationAliases
         self.bitWidth = extracted.bitWidth
+        self.effectiveBitsPerWeight = extracted.effectiveBitsPerWeight
         self.parameterBillions = extracted.parameterBillions
     }
 
@@ -80,6 +88,7 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         self.quantization = facets.quantization
         self.quantizationAliases = facets.quantizationAliases
         self.bitWidth = facets.bitWidth
+        self.effectiveBitsPerWeight = facets.effectiveBitsPerWeight
         self.parameterBillions = facets.parameterBillions
     }
 
@@ -87,13 +96,12 @@ public struct LocalCachedModel: Sendable, Codable, Equatable {
         var metadata = ModelFacetMetadata(sizeBytes: sizeBytes, modifiedAt: modifiedAt)
         metadata.author = author
         var extracted = ModelFacetExtractor.extract(id: id, metadata: metadata)
-        if quantization != nil || bitWidth != nil || !quantizationAliases.isEmpty {
-            extracted.quantization = quantization
-            extracted.bitWidth = bitWidth
-            extracted.quantizationAliases = quantizationAliases
-            if let width = extracted.formattedBitWidth, !quantizationAliases.contains(width + "bit") {
-                extracted.quantizationAliases.insert(width + "bit", at: 0)
-            }
+        extracted.quantization = quantization
+        extracted.bitWidth = bitWidth
+        extracted.effectiveBitsPerWeight = effectiveBitsPerWeight
+        extracted.quantizationAliases = quantizationAliases
+        if let width = extracted.formattedBitWidth, !quantizationAliases.contains(width + "bit") {
+            extracted.quantizationAliases.insert(width + "bit", at: 0)
         }
         if let parameterBillions { extracted.parameterBillions = parameterBillions }
         return extracted

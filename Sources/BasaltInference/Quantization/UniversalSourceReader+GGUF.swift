@@ -129,8 +129,6 @@ enum GGUFSourceResolver {
         let isSingleFile: Bool
     }
 
-    private static let sidecarPrefixes = ["dflash", "mtp", "ple-", "mmproj"]
-
     static func resolve(at url: URL) throws(BasaltError) -> ResolvedSource? {
         let rawPath = url.path
         guard !rawPath.isEmpty, !rawPath.contains("\0"),
@@ -159,7 +157,7 @@ enum GGUFSourceResolver {
     }
 
     private static func resolveDirectory(_ directory: URL) throws(BasaltError) -> ResolvedSource? {
-        let ggufNames = fileNames(in: directory, forServing: false)
+        let ggufNames = GGUFCheckpointFiles.fileNames(in: directory, forServing: false)
         guard !ggufNames.isEmpty else { return nil }
         let selectedURLs = try selectDirectoryShards(in: directory, ggufNames: ggufNames)
         let resolvedPaths = try canonicalizeContained(selectedURLs, under: directory)
@@ -170,57 +168,15 @@ enum GGUFSourceResolver {
     }
 
     static func servingFile(in directory: URL) throws(BasaltError) -> URL? {
-        let names = fileNames(in: directory, forServing: true).filter(isPrimary)
-        guard let name = names.first else { return nil }
-        guard names.count == 1 else {
-            throw .modelConfigurationInvalid(
-                path: directory.path, reason: "multiple GGUF weights found, specify the .gguf file directly")
-        }
-        let file = directory.appending(component: name)
+        guard let file = try GGUFCheckpointFiles.singlePrimary(in: directory) else { return nil }
         guard try GGUFShardResolver.resolveSplitShardsChecked(from: file).count == 1 else {
             throw .modelConfigurationInvalid(path: file.path, reason: "direct serving requires a single GGUF file")
         }
         return file
     }
 
-    private static func fileNames(in directory: URL, forServing: Bool) -> [String] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
-        let names = entries.filter {
-            !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".gguf") && HubPathContainment.isSafePathComponent($0)
-        }
-        guard !names.isEmpty, !hasNonGGUFWeights(in: directory, entries: entries) else { return [] }
-        if forServing, entries.contains(where: isNativeCheckpoint) { return [] }
-        return names.sorted()
-    }
-
-    private static func isNativeCheckpoint(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        return lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".weights") || lower.hasSuffix(".edge0")
-    }
-
-    private static func isPrimary(_ name: String) -> Bool {
-        let lower = name.lowercased()
-        return !sidecarPrefixes.contains(where: { lower.hasPrefix($0) })
-    }
-
-    private static func hasNonGGUFWeights(in directory: URL, entries: [String]) -> Bool {
-        let blockingExts = [".safetensors", ".bslt", ".strata", ".tffp6"]
-        for name in entries where !name.hasPrefix(".") {
-            let lower = name.lowercased()
-            if blockingExts.contains(where: { lower.hasSuffix($0) }) { return true }
-        }
-        for subName in ["transformer", "diffusion_models"] {
-            let sub = directory.appending(component: subName)
-            guard let subEntries = try? FileManager.default.contentsOfDirectory(atPath: sub.path) else { continue }
-            if subEntries.contains(where: { !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".safetensors") }) {
-                return true
-            }
-        }
-        return false
-    }
-
     private static func selectDirectoryShards(in directory: URL, ggufNames: [String]) throws(BasaltError) -> [URL] {
-        let primary = ggufNames.filter(isPrimary)
+        let primary = ggufNames.filter(GGUFCheckpointFiles.isPrimary)
         let candidates = primary.isEmpty ? ggufNames : primary
         if let modelEntry = candidates.first(where: { $0.lowercased() == "model.gguf" }) {
             return [directory.appending(component: modelEntry)]
@@ -247,125 +203,5 @@ enum GGUFSourceResolver {
             resolved.append(canonical)
         }
         return resolved
-    }
-}
-
-enum GGUFHeaderValidator {
-    static let maxHeaderBytes = 16_777_216
-
-    static func readValidatedHeader(
-        resolvedPath: String,
-        displayPath: String
-    ) throws(BasaltError) -> (header: GGUFHeaderInfo, fileSize: Int64) {
-        let fd = try PosixIO.openRegularReadOnly(path: resolvedPath, allowSymlinks: false)
-        let fileSize = Int64(try fd.stat().st_size)
-        guard fileSize >= 24 else {
-            throw .weightsCorrupted(path: displayPath, reason: "GGUF file is empty or truncated (\(fileSize) bytes)")
-        }
-        let maxHeader = Int(min(fileSize, Int64(maxHeaderBytes)))
-        var limit = min(maxHeader, 65_536)
-        while true {
-            guard let prefix = preadPrefix(fd: fd.rawValue, count: limit) else {
-                throw .weightsCorrupted(path: displayPath, reason: "cannot read GGUF header")
-            }
-            do throws(BasaltError) {
-                let header = try GGUFHeaderInfo.parse(from: prefix, fileSize: fileSize, path: displayPath)
-                try validateTensors(header, fileSize: fileSize, path: displayPath)
-                return (header, fileSize)
-            } catch {
-                if case .modelConfigurationInvalid(_, let reason) = error,
-                   reason.contains("truncated"), limit < maxHeader {
-                    limit = min(maxHeader, limit * 4)
-                    continue
-                }
-                throw error
-            }
-        }
-    }
-
-    private static func preadPrefix(fd: Int32, count: Int) -> Data? {
-        var buf = [UInt8](repeating: 0, count: count)
-        var offset = 0
-        while offset < count {
-            let chunk = buf.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.pread(fd, base.advanced(by: offset), count - offset, off_t(offset))
-            }
-            if chunk < 0, errno == EINTR { continue }
-            if chunk < 0 { return nil }
-            if chunk == 0 { break }
-            offset += chunk
-        }
-        return offset > 0 ? Data(buf.prefix(offset)) : nil
-    }
-
-    private static func validateTensors(_ header: GGUFHeaderInfo, fileSize: Int64, path: String) throws(BasaltError) {
-        guard !header.tensors.isEmpty else {
-            throw .weightsCorrupted(path: path, reason: "GGUF file contains zero tensors")
-        }
-        for tensor in header.tensors {
-            let spec = try tensorSpec(for: tensor, path: path)
-            let elements = try validatedElementCount(tensor, path: path)
-            guard elements % Int64(spec.elements) == 0 else {
-                throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) count \(elements) does not divide block \(spec.elements)")
-            }
-            let (packedBytes, ov1) = (elements / Int64(spec.elements)).multipliedReportingOverflow(by: Int64(spec.bytes))
-            let (byteCount, ov2) = packedBytes.addingReportingOverflow(Int64(spec.trailing))
-            let (endOffset, ov3) = tensor.byteOffset.addingReportingOverflow(byteCount)
-            guard !ov1, !ov2, !ov3, tensor.byteOffset >= header.dataStartOffset, endOffset <= fileSize else {
-                throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) payload exceeds GGUF file size \(fileSize)")
-            }
-        }
-    }
-
-    private static func validatedElementCount(_ tensor: GGUFRawTensorInfo, path: String) throws(BasaltError) -> Int64 {
-        guard !tensor.dims.isEmpty else {
-            throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) has empty dimensions")
-        }
-        let fields = tensor.name.split(separator: ".", maxSplits: 2)
-        if fields.count == 3, fields[0] == "blk" {
-            guard let index = Int(fields[1]), (0 ..< Int.max).contains(index) else {
-                throw .weightsCorrupted(path: path, reason: "invalid GGUF block index in \(tensor.name)")
-            }
-        }
-        var elements: Int64 = 1
-        for dim in tensor.dims {
-            guard dim > 0 else {
-                throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) has non-positive dimension \(dim)")
-            }
-            let (prod, overflow) = elements.multipliedReportingOverflow(by: Int64(dim))
-            guard !overflow else {
-                throw .weightsCorrupted(path: path, reason: "tensor \(tensor.name) element count overflows")
-            }
-            elements = prod
-        }
-        return elements
-    }
-
-    private static func tensorSpec(
-        for tensor: GGUFRawTensorInfo,
-        path: String
-    ) throws(BasaltError) -> (elements: Int, bytes: Int, trailing: Int) {
-        if let type = tensor.ggmlType { return (type.block.elements, type.block.bytes, 0) }
-        if let type = tensor.gyroTrellisType { return (type.block.elements, type.block.bytes, 0) }
-        if let type = tensor.ikLlamaType { return (type.block.elements, type.block.bytes, type.trailingBytes) }
-        throw .modelConfigurationInvalid(path: path, reason: "tensor \(tensor.name) has unsupported GGML type \(tensor.rawType)")
-    }
-
-    static func weightedBPW(for headers: [GGUFHeaderInfo]) -> Double {
-        var totalElements = 0.0
-        var totalBits = 0.0
-        for header in headers {
-            for tensor in header.tensors {
-                let count = Double(tensor.dims.reduce(1, *))
-                let bpw = tensor.ggmlType?.bitsPerWeight
-                    ?? tensor.gyroTrellisType?.bitsPerWeight
-                    ?? tensor.ikLlamaType?.bitsPerWeight
-                    ?? 4.5
-                totalElements += count
-                totalBits += count * bpw
-            }
-        }
-        return totalElements > 0 ? totalBits / totalElements : 4.5
     }
 }

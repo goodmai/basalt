@@ -144,11 +144,14 @@ extension MLXInferenceEngine {
     public var isLoaded: Bool { container != nil }
 
     private func refuseUnloadable(_ directory: URL, modelType: String?, modelPath: String) throws(BasaltError) {
+        let config = ModelCache.config(at: directory)
+        try ModelCapabilities.refuseStandaloneDFlash2Draft(config, path: modelPath)
         try ModelCapabilities.refuseUnverifiedKVBits(configuration.kvPrecision, modelType: modelType, path: modelPath)
         try ModelCapabilities.refuseDiffusionWithoutFlag(dllm: configuration.dllm, modelType: modelType, path: modelPath)
         try ModelCapabilities.refuseIncompleteCheckpoint(at: directory, modelType: modelType, path: modelPath)
+        if try CaleNativeLoader.rawCoreType(at: directory) != nil { try CaleNativeLoader.checkDonorFiles(in: directory) }
         try ModelCapabilities.refuseUnsupportedPEFTKVCoDesign(
-            configuration.peftKVCoDesign, config: ModelCache.config(at: directory), modelType: modelType, path: modelPath)
+            configuration.peftKVCoDesign, config: config, modelType: modelType, path: modelPath)
         try LastKVRetentionCacheFactory.validateModelType(modelType, options: configuration.lastKVRetention)
     }
 
@@ -527,6 +530,7 @@ extension MLXInferenceEngine {
         if KandinskyImageSR2Loader.isKandinskySR2Directory(directory) { return (true, KandinskyImageSR2Configuration.modelType) }
         if Flux3KleinLoader.isRealFlux3Directory(directory) { return (true, Flux3KleinConfiguration.modelType) }
         if Ideogram46Loader.isIdeogram46Directory(directory) { return (true, Ideogram46Configuration.modelType) }
+        if let type = try? CaleNativeLoader.rawCoreType(at: directory) { return (true, type) }
         return (false, nil)
     }
 

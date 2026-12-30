@@ -227,7 +227,7 @@ extension ModelOrchestratorActor {
 
 extension ModelOrchestratorActor {
     func cloudFallbackReason(for request: GenerationRequest) async -> CloudFallbackReason? {
-        guard let cloudFallback, request.isServiceRequest != true, request.adapter == nil, request.dkeOverlays == nil, request.origin != OCRRecipe.origin, request.origin.source != PipelineCore.perceivedSource,
+        guard request.requiredCaleFence == nil, let cloudFallback, request.isServiceRequest != true, request.adapter == nil, request.dkeOverlays == nil, request.origin != OCRRecipe.origin, request.origin.source != PipelineCore.perceivedSource,
               let assessment = await cloudFallback.assess(request, localModel: routingModelKey)
         else { return nil }
         let promptTokens = Self.estimatedTokens(Self.budgetedText(request))

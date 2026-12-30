@@ -492,14 +492,27 @@ public final class NemotronLightningModel: Module, LLMModel, KVCacheDimensionPro
 }
 
 extension NemotronLightningModel {
+    private static func normalizeSingleRowInput(_ input: LMInput) -> LMInput {
+        let text = input.text
+        guard text.tokens.ndim == 2, text.tokens.dim(0) == 1 else { return input }
+        let flatMask = text.mask.map { $0.ndim >= 2 && $0.dim(0) == 1 ? $0[0] : $0 }
+        return LMInput(
+            text: LMInput.Text(tokens: text.tokens[0], mask: flatMask),
+            image: input.image,
+            video: input.video,
+            audio: input.audio
+        )
+    }
+
     public func prepare(
         _ input: LMInput,
         cache: [KVCache],
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let singleSequence = (input.text.tokens.ndim < 2 || input.text.tokens.dim(0) == 1)
-            && input.text.sequenceLengths == nil
+        let normalized = Self.normalizeSingleRowInput(input)
+        let singleSequence = (normalized.text.tokens.ndim < 2 || normalized.text.tokens.dim(0) == 1)
+            && normalized.text.sequenceLengths == nil
         let pruneHead = !training
             && singleSequence
             && prefill.lastRowLogitsOnly
@@ -507,18 +520,18 @@ extension NemotronLightningModel {
             && currentBasaltForwardProbe == nil
             && !Self.hasArmedMamba(in: cache)
         guard pruneHead else {
-            return .tokens(try prefillAllButTail(input, cache: cache, state: state, prefill: prefill))
+            return .tokens(try prefillAllButTail(normalized, cache: cache, state: state, prefill: prefill))
         }
         backing.recorder.keepLastRowOnly = true
         defer { backing.recorder.keepLastRowOnly = false }
-        let tail = try prefillAllButTail(input, cache: cache, state: state, prefill: prefill)
+        let tail = try prefillAllButTail(normalized, cache: cache, state: state, prefill: prefill)
         let tailLength = tail.tokens.ndim == 0 ? 0 : tail.tokens.dim(-1)
         guard tailLength > 1 else { return .tokens(tail) }
         let ids = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
         let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
             callAsFunction(ids, cache: cache.isEmpty ? nil : cache)
         }
-        let total = input.text.tokens.size
+        let total = normalized.text.tokens.size
         prefill.progress?(total, total)
         return .logits(LMOutput(logits: logits, state: state))
     }

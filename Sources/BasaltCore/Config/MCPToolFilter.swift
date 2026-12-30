@@ -15,7 +15,11 @@ public struct MCPToolFilter: Sendable, Equatable {
         public var tools: Set<String> {
             switch self {
             case .serving:
-                ["status", "check_hardware", "inspect_model", "switch_model", "basalt_generate", "basalt_status", "telemetry_query", "basalt_query", "basalt_mutate"]
+                [
+                    "status", "check_hardware", "inspect_model", "switch_model",
+                    "basalt_generate", "basalt_status", "telemetry_query", "basalt_query", "basalt_mutate",
+                    "cale_cartridges_list", "cale_cartridges_swap",
+                ]
             case .gemma:
                 ["gemma_generate", "gemma_status", "gemma_add_knowledge"]
             case .media:
@@ -34,7 +38,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "weights_delta", "adapter_apply", "adapter_compose", "steer_search", "steer_commit",
                     "tensor_pack", "tensor_unpack", "gate_check", "overlays_list", "overlay_undo",
                     "overlay_export", "overlay_import", "sarm_steer", "concept_control",
-                    "heretic_pareto_abliterate",
+                    "heretic_pareto_abliterate", "cale_cartridges_compose", "surgery_carve",
                 ]
             case .research:
                 Self.surgery.tools.union([

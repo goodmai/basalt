@@ -98,14 +98,19 @@ struct W42MultiFamilyTailCheckpointTests {
         return engine
     }
 
-    static func makeNemotronLightningContainer(
-        processor: any UserInputProcessor = ByteInputProcessor()
-    ) throws -> ModelContainer {
+    static func makeNemotronLightning() throws -> NemotronLightningModel {
         let model = try withRandomState(MLXRandom.RandomState(seed: 30)) {
             try NemotronLightningModel(configurationData: Data(TinyModel.Family.nemotronH.config.utf8))
         }
         try model.prepare()
         eval(model)
+        return model
+    }
+
+    static func makeNemotronLightningContainer(
+        processor: any UserInputProcessor = ByteInputProcessor()
+    ) throws -> ModelContainer {
+        let model = try makeNemotronLightning()
         return ModelContainer(context: ModelContext(
             configuration: ModelConfiguration(id: "tiny-nemotron-lightning-tail"),
             model: model,

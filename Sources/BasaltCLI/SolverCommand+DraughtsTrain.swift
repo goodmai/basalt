@@ -32,11 +32,38 @@ extension SolverCommand {
         @Option(name: .long, help: "AdamW learning rate.")
         var learningRate: Float = 0.01
 
-        @Option(name: .long, help: "Hidden dimension (multiple of 8 in 8...512).")
+        @Option(name: .long, help: "Shared hidden dimension (multiple of 8 in 8...512).")
         var hiddenDim: Int = 128
 
-        @Option(name: .long, help: "Phase bucket count in 1...16.")
+        @Option(name: .long, help: "Shared phase bucket count in 1...16.")
         var phaseBuckets: Int = 4
+
+        @Option(name: .long, help: "Optional draughts100 hidden dimension override (8...512, multiple of 8).")
+        var draughts100HiddenDim: Int?
+
+        @Option(name: .long, help: "Optional draughts100 phase bucket override (1...16).")
+        var draughts100PhaseBuckets: Int?
+
+        @Option(name: .long, help: "Optional checkers hidden dimension override (8...512, multiple of 8).")
+        var checkersHiddenDim: Int?
+
+        @Option(name: .long, help: "Optional checkers phase bucket override (1...16).")
+        var checkersPhaseBuckets: Int?
+
+        @Flag(name: .long, help: "Use wide v2 512x8 architecture defaults for both draughts100 and checkers.")
+        var v2Preset: Bool = false
+
+        @Option(name: .long, help: "Centipawn logistic scale for draughts100 loss.")
+        var cpScale: Float = 410.0
+
+        @Option(name: .long, help: "Centipawn logistic scale for 8x8 checkers loss.")
+        var checkersCpScale: Float = 240.0
+
+        @Flag(name: .long, help: "Disable quantization-aware straight-through rounding during training.")
+        var noQat: Bool = false
+
+        @Flag(name: .long, help: "Use uniform 1.0 weights across D1-D5 tiers instead of #1358 tier weights.")
+        var uniformTierWeights: Bool = false
 
         @Option(name: .long, help: "Deterministic training seed.")
         var seed: UInt64 = 2026
@@ -74,7 +101,7 @@ extension SolverCommand {
 
         mutating func run() async throws {
             let config = try buildConfig()
-            let samples = try loadSamples(cpScale: config.lossConfig.cpScale)
+            let samples = try loadSamples(config: config)
             let outURL = try DraughtsTrainCLIHelpers.prepareOutputURL(output)
             let trained = try DraughtsNNUETrainer.train(
                 draughts100Samples: samples.draughts100,
@@ -88,57 +115,95 @@ extension SolverCommand {
             }
             let dLast = trained.result.draughts100Metrics.last?.totalLoss ?? 0
             let cLast = trained.result.checkersMetrics.last?.totalLoss ?? 0
+            let shaShort = String((trained.result.exportedSHA256 ?? "").prefix(16))
+            let safe = trained.result.verification?.isSafe == true ? "true" : "false"
             print(
                 String(
-                    format: "DRAUGHTS_TRAIN_NNUE arch=%@ d100_n=%d d100_loss=%.4f chk_n=%d chk_loss=%.4f out=%@",
+                    format: "DRAUGHTS_TRAIN_NNUE arch=%@ d100_n=%d d100_loss=%.4f chk_n=%d chk_loss=%.4f sha256=%@ safe=%@ out=%@",
                     trained.result.architecture,
                     trained.result.draughts100SampleCount, dLast,
                     trained.result.checkersSampleCount, cLast,
-                    outURL.path
+                    shaShort, safe, outURL.path
                 )
             )
         }
+    }
+}
 
-        private func buildConfig() throws -> DraughtsNNUETrainConfig {
-            var config = DraughtsNNUETrainConfig()
-            config.epochs = epochs
-            config.batchSize = batchSize
-            config.learningRate = learningRate
-            config.seed = seed
-            config.qa = qa
-            config.qb = qb
-            config.scale = scale
-            config.draughts100Spec = DraughtsVariantSpec.draughts100.withArchitecture(hiddenDims: hiddenDim, phaseBucketCount: phaseBuckets)
-            config.checkersSpec = DraughtsVariantSpec.checkers.withArchitecture(hiddenDims: hiddenDim, phaseBucketCount: phaseBuckets)
-            do {
-                try config.validate()
-            } catch {
-                throw ValidationError(error.description)
-            }
-            return config
+extension SolverCommand.DraughtsTrainNNUESubcommand {
+    func buildConfig() throws -> DraughtsNNUETrainConfig {
+        guard cpScale.isFinite, cpScale > 0 else {
+            throw ValidationError("--cp-scale must be finite and positive")
         }
+        var config = DraughtsNNUETrainConfig()
+        config.epochs = epochs
+        config.batchSize = batchSize
+        config.learningRate = learningRate
+        config.seed = seed
+        config.qa = qa
+        config.qb = qb
+        config.scale = scale
+        config.lossConfig.cpScale = cpScale
+        config.checkersCpScale = checkersCpScale
+        config.quantizationAwareRounding = !noQat
+        config.tierWeights = uniformTierWeights ? .uniform : .default
+        let fallbackHidden = v2Preset ? 512 : hiddenDim
+        let fallbackBuckets = v2Preset ? 8 : phaseBuckets
+        let d100Hidden = draughts100HiddenDim ?? fallbackHidden
+        let d100Buckets = draughts100PhaseBuckets ?? fallbackBuckets
+        let chkHidden = checkersHiddenDim ?? fallbackHidden
+        let chkBuckets = checkersPhaseBuckets ?? fallbackBuckets
+        config.draughts100Spec = DraughtsVariantSpec.draughts100.withArchitecture(
+            hiddenDims: d100Hidden, phaseBucketCount: d100Buckets
+        )
+        config.checkersSpec = DraughtsVariantSpec.checkers.withArchitecture(
+            hiddenDims: chkHidden, phaseBucketCount: chkBuckets
+        )
+        do {
+            try config.validate()
+        } catch {
+            throw ValidationError(error.description)
+        }
+        return config
+    }
 
-        private func loadSamples(cpScale: Float) throws -> (draughts100: [DraughtsNNUETrainSample], checkers: [DraughtsNNUETrainSample]) {
-            if let corpus {
-                let raw = try DraughtsTrainCLIHelpers.readRegularFile(at: corpus, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--corpus")
-                let records = try DraughtsCorpusPipeline.decodeNDJSON(raw)
-                return try DraughtsNNUETrainer.samplesFromCorpusRecords(records, cpScale: cpScale)
-            }
-            guard let dPath = draughts100Corpus, let cPath = checkersCorpus else {
-                throw ValidationError("Missing corpus path")
-            }
-            let dRaw = try DraughtsTrainCLIHelpers.readRegularFile(at: dPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--draughts100-corpus")
-            let cRaw = try DraughtsTrainCLIHelpers.readRegularFile(at: cPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--checkers-corpus")
-            let dSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(dRaw), cpScale: cpScale)
-            let cSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(try DraughtsCorpusPipeline.decodeNDJSON(cRaw), cpScale: cpScale)
-            guard dSplit.checkers.isEmpty else {
-                throw ValidationError("--draughts100-corpus contains \(dSplit.checkers.count) checkers record(s)")
-            }
-            guard cSplit.draughts100.isEmpty else {
-                throw ValidationError("--checkers-corpus contains \(cSplit.draughts100.count) draughts100 record(s)")
-            }
-            return (dSplit.draughts100, cSplit.checkers)
+    func loadSamples(
+        config: DraughtsNNUETrainConfig
+    ) throws -> (draughts100: [DraughtsNNUETrainSample], checkers: [DraughtsNNUETrainSample]) {
+        if let corpus {
+            let raw = try DraughtsTrainCLIHelpers.readRegularFile(
+                at: corpus, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--corpus"
+            )
+            let records = try DraughtsCorpusPipeline.decodeNDJSON(raw)
+            return try DraughtsNNUETrainer.samplesFromCorpusRecords(
+                records, cpScale: config.lossConfig.cpScale,
+                checkersCpScale: config.checkersCpScale, tierWeights: config.tierWeights
+            )
         }
+        guard let dPath = draughts100Corpus, let cPath = checkersCorpus else {
+            throw ValidationError("Missing corpus path")
+        }
+        let dRaw = try DraughtsTrainCLIHelpers.readRegularFile(
+            at: dPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--draughts100-corpus"
+        )
+        let cRaw = try DraughtsTrainCLIHelpers.readRegularFile(
+            at: cPath, maxBytes: DraughtsCorpusPipeline.defaultMaxBytes, flagName: "--checkers-corpus"
+        )
+        let dSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(
+            try DraughtsCorpusPipeline.decodeNDJSON(dRaw),
+            cpScale: config.lossConfig.cpScale, checkersCpScale: config.checkersCpScale, tierWeights: config.tierWeights
+        )
+        let cSplit = try DraughtsNNUETrainer.samplesFromCorpusRecords(
+            try DraughtsCorpusPipeline.decodeNDJSON(cRaw),
+            cpScale: config.lossConfig.cpScale, checkersCpScale: config.checkersCpScale, tierWeights: config.tierWeights
+        )
+        guard dSplit.checkers.isEmpty else {
+            throw ValidationError("--draughts100-corpus contains \(dSplit.checkers.count) checkers record(s)")
+        }
+        guard cSplit.draughts100.isEmpty else {
+            throw ValidationError("--checkers-corpus contains \(cSplit.draughts100.count) draughts100 record(s)")
+        }
+        return (dSplit.draughts100, cSplit.checkers)
     }
 }
 
@@ -161,11 +226,17 @@ extension SolverCommand {
         @Option(name: .long, help: "Optional path to baseline draughts_nnue.safetensors.")
         var baselineNnue: String?
 
+        @Option(name: .long, help: "Optional expected SHA-256 hex digest for --candidate-nnue.")
+        var candidateSha256: String?
+
+        @Option(name: .long, help: "Optional expected SHA-256 hex digest for --baseline-nnue.")
+        var baselineSha256: String?
+
         @Option(name: .long, help: "Maximum number of paired opening ballots.")
         var pairs: Int = 10
 
-        @Option(name: .long, help: "Minimum pairs played before early stopping.")
-        var minPairs: Int = 1
+        @Option(name: .long, help: "Minimum pairs played before early stopping (defaults to tier minimum).")
+        var minPairs: Int?
 
         @Option(name: .long, help: "Maximum search depth.")
         var maxDepth: Int = 6
@@ -206,6 +277,12 @@ extension SolverCommand {
         @Option(name: .long, help: "Optional override for beta within (0, 0.5).")
         var beta: Double?
 
+        @Option(name: .long, help: "Optional minimum Elo gain target (e.g. 250) recorded in evidence.")
+        var targetElo: Double?
+
+        @Option(name: .long, help: "Optional output path to atomically write full JSON SPRT evidence.")
+        var evidenceOut: String?
+
         @Flag(name: .long, help: "Emit structured JSON output.")
         var json: Bool = false
 
@@ -217,6 +294,15 @@ extension SolverCommand {
             if let candidateNnue { try DraughtsTrainCLIHelpers.validatePath(candidateNnue, flagName: "--candidate-nnue") }
             if let baselineNnue { try DraughtsTrainCLIHelpers.validatePath(baselineNnue, flagName: "--baseline-nnue") }
             if let bitbase { try DraughtsTrainCLIHelpers.validatePath(bitbase, flagName: "--bitbase") }
+            if let evidenceOut { try DraughtsTrainCLIHelpers.validatePath(evidenceOut, flagName: "--evidence-out") }
+            if let candidateSha256 {
+                guard candidateNnue != nil else { throw ValidationError("--candidate-sha256 requires --candidate-nnue") }
+                try DraughtsTrainCLIHelpers.validateSHA256(candidateSha256, flagName: "--candidate-sha256")
+            }
+            if let baselineSha256 {
+                guard baselineNnue != nil else { throw ValidationError("--baseline-sha256 requires --baseline-nnue") }
+                try DraughtsTrainCLIHelpers.validateSHA256(baselineSha256, flagName: "--baseline-sha256")
+            }
         }
 
         mutating func run() async throws {
@@ -224,62 +310,88 @@ extension SolverCommand {
             let search = DraughtsSearchConfig(maxDepth: maxDepth, minDepth: 1, timeLimit: .milliseconds(movetimeMs), maxNodes: maxNodes)
             let book = useBook ? DraughtsOpeningBook.standard : nil
             let loadedBitbase = try loadBitbase(expectedVariant: config.variant)
-            let candNNUE = try loadOptionalNNUE(path: candidateNnue, flagName: "--candidate-nnue")
-            let baseNNUE = try loadOptionalNNUE(path: baselineNnue, flagName: "--baseline-nnue")
-            let candidate = DraughtsPlayerSpec(name: candNNUE != nil ? "candidate_nnue" : "candidate_eval", searchConfig: search, nnue: candNNUE, book: book, bitbase: loadedBitbase)
-            let baseline = DraughtsPlayerSpec(name: baseNNUE != nil ? "baseline_nnue" : "baseline_eval", searchConfig: search, nnue: baseNNUE, book: book, bitbase: loadedBitbase)
+            let candLoaded = try loadOptionalNNUE(path: candidateNnue, expectedSHA256: candidateSha256, flagName: "--candidate-nnue")
+            let baseLoaded = try loadOptionalNNUE(path: baselineNnue, expectedSHA256: baselineSha256, flagName: "--baseline-nnue")
+            let candidate = DraughtsPlayerSpec(
+                name: candLoaded != nil ? "candidate_nnue" : "candidate_eval",
+                searchConfig: search, nnue: candLoaded?.nnue, book: book,
+                bitbase: loadedBitbase, nnueSHA256: candLoaded?.sha256
+            )
+            let baseline = DraughtsPlayerSpec(
+                name: baseLoaded != nil ? "baseline_nnue" : "baseline_eval",
+                searchConfig: search, nnue: baseLoaded?.nnue, book: book,
+                bitbase: loadedBitbase, nnueSHA256: baseLoaded?.sha256
+            )
             let report = try DraughtsSPRTMatchRunner.run(config: config, candidate: candidate, baseline: baseline)
+            if let evidenceOut {
+                let encoded = try report.encodeEvidenceJSON()
+                try DraughtsTrainCLIHelpers.writeAtomicFile(encoded, to: evidenceOut, flagName: "--evidence-out")
+            }
             if json {
                 try DraughtsTrainCLIHelpers.printJSON(report)
                 return
             }
-            let p = report.pentanomial
-            print(
-                String(
-                    format: "DRAUGHTS_SPRT_RUN variant=%@ tier=%@ pairs=%d/%d early=%@ penta=%d,%d,%d,%d,%d decision=%@ llr=%.3f elo=%+.1f",
-                    report.variant.rawValue, report.tier.rawValue, report.pairsPlayed, report.maxPairs,
-                    report.stoppedEarly ? "true" : "false", p.ww, p.wd, p.ddOrWL, p.ld, p.ll,
-                    report.sprt.decision.rawValue, report.sprt.llr, report.sprt.eloDelta
-                )
-            )
+            print(formatSummaryLine(report))
         }
+    }
+}
 
-        private func buildMatchConfig() throws -> DraughtsSPRTMatchConfig {
-            guard let parsedVariant = DraughtsBoardVariant.parse(variant) else {
-                throw ValidationError("Invalid --variant '\(variant)'; expected draughts100 | checkers")
-            }
-            guard let parsedTier = DraughtsSPRTTier.parse(tier) else {
-                throw ValidationError("Invalid --tier '\(tier)'; expected tier1_smoke | tier2_standard | tier3_promotion")
-            }
-            var config = DraughtsSPRTMatchConfig(variant: parsedVariant, tier: parsedTier, maxPairs: pairs, seed: seed)
-            let base = config.bounds
-            config.bounds = DraughtsSPRTBoundsConfig(
-                elo0: elo0 ?? base.elo0, elo1: elo1 ?? base.elo1,
-                alpha: alpha ?? base.alpha, beta: beta ?? base.beta, usePentanomial: true
-            )
-            config.minPairs = minPairs
-            config.maxPlies = maxPlies
-            config.ballotPlies = ballotPlies
-            config.earlyStop = !noEarlyStop
-            do {
-                try config.validate()
-            } catch {
-                throw ValidationError(error.description)
-            }
-            return config
+extension SolverCommand.DraughtsSPRTRunSubcommand {
+    func buildMatchConfig() throws -> DraughtsSPRTMatchConfig {
+        guard let parsedVariant = DraughtsBoardVariant.parse(variant) else {
+            throw ValidationError("Invalid --variant '\(variant)'; expected draughts100 | checkers")
         }
+        guard let parsedTier = DraughtsSPRTTier.parse(tier) else {
+            throw ValidationError("Invalid --tier '\(tier)'; expected tier1_smoke | tier2_standard | tier3_promotion")
+        }
+        var config = DraughtsSPRTMatchConfig(variant: parsedVariant, tier: parsedTier, maxPairs: pairs, seed: seed)
+        let base = config.bounds
+        config.bounds = DraughtsSPRTBoundsConfig(
+            elo0: elo0 ?? base.elo0, elo1: elo1 ?? base.elo1,
+            alpha: alpha ?? base.alpha, beta: beta ?? base.beta, usePentanomial: true
+        )
+        if let minPairs { config.minPairs = minPairs }
+        config.maxPlies = maxPlies
+        config.ballotPlies = ballotPlies
+        config.earlyStop = !noEarlyStop
+        config.targetElo = targetElo
+        do {
+            try config.validate()
+        } catch {
+            throw ValidationError(error.description)
+        }
+        return config
+    }
 
-        private func loadOptionalNNUE(path: String?, flagName: String) throws -> DraughtsNNUE? {
-            guard let path else { return nil }
-            let data = try DraughtsTrainCLIHelpers.readRegularFile(at: path, maxBytes: 128 * 1024 * 1024, flagName: flagName)
-            return try DraughtsNNUE.load(fromSafetensorsData: data)
-        }
+    private func loadOptionalNNUE(
+        path: String?,
+        expectedSHA256: String?,
+        flagName: String
+    ) throws -> (nnue: DraughtsNNUE, sha256: String)? {
+        guard let path else { return nil }
+        let data = try DraughtsTrainCLIHelpers.readRegularFile(at: path, maxBytes: 128 * 1024 * 1024, flagName: flagName)
+        let verified = try DraughtsNNUE.verifySafetensorsData(data, expectedSHA256: expectedSHA256)
+        return (verified.nnue, verified.report.sha256)
+    }
 
-        private func loadBitbase(expectedVariant: DraughtsBoardVariant) throws -> DraughtsEndgameBitbase? {
-            guard let bitbase else { return nil }
-            let data = try DraughtsTrainCLIHelpers.readRegularFile(at: bitbase, maxBytes: 256 * 1024 * 1024, flagName: "--bitbase")
-            return try DraughtsEndgameBitbase.decodeBinary(data, expectedVariant: expectedVariant)
+    private func loadBitbase(expectedVariant: DraughtsBoardVariant) throws -> DraughtsEndgameBitbase? {
+        guard let bitbase else { return nil }
+        let data = try DraughtsTrainCLIHelpers.readRegularFile(at: bitbase, maxBytes: 256 * 1024 * 1024, flagName: "--bitbase")
+        return try DraughtsEndgameBitbase.decodeBinary(data, expectedVariant: expectedVariant)
+    }
+
+    func formatSummaryLine(_ report: DraughtsSPRTMatchReport) -> String {
+        let p = report.pentanomial
+        var line = String(
+            format: "DRAUGHTS_SPRT_RUN variant=%@ tier=%@ pairs=%d/%d early=%@ penta=%d,%d,%d,%d,%d decision=%@ llr=%.3f elo=%+.1f",
+            report.variant.rawValue, report.tier.rawValue, report.pairsPlayed, report.maxPairs,
+            report.stoppedEarly ? "true" : "false", p.ww, p.wd, p.ddOrWL, p.ld, p.ll,
+            report.sprt.decision.rawValue, report.sprt.llr, report.sprt.eloDelta
+        )
+        if let target = report.targetElo, let meets = report.meetsTargetElo {
+            line += String(format: " target_elo=%+.1f meets_target=%@", target, meets ? "true" : "false")
         }
+        return line
     }
 }
 
@@ -294,6 +406,15 @@ private enum DraughtsTrainCLIHelpers {
             throw ValidationError("\(flagName) cannot contain '..' path traversal")
         }
         return trimmed
+    }
+
+    static func validateSHA256(_ raw: String, flagName: String) throws {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64, trimmed.utf8.allSatisfy({ b in
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        }) else {
+            throw ValidationError("\(flagName) must be 64 hexadecimal characters")
+        }
     }
 
     static func readRegularFile(at rawPath: String, maxBytes: Int, flagName: String) throws -> Data {
@@ -324,6 +445,43 @@ private enum DraughtsTrainCLIHelpers {
         let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         return url
+    }
+
+    static func writeAtomicFile(_ data: Data, to rawPath: String, flagName: String) throws {
+        let trimmed = try validatePath(rawPath, flagName: flagName)
+        let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var targetStat = stat()
+        if Darwin.lstat(url.path, &targetStat) == 0 {
+            let mode = targetStat.st_mode & S_IFMT
+            if mode == S_IFLNK { throw ValidationError("\(flagName) cannot target a symlink") }
+            if mode == S_IFDIR { throw ValidationError("\(flagName) cannot target a directory") }
+        }
+        let tempURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw ValidationError("Unable to create temporary file for \(flagName)") }
+        var closed = false
+        defer { if !closed { _ = Darwin.close(fd) } }
+        let wroteAll = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n < 0 { if errno == EINTR { continue }; return false }
+                offset += n
+            }
+            return true
+        }
+        guard wroteAll, Darwin.fsync(fd) == 0 else {
+            _ = Darwin.unlink(tempURL.path)
+            throw ValidationError("Failed writing \(flagName)")
+        }
+        closed = true
+        _ = Darwin.close(fd)
+        guard Darwin.rename(tempURL.path, url.path) == 0 else {
+            _ = Darwin.unlink(tempURL.path)
+            throw ValidationError("Failed renaming \(flagName)")
+        }
     }
 
     static func printJSON<T: Encodable>(_ value: T) throws {

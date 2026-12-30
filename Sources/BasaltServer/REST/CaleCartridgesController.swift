@@ -255,6 +255,8 @@ public struct CaleCartridgesController: Sendable {
         group.get("/cale/cartridges", use: listCartridges)
         group.post("/cale/cartridges/swap", use: swapCartridge)
         group.post("/cale/cartridges/compose", use: composeCartridges)
+        group.get("/cartridges", use: listCartridges)
+        group.post("/cartridges/activate", use: swapCartridge)
     }
 
     @Sendable

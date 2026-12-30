@@ -4,16 +4,18 @@ extension ModelInspector {
     enum ShardOutcome: Sendable {
         case missingBlob
         case escapedSymlink
-        case present(sizeBytes: Int64, header: Result<SafetensorsHeader, ShardProblem>?)
+        case present(sizeBytes: Int64, header: Result<SafetensorsHeader, ShardProblem>?, tfq6Rates: Set<Int> = [])
     }
 
     struct ShardScan: Sendable {
         var errors: [String] = []
         var shards: [ShardInfo] = []
+        var containers: [URL] = []
         var totalSizeBytes: Int64 = 0
         var dtypes = Set<String>()
         var tensors: [String: Tensor] = [:]
         var floating = FloatingHeaders()
+        var tfq6Rates = Set<Int>()
 
         mutating func record(_ name: String, _ outcome: ShardOutcome, tensorPrefix: String = "") {
             switch outcome {
@@ -25,7 +27,7 @@ extension ModelInspector {
                 errors.append("Weight shard symlink escapes model directory: \(name)")
                 shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
                 return
-            case .present(let size, let header):
+            case .present(let size, let header, let rates):
                 guard size > 0 else {
                     errors.append("Weight shard is empty (0 bytes): \(name)")
                     shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
@@ -38,6 +40,7 @@ extension ModelInspector {
                     return
                 }
                 totalSizeBytes = total
+                tfq6Rates.formUnion(rates)
                 var valid = true
                 switch header {
                 case .failure(let problem):
@@ -80,11 +83,13 @@ extension ModelInspector {
         var dtype: String?
         var qtipBPW: Double?
         var tfq6RateX2: Int?
+        var measuredTFQ6Rates: Set<Int>
         var layerGroupSizes: [String: Int] = [:]
         let packedLayout: PackedLayout?
         let vectorIndex: VectorIndex?
 
-        init(json: [String: Any]?, floating: FloatingHeaders = .init()) {
+        init(json: [String: Any]?, floating: FloatingHeaders = .init(), tfq6Rates: Set<Int> = []) {
+            measuredTFQ6Rates = tfq6Rates
             packedLayout = PackedLayout(json, floating: floating)
             vectorIndex = VectorIndex(json)
             guard let json else { return }
@@ -93,8 +98,8 @@ extension ModelInspector {
             } else if let quantization = json["quantization_config"] as? [String: Any] {
                 applyQuantizationSection(quantization, isLegacy: true)
             }
-            if let qtip = json["qtip_quantization"] as? [String: Any], let bpw = qtip["bpw"] as? Double {
-                qtipBPW = bpw
+            if let qtip = json["qtip_quantization"] as? [String: Any] {
+                qtipBPW = NativePackedSpanMath.finiteDouble(qtip["bpw"]) ?? 0
                 mode = "qtip"
                 groupSize = 16
             }
@@ -168,6 +173,7 @@ extension ModelInspector {
         var mismatch: String? = nil
         var measuredGroups: [Int] = []
         var nativeGGUFOnly = false
+        var nominalBitsPerWeight: Double? = nil
 
         func singleGroupSize(fallback: Int?) -> Int? {
             guard !measuredGroups.isEmpty else { return fallback }
@@ -190,11 +196,26 @@ extension ModelInspector.QuantizationConfig {
     mutating func applyTFQ6Defaults(_ quantization: [String: Any], qMethod: String?) {
         guard qMethod == "tfq6" || qMethod == "tfp6" || mode?.lowercased() == "tfq6" || mode?.lowercased() == "tfp6" else { return }
         mode = "tfq6"
-        tfq6RateX2 = (quantization["rate_x2"] as? NSNumber)?.intValue
+        tfq6RateX2 = ModelInspector.TFQ6Spec.parse(quantization)?.rateX2
         if bits == nil, let rx2 = tfq6RateX2 {
             bits = max(1, Int((Double(rx2) * 0.5).rounded(.down)))
         }
         groupSize = groupSize ?? 128
+    }
+
+    func tfq6Width() -> ModelInspector.BitWidth {
+        let rates = measuredTFQ6Rates
+        let nominal = tfq6RateX2
+        if mode == "tfq6", nominal == nil { return .invalid }
+        if rates.count == 1, let nominal, !rates.contains(nominal) { return .invalid }
+        guard let rate = nominal ?? rates.min() else { return .invalid }
+        let bpw = Double(rate) * 0.5
+        let detail = rates.count > 1
+            ? "Mixed TFQ6 rates " + rates.sorted().map { String(Double($0) * 0.5) }.joined(separator: "/") + " bpw"
+            : "\(bpw)-bit TFQ6 pure-ALU trellis"
+        return ModelInspector.BitWidth(
+            bits: max(1, rate / 2), description: detail,
+            nominalBitsPerWeight: rates.count > 1 && nominal == nil ? nil : bpw)
     }
 }
 
@@ -202,16 +223,11 @@ extension ModelInspector {
     static func bitWidth(tensors: [String: Tensor], dtypes: Set<String>, config: QuantizationConfig, modelId: String) -> BitWidth {
         if let layout = config.packedLayout { return layout.measure(tensors) }
         if let bpw = config.qtipBPW {
-            guard bpw.isFinite, bpw >= 1, let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
-            return BitWidth(bits: bits, description: String(format: "%.1f-bit QTIP bitshift trellis", bpw))
+            guard (1 ... 8).contains(bpw), let bits = Int(exactly: bpw.rounded(.down)) else { return .invalid }
+            return BitWidth(bits: bits, description: "\(bpw)-bit QTIP bitshift trellis", nominalBitsPerWeight: bpw)
         }
-        if config.mode?.lowercased() == "tfq6" || config.mode?.lowercased() == "tfp6" {
-            let bpw = config.tfq6RateX2.map { Double($0) * 0.5 } ?? Double(config.bits ?? 2)
-            guard bpw.isFinite, bpw >= 0.5 else { return .invalid }
-            return BitWidth(
-                bits: max(1, Int(bpw.rounded(.down))),
-                description: String(format: "%.1f-bit TFQ6 pure-ALU trellis", bpw)
-            )
+        if config.mode == "tfq6" || !config.measuredTFQ6Rates.isEmpty {
+            return config.tfq6Width()
         }
         guard let vectorIndex = config.vectorIndex,
             let (measured, groups) = quantizedBits(tensors: tensors, config: config, index: vectorIndex)
@@ -317,7 +333,7 @@ extension ModelInspector.Report {
     }
 
     init(modelId: String, path: String, scan: ModelInspector.ShardScan, config: [String: Any]?, nanoExperts: Bool = false) {
-        let quantization = ModelInspector.QuantizationConfig(json: config, floating: scan.floating)
+        let quantization = ModelInspector.QuantizationConfig(json: config, floating: scan.floating, tfq6Rates: scan.tfq6Rates)
         var errors = scan.errors
         if config == nil && !nanoExperts {
             errors.append("config.json is missing or not valid JSON")
@@ -345,5 +361,6 @@ extension ModelInspector.Report {
             errors: errors,
             groupSizes: bitWidth.measuredGroups.count > 1 ? bitWidth.measuredGroups : nil
         )
+        nominalBitsPerWeight = bitWidth.nominalBitsPerWeight
     }
 }

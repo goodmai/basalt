@@ -83,6 +83,36 @@ struct Tucker3DGaugeRoPETests {
         #expect(errAfter <= errBefore)
     }
 
+    @Test("OBR output ridge restoration improves held-out supported coords while preserving unseen nullspace and zero-residual weights")
+    func obrOutputRestorationPreservesNullspaceWhenRankDeficient() {
+        let rng = MLXRandom.RandomState(seed: 649_005)
+        let basis = MLXArray.eye(16, dtype: .float32)
+        let activeLat = concatenated([basis, -basis, basis * Float(0.5)], axis: 0)
+        let zeroNull = MLXArray.zeros([48, 48], dtype: .float32)
+        let oLat = concatenated([activeLat, zeroNull], axis: 1)
+        let wO = MLXRandom.normal([24, 64], dtype: .float32, key: rng)
+        let deltaActive = MLXRandom.normal([24, 16], dtype: .float32, key: rng) * Float(0.15)
+        let wTarget = wO + concatenated([deltaActive, MLXArray.zeros([24, 48], dtype: .float32)], axis: 1)
+        let yRef = matmul(oLat, wTarget.T)
+        let wRestored = Tucker3DMath.restoreOutputProjection(
+            originalWeight: wO, latentOutputs: oLat, referenceOutputs: yRef, ridge: 1e-4, validationRows: 16
+        )
+        let oVal = oLat[32...]
+        let yVal = yRef[32...]
+        let valBefore = MLX.sum(MLX.square(yVal - matmul(oVal, wO.T))).item(Float.self)
+        let valAfter = MLX.sum(MLX.square(yVal - matmul(oVal, wRestored.T))).item(Float.self)
+        let nullDrift = abs(wRestored[0..., 16...] - wO[0..., 16...]).max().item(Float.self)
+        let activeChange = abs(wRestored[0..., 0 ..< 16] - wO[0..., 0 ..< 16]).max().item(Float.self)
+        #expect(valAfter < valBefore * 0.25)
+        #expect(activeChange > 1e-2)
+        #expect(nullDrift < 1e-5)
+        let exactY = matmul(oLat, wO.T)
+        let zeroResidualRestored = Tucker3DMath.restoreOutputProjection(
+            originalWeight: wO, latentOutputs: oLat, referenceOutputs: exactY, ridge: 1e-4, validationRows: 16
+        )
+        #expect(abs(zeroResidualRestored - wO).max().item(Float.self) < 1e-5)
+    }
+
     @Test("Metal basalt_gauge3d_flash_decode matches CPU reference across dtypes, asymmetric D_k/D_v, multi-block H_q, and split-K (> 512 tokens) (#228)")
     func metalFlashDecodeParity() {
         let configs: [(hQ: Int, lK: Int, dK: Int, dV: Int, dtype: DType, tol: Float)] = [

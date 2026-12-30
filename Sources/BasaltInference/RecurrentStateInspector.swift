@@ -23,7 +23,7 @@ public enum RecurrentStateInspector: Sendable {
 
         for (index, cache) in caches.enumerated() {
             guard let cacheKind = classifyRecurrent(cache) else { continue }
-            let tensors = cache.state.filter { $0.size > 0 }
+            let tensors = cache.state.filter { $0.size > 0 && $0.dtype.isFloatingPoint && !$0.dtype.isComplex }
             pending.append(
                 PendingLayer(
                     layerIndex: index,
@@ -143,6 +143,7 @@ public enum RecurrentStateInspector: Sendable {
         }
         if cache is FastWeightLayerCache { return "fast_weight" }
         if cache is RWKV7LayerCache { return "rwkv7" }
+        if cache is LastKVLayerCacheAdapter { return "lastkv" }
         return nil
     }
 

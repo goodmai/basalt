@@ -27,6 +27,8 @@ struct ServerLaunch: Sendable {
     var researchTools = false
     var toolFilter = MCPToolFilter.standard
     var postizBaseURL: String? = nil
+    var caleCartridges: CaleCartridgesControl? = nil
+    var microJev: MicroJevGuardrailControl? = nil
 }
 
 extension ServerLaunch {
@@ -49,6 +51,7 @@ extension ServeCommand {
             throw ValidationError("--duplex-model must be a non-empty repo ID or local path")
         }
         try sessionLog.validateRetention()
+        try wave9.cale.validate()
         if network.announceReady, mcp { throw ValidationError("--announce-ready writes to stdout, which --mcp uses for JSON-RPC; use one or the other") }
         let adapterSpecs = try Self.adapterSources(adapters)
         try validateHarnessRouting(registeredAdapters: Set(adapterSpecs.keys))
@@ -224,6 +227,8 @@ extension ServeCommand {
             .withImageSynthesizer(launch.imageSynthesizer)
             .withVideoSynthesizer(launch.videoSynthesizer)
             .withModelHub(.live(converter: UniversalModelConverter(), composer: UniversalAdapterComposer()))
+            .withCaleCartridges(launch.caleCartridges)
+            .withMicroJev(launch.microJev)
             .withWave21Services(wave21)
             .withResearchTools(launch.researchTools, filter: launch.toolFilter)
             .withReadyHandler(launch.readyHandler)

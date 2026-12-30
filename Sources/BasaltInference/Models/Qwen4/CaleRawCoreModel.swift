@@ -94,10 +94,7 @@ extension CaleRawWeights {
     static func routed(_ x: MLXArray, local: MLXArray, scores: MLXArray, gateUp: MLXArray, down: MLXArray) -> MLXArray {
         let valid = local .>= 0
         let safe = MLX.where(valid, local, 0).asType(.uint32)
-        let projected = gatherMM(x.reshaped([x.dim(0), 1, 1, -1]), gateUp.swappedAxes(-1, -2), rhsIndices: safe)
-        let (g, u) = projected.split(axis: -1)
-        let act = (silu(g.asType(.float32)) * u.asType(.float32)).asType(down.dtype)
-        let values = gatherMM(act, down.swappedAxes(-1, -2), rhsIndices: safe).squeezed(axis: 2)
+        let values = CaleHybridMoE.expertOutputs(x, indices: safe, gateUp: gateUp, down: down)
         let weighted = values.asType(.float32) * scores.expandedDimensions(axis: -1)
         return MLX.where(valid.expandedDimensions(axis: -1), weighted, 0).sum(axis: 1)
     }

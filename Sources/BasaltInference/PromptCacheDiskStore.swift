@@ -277,13 +277,19 @@ extension PromptCacheDiskStore {
             || layer is XLSTMLayerCache
             || layer is FastWeightLayerCache
             || layer is AliceAIKDACache
-            || layer is NemotronMambaCache
+            || isUnpersistableHybridLayer(layer)
+    }
+
+    private static func isUnpersistableHybridLayer(_ layer: KVCache) -> Bool {
+        layer is NemotronMambaCache
             || layer is Qwen4GDNCache
             || layer is Qwen4QSACache
             || layer is MirageKVCache
             || layer is MirageEngramCache
             || layer.isHYV4FlashCache
             || layer is PHOTONLevelCache
+            || layer is LastKVLayerCacheAdapter
+            || layer is LastKVSelectiveRetentionCache
     }
 
     @discardableResult

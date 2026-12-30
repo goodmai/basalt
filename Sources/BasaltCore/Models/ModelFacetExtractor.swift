@@ -33,6 +33,8 @@ public struct ModelDescriptorFacets: Sendable, Codable, Equatable {
     public var quantization: String?
     public var quantizationAliases: [String] = []
     public var bitWidth: Double?
+    public var effectiveBitsPerWeight: Double?
+    var hasPackedManifest: Bool?
     public var parameterBillions: Double?
     public var activeParameterBillions: Double?
     public var sizeBytes: Int64?
@@ -78,7 +80,7 @@ public struct ModelDescriptorFacets: Sendable, Codable, Equatable {
             return exact
         }
         if let params = parameterBillions, params.isFinite, params > 0 {
-            let bits = (bitWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? 16.0
+            let bits = ((effectiveBitsPerWeight ?? bitWidth).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? 16.0
             let estimated = (params * 1_000_000_000.0 * (bits / 8.0) * 1.2).rounded()
             guard estimated.isFinite, estimated > 0, let exact = Int64(exactly: estimated) else { return nil }
             return exact
@@ -105,6 +107,7 @@ public enum ModelFacetExtractor {
         var bits: Double?
         var aliases: [String] = []
         var isPacked = false
+        var effectiveBits: Double?
     }
 
     public static func extract(
@@ -127,6 +130,8 @@ public enum ModelFacetExtractor {
         let merged = mergeQuant(nameQuant: nameQuant, configQuant: configQuant, config: config)
         facets.quantization = merged.quant
         facets.bitWidth = merged.bits
+        facets.effectiveBitsPerWeight = merged.effectiveBits
+        if merged.isPacked { facets.hasPackedManifest = true }
         facets.quantizationAliases = merged.aliases
 
         let params = extractParameters(name: name, safetensorsTotal: metadata.safetensorsTotal)
@@ -339,28 +344,7 @@ extension ModelFacetExtractor {
 }
 
 extension ModelFacetExtractor {
-    private static func packedQuantization(_ section: [String: Any]) -> QuantExtraction? {
-        if let macaq = section["macaq_quantization"] as? [String: Any],
-           let modules = macaq["modules"] as? [String: [String: Any]], !modules.isEmpty {
-            let bits = readBits(from: macaq) ?? uniformBits(modules)
-            return packedFormat("macaq", bits: bits)
-        }
-        if let qtip = section["qtip_quantization"] as? [String: Any], let bits = readBits(from: qtip) {
-            return packedFormat("qtip", bits: bits)
-        }
-        guard let modules = section["gguf_quantization"] as? [String: [String: Any]], !modules.isEmpty else { return nil }
-        var names = Set<String>()
-        for module in modules.values {
-            guard let name = module["type"] as? String, name.utf8.count <= 8 else { return nil }
-            if names.insert(name).inserted, ggufFormat(name) == nil { return nil }
-        }
-        guard names.count == 1, let name = names.first else {
-            return QuantExtraction(quant: "gguf", aliases: ["gguf"])
-        }
-        return ggufFormat(name)
-    }
-
-    private static func packedFormat(_ name: String, bits: Double?) -> QuantExtraction {
+    static func packedFormat(_ name: String, bits: Double?) -> QuantExtraction {
         var aliases = [name]
         if let bits {
             let width = ModelDescriptorFacets.trimDecimal(bits)
@@ -394,6 +378,7 @@ extension ModelFacetExtractor {
 extension ModelFacetExtractor {
     static func extractQuantFromConfig(_ config: [String: Any]?) -> QuantExtraction {
         guard let config else { return QuantExtraction() }
+        if let packed = resolvedQuantization(config) { return packed }
         let direct = extractQuantSection(config)
         if direct.quant != nil || direct.bits != nil {
             return direct
@@ -444,7 +429,9 @@ extension ModelFacetExtractor {
     }
 
     private static func extractQuantSection(_ section: [String: Any]) -> QuantExtraction {
-        if var packed = packedQuantization(section) {
+        if let macaq = section["macaq_quantization"] as? [String: Any],
+           let modules = macaq["modules"] as? [String: [String: Any]], !modules.isEmpty {
+            var packed = packedFormat("macaq", bits: readBits(from: macaq) ?? uniformBits(modules))
             packed.isPacked = true
             return packed
         }

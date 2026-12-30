@@ -4,7 +4,8 @@ extension PromptCacheTree {
     func checkInvariants(leases: Int? = nil) -> [String] {
         var problems: [String] = []
         let tailBytes = qwenTail?.bytes ?? 0
-        var (bytes, snapshots, pins) = (tailBytes, tailBytes, 0)
+        let tailSnapshots = qwenTail?.snapshotBytes ?? 0
+        var (bytes, snapshots, pins) = (tailBytes, tailSnapshots, 0)
         var pending = Array(roots.values)
         while let node = pending.popLast() {
             bytes += node.bytes

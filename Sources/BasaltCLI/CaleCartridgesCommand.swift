@@ -93,16 +93,7 @@ public enum CaleCartridgesRESTBridge: Sendable {
                 return swapResponse(from: receipt)
             },
             compose: { req throws(BasaltError) in
-                guard let op = CaleTensorComposeOperation.parse(req.operation) else {
-                    throw .invalidRequestStructure(details: "cale: unsupported compose operation '\(req.operation)'")
-                }
-                var options = CaleCartridgeComposeOptions(
-                    tiesDensity: req.tiesDensity ?? 0.2, dareDropRate: req.dareDropRate ?? 0.5,
-                    slerpT: req.slerpT ?? 0.5, seed: req.seed ?? 42, outputAlias: req.outputAlias
-                )
-                options.lhsWeight = req.lhsWeight ?? 1.0
-                options.rhsWeight = req.rhsWeight ?? 1.0
-                options.scalingLambda = req.scalingLambda ?? 1.0
+                let (op, options) = try parseComposeOptions(req)
                 let expandedOut = (req.outputDirectory as NSString).expandingTildeInPath
                 let receipt = try await manager.compose(
                     lhsAlias: req.lhsAlias, rhsAlias: req.rhsAlias, operation: op,
@@ -111,6 +102,49 @@ public enum CaleCartridgesRESTBridge: Sendable {
                 return composeResponse(from: receipt)
             }
         )
+    }
+
+    public static func makeLiveControl(
+        session: CaleLiveCartridgeSession,
+        allowedRoots: [URL],
+        defaultUMABytes: @escaping @Sendable () -> Int64 = { IOGPUMemoryGuard.live().hardCeilingBytes }
+    ) -> CaleCartridgesControl {
+        CaleCartridgesControl(
+            list: { listResponse(from: await session.listCartridges()) },
+            swap: { req throws(BasaltError) in
+                let receipt = try await session.swap(
+                    alias: req.alias,
+                    availableUMABytes: req.availableUMABytes ?? defaultUMABytes(),
+                    expectedGenerationID: req.expectedGenerationID
+                )
+                return swapResponse(from: receipt)
+            },
+            compose: { req throws(BasaltError) in
+                let (op, options) = try parseComposeOptions(req)
+                let expandedOut = (req.outputDirectory as NSString).expandingTildeInPath
+                let receipt = try await session.compose(
+                    lhsAlias: req.lhsAlias, rhsAlias: req.rhsAlias, operation: op,
+                    outputDirectory: URL(fileURLWithPath: expandedOut), allowedRoots: allowedRoots, options: options
+                )
+                return composeResponse(from: receipt)
+            }
+        )
+    }
+
+    private static func parseComposeOptions(
+        _ req: CaleCartridgeComposeRESTRequest
+    ) throws(BasaltError) -> (CaleTensorComposeOperation, CaleCartridgeComposeOptions) {
+        guard let op = CaleTensorComposeOperation.parse(req.operation) else {
+            throw .invalidRequestStructure(details: "cale: unsupported compose operation '\(req.operation)'")
+        }
+        var options = CaleCartridgeComposeOptions(
+            tiesDensity: req.tiesDensity ?? 0.2, dareDropRate: req.dareDropRate ?? 0.5,
+            slerpT: req.slerpT ?? 0.5, seed: req.seed ?? 42, outputAlias: req.outputAlias
+        )
+        options.lhsWeight = req.lhsWeight ?? 1.0
+        options.rhsWeight = req.rhsWeight ?? 1.0
+        options.scalingLambda = req.scalingLambda ?? 1.0
+        return (op, options)
     }
 }
 

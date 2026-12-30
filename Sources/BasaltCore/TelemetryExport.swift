@@ -14,6 +14,7 @@ public enum TelemetryExport {
         if let reasoning = snapshot.reasoning { appendReasoningTelemetry(reasoning, into: &lines) }
         if let umaOracle = snapshot.umaOracle { appendUMAOracle(umaOracle, into: &lines) }
         if let nativeKernels = snapshot.nativeKernelStatus { appendNativeKernelStatus(nativeKernels, into: &lines) }
+        if let retention = snapshot.lastKVRetention { appendLastKVRetention(retention, into: &lines) }
         return (lines + ["# EOF"]).joined(separator: "\n") + "\n"
     }
 

@@ -193,19 +193,28 @@ extension MuseGlimmerFusedLinearGroup {
     ) -> [Linear] {
         var views: [Linear] = []
         views.reserveCapacity(items.count)
+        var slices: [MLXArray] = []
+        slices.reserveCapacity(items.count * (biases != nil ? 3 : 2))
         var cursor = 0
         for item in items {
             let end = cursor + item.weight.dim(0)
+            let viewWeight = weight[cursor ..< end, 0...]
+            let viewScales = scales[cursor ..< end, 0...]
+            let viewBiases = biases.map { $0[cursor ..< end, 0...] }
             let view = QuantizedLinear(
-                weight: weight[cursor ..< end, 0...], bias: nil,
-                scales: scales[cursor ..< end, 0...], biases: biases.map { $0[cursor ..< end, 0...] },
+                weight: viewWeight, bias: nil,
+                scales: viewScales, biases: viewBiases,
                 groupSize: item.groupSize, bits: item.bits, mode: item.mode
             )
             view.freeze()
             view.train(item.training)
             views.append(view)
+            slices.append(viewWeight)
+            slices.append(viewScales)
+            if let viewBiases { slices.append(viewBiases) }
             cursor = end
         }
+        eval(slices)
         return views
     }
 
@@ -236,14 +245,19 @@ extension MuseGlimmerFusedLinearGroup {
     private static func buildDenseViews(linears: [Linear], weight: MLXArray) -> [Linear] {
         var views: [Linear] = []
         views.reserveCapacity(linears.count)
+        var slices: [MLXArray] = []
+        slices.reserveCapacity(linears.count)
         var cursor = 0
         for item in linears {
             let end = cursor + item.weight.dim(0)
-            let view = Linear(weight: weight[cursor ..< end, 0...], bias: nil)
+            let slice = weight[cursor ..< end, 0...]
+            let view = Linear(weight: slice, bias: nil)
             view.train(item.training)
             views.append(view)
+            slices.append(slice)
             cursor = end
         }
+        eval(slices)
         return views
     }
 
@@ -263,7 +277,6 @@ extension MuseGlimmerFusedLinearGroup {
     private struct ValidatedGGUFGroup {
         let type: GGMLType
         let inputs: Int
-        let totalOutputs: Int
         let totalBytes: Int
     }
 
@@ -281,23 +294,10 @@ extension MuseGlimmerFusedLinearGroup {
         if !allowViewSharing {
             guard validated.totalBytes <= maxStackedBytes else { return nil }
         }
-        let weight = contiguous(concatenated(items.map(\.weight), axis: 0))
+        let weight = concatenated(items.map(\.weight), axis: 0)
         eval(weight)
-        let fused = GGUFLinear(type: validated.type, outputs: validated.totalOutputs, inputs: validated.inputs)
-        do {
-            try fused.update(parameters: ModuleParameters.unflattened(["weight": weight]), verify: .all)
-        } catch {
-            return nil
-        }
-        fused.freeze()
-        fused.train(false)
-        let views: [Linear]?
-        if allowViewSharing {
-            guard let builtViews = buildGGUFViews(items: items, weight: weight) else { return nil }
-            views = builtViews
-        } else {
-            views = nil
-        }
+        let fused = GGUFLinear(type: validated.type, inputs: validated.inputs, weight: weight)
+        let views: [Linear]? = allowViewSharing ? buildGGUFViews(items: items, weight: weight) : nil
         return (fused, cumulativeSplits(items.map { $0.weight.dim(0) }), views)
     }
 
@@ -328,7 +328,7 @@ extension MuseGlimmerFusedLinearGroup {
         }
         let (_, spanOv) = totalOutputs.multipliedReportingOverflow(by: expectedRowBytes)
         guard !spanOv, totalOutputs <= Int(Int32.max) else { return nil }
-        return ValidatedGGUFGroup(type: first.type, inputs: first.inputs, totalOutputs: totalOutputs, totalBytes: totalBytes)
+        return ValidatedGGUFGroup(type: first.type, inputs: first.inputs, totalBytes: totalBytes)
     }
 
     private static func isCompatibleGGUFItem(
@@ -349,25 +349,19 @@ extension MuseGlimmerFusedLinearGroup {
             && item.weight.dim(1) == expectedRowBytes
     }
 
-    private static func buildGGUFViews(items: [GGUFLinear], weight: MLXArray) -> [Linear]? {
+    private static func buildGGUFViews(items: [GGUFLinear], weight: MLXArray) -> [Linear] {
         var views: [Linear] = []
         views.reserveCapacity(items.count)
         var slices: [MLXArray] = []
         slices.reserveCapacity(items.count)
         var cursor = 0
         for item in items {
-            let rows = item.weight.dim(0)
-            let end = cursor + rows
-            let view = GGUFLinear(type: item.type, outputs: rows, inputs: item.inputs)
-            do {
-                try view.update(parameters: ModuleParameters.unflattened(["weight": weight[cursor ..< end, 0...]]), verify: .all)
-            } catch {
-                return nil
-            }
-            view.freeze()
+            let end = cursor + item.weight.dim(0)
+            let slice = weight[cursor ..< end, 0...]
+            let view = GGUFLinear(type: item.type, inputs: item.inputs, weight: slice)
             view.train(item.training)
             views.append(view)
-            slices.append(view.weight)
+            slices.append(slice)
             cursor = end
         }
         eval(slices)
@@ -395,5 +389,30 @@ package enum MuseGlimmerFusedProjections {
     ) -> MLXArray {
         let outputs = cache.project(x, linears: [gate, up], training: training)
         return silu(outputs[0]) * outputs[1]
+    }
+}
+
+extension MuseGlimmerTextModel {
+    func applyGGUFProjectionBudget(_ memory: CPUEmbeddingMemorySnapshot) {
+        typealias Group = (cache: MuseGlimmerFusedLinearGroup, projections: [Linear])
+        let groups: [Group] = model.layers.flatMap { layer -> [Group] in
+            let attention = layer.selfAttention
+            let mlp = layer.mlp
+            return [
+                (attention.fusedQKVGate, [attention.queryProj, attention.keyProj, attention.valueProj, attention.gateProj]),
+                (mlp.fusedGateUp, [mlp.gateProj, mlp.upProj]),
+            ]
+        }.filter { $0.projections.allSatisfy { $0 is GGUFLinear } }
+        var available = max(0, memory.currentHeadroomBytes ?? 0)
+        for projection in groups.lazy.flatMap(\.projections) {
+            let bytes = Int64(projection.weight.nbytes)
+            guard bytes >= 0, bytes <= available else {
+                for group in groups {
+                    group.cache.prepare(group.projections, maxStackedBytes: 0)
+                }
+                return
+            }
+            available -= bytes
+        }
     }
 }

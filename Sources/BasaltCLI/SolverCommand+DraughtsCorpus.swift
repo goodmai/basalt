@@ -41,6 +41,9 @@ extension SolverCommand {
         @Flag(name: .long, help: "Extract only multi-capture positions and re-tag as D3.")
         var hardTailOnly: Bool = false
 
+        @Flag(name: .long, help: "Balance ply buckets independently for draughts100 and checkers.")
+        var stratifyVariant: Bool = false
+
         @Option(name: .long, help: "Deterministic seed for bucket balancing.")
         var seed: UInt64 = 2026
 
@@ -76,7 +79,8 @@ extension SolverCommand {
                 inputPath: input,
                 outputPath: output,
                 config: cfg,
-                dryRun: dryRun
+                dryRun: dryRun,
+                stratifyByVariant: stratifyVariant
             )
             try DraughtsCorpusCLIHelpers.printJSON(result.stats)
         }
@@ -85,7 +89,8 @@ extension SolverCommand {
             inputPath: String,
             outputPath: String? = nil,
             config: DraughtsCorpusBalanceConfig = DraughtsCorpusBalanceConfig(),
-            dryRun: Bool = false
+            dryRun: Bool = false,
+            stratifyByVariant: Bool = false
         ) throws -> DraughtsCorpusBatchResult {
             try config.validate()
             let rawData = try DraughtsCorpusCLIHelpers.readRegularFile(
@@ -93,7 +98,11 @@ extension SolverCommand {
                 maxBytes: DraughtsCorpusPipeline.defaultMaxBytes
             )
             let records = try DraughtsCorpusPipeline.decodeNDJSON(rawData)
-            let result = try DraughtsCorpusPipeline.process(records, config: config)
+            let result = if stratifyByVariant {
+                try DraughtsCorpusPipeline.processStratifiedByVariant(records, config: config)
+            } else {
+                try DraughtsCorpusPipeline.process(records, config: config)
+            }
             if !dryRun, let outputPath, !outputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let encoded = try DraughtsCorpusPipeline.encodeNDJSON(result.records)
                 try DraughtsCorpusCLIHelpers.writeAtomic(encoded, to: outputPath)

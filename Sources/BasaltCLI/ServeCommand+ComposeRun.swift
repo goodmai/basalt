@@ -9,6 +9,7 @@ struct ComposeBoot<Orchestrator: ModelOrchestrating>: Sendable {
     let orchestrator: Orchestrator
     let chatPath: String
     var presetRevision: String?
+    var caleSlot: DeferredCaleCartridgesSlot? = nil
 }
 
 extension ServeCommand {
@@ -49,15 +50,20 @@ extension ServeCommand {
         let explicitImage = try await loadImageSynthesizer(gate: boot.orchestrator.gate)
         let explicitVideo = try await loadVideoSynthesizer()
         let slot = ComposeSlot(spec: spec, cloudGate: cloudGate(spec)) { [self] model in ProcessInfo.processInfo.environment[model?.apiKeyEnv ?? decision.keyEnvironment] ?? "" }
+        let caleSlot = makeDeferredCaleSlot(for: boot.chatPath)
+        let bootWithCale = ComposeBoot(
+            config: boot.config, engine: boot.engine, orchestrator: boot.orchestrator,
+            chatPath: boot.chatPath, presetRevision: boot.presetRevision, caleSlot: caleSlot
+        )
         let file = pipeline.compose ?? ""
         let filter = try mcpOptions.toolFilter()
-        let launch = ServerLaunch(
+        var launch = ServerLaunch(
             config: boot.config, startREST: true, mcpServer: nil, embeddings: BesideDecodeEmbeddingEngine.serving(embeddings, besideDecode: false),
             pipelines: slot.registry, compose: slot.control,
             statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
             announceReady: network.announceReady,
             onBind: { port in Self.recordBind(spec.name, port: port, file: file) },
-            startup: { [self] in try await startComposed(spec, boot, embeddings: embeddings, slot: slot, memory: memory, duplexSpeech: explicitDuplex) },
+            startup: { [self] in try await startComposed(spec, bootWithCale, embeddings: embeddings, slot: slot, memory: memory, duplexSpeech: explicitDuplex) },
             speechSynthesizer: explicitSpeech,
             duplexSpeech: explicitDuplex,
             imageSynthesizer: explicitImage,
@@ -65,6 +71,7 @@ extension ServeCommand {
             researchTools: researchTools,
             toolFilter: filter,
             postizBaseURL: mcpOptions.resolvedPostizBaseURL())
+        if let caleSlot { launch.caleCartridges = caleSlot.makeControl() }
         duplexTransferred = true
         return launch
     }
@@ -92,6 +99,8 @@ extension ServeCommand {
         let besideDecode = !plan.degraded
         await slot.events.emit("loading", model: spec.answer, boot.chatPath)
         try await load(boot.orchestrator, from: boot.chatPath)
+        let cale = try await configureCaleRuntime(engine: boot.engine, orchestrator: boot.orchestrator, modelPath: boot.chatPath)
+        if let caleSlot = boot.caleSlot { await caleSlot.attach(cale.cartridges) }
         await slot.events.emit("ready", model: spec.answer, boot.chatPath)
         let stages = try await loadPipelineStages(perceivePaths, plan: plan)
         var start = ComposeStart(chat: boot.orchestrator, decider: loadedDecisions, decisions: nil, cloudGate: slot.cloudGate, startup: stages, besideDecode: besideDecode)

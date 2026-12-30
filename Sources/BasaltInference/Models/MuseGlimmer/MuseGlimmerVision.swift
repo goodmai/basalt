@@ -256,6 +256,10 @@ public final class MuseGlimmerVLM: Module, VLMModel, KVCacheDimensionProvider, L
 }
 
 extension MuseGlimmerVLM {
+    public func prepare() throws {
+        try languageModel.prepare()
+    }
+
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try languageModel.newCache(parameters: parameters)
     }

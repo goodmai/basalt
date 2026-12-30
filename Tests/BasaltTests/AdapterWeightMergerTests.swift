@@ -145,8 +145,12 @@ struct AdapterWeightMergerTests {
         let baseQ4Weights = try WeightConverterTests.weights(srcQ4Dir)
 
         let q4BitFitModel = try TinyModel.make(.qwen3Small)
-        quantize(model: q4BitFitModel, groupSize: 32, bits: 4) { _, mod in
-            (mod as? Linear)?.shape.1.isMultiple(of: 32) == true
+        let query = "model.layers.0.self_attn.q_proj"
+        try #require(baseQ4Weights["\(query).weight"]?.dtype == .uint32)
+        try #require(baseQ4Weights["\(query).scales"] != nil && baseQ4Weights["\(query).biases"] != nil)
+        try #require(baseQ4Weights["lm_head.weight"]?.dtype.isFloatingPoint == true)
+        quantize(model: q4BitFitModel, groupSize: 32, bits: 4) { path, _ in
+            baseQ4Weights["\(path).scales"] != nil
         }
         try q4BitFitModel.update(parameters: .unflattened(baseQ4Weights), verify: [.all])
         let bfCfg = try MLXInferenceEngine.attachConfiguredAdapter(to: q4BitFitModel, layers: [0], method: .bitFit(BitFitConfig(mode: .injectMissing)))
@@ -156,9 +160,11 @@ struct AdapterWeightMergerTests {
         _ = try WeightConverter(precision: .source, adapter: bitfitAdapterDir).run(source: srcQ4Dir, output: bitfitMergedDir)
         let mergedQ4Weights = try WeightConverterTests.weights(bitfitMergedDir)
         #expect(mergedQ4Weights.keys.contains { $0.hasSuffix(".bias") })
-        let qProjWeightAfter = try #require(mergedQ4Weights["model.layers.0.self_attn.q_proj.weight"])
-        let qProjWeightBefore = try #require(baseQ4Weights["model.layers.0.self_attn.q_proj.weight"])
-        #expect(abs(qProjWeightAfter.asType(.float32) - qProjWeightBefore.asType(.float32)).max().item(Float.self) == 0)
+        for (key, before) in baseQ4Weights {
+            let after = try #require(mergedQ4Weights[key])
+            #expect(after.dtype == before.dtype && after.shape == before.shape, "\(key)")
+            #expect(after.asData(access: .copy).data == before.asData(access: .copy).data, "\(key)")
+        }
         let cfgOut = try WeightConverterTests.config(bitfitMergedDir)
         #expect(cfgOut[InjectedBiasLoader.configKey] as? Bool == true)
 

@@ -7,19 +7,22 @@ public struct DraughtsPlayerSpec: Sendable {
     public let nnue: DraughtsNNUE?
     public let book: DraughtsOpeningBook?
     public let bitbase: DraughtsEndgameBitbase?
+    public let nnueSHA256: String?
 
     public init(
         name: String,
         searchConfig: DraughtsSearchConfig = DraughtsSearchConfig(),
         nnue: DraughtsNNUE? = nil,
         book: DraughtsOpeningBook? = nil,
-        bitbase: DraughtsEndgameBitbase? = nil
+        bitbase: DraughtsEndgameBitbase? = nil,
+        nnueSHA256: String? = nil
     ) {
         self.name = name
         self.searchConfig = searchConfig
         self.nnue = nnue
         self.book = book
         self.bitbase = bitbase
+        self.nnueSHA256 = nnueSHA256
     }
 }
 
@@ -33,6 +36,7 @@ public struct DraughtsSPRTMatchConfig: Sendable, Equatable {
     public var ballotPlies: Int
     public var seed: UInt64
     public var earlyStop: Bool
+    public var targetElo: Double?
 
     public init(
         variant: DraughtsBoardVariant = .draughts100,
@@ -53,6 +57,7 @@ public struct DraughtsSPRTMatchConfig: Sendable, Equatable {
         self.ballotPlies = 3
         self.seed = seed
         self.earlyStop = true
+        self.targetElo = nil
     }
 
     public func validate() throws(DraughtsSPRTError) {
@@ -72,6 +77,11 @@ public struct DraughtsSPRTMatchConfig: Sendable, Equatable {
         guard (0 ... 16).contains(ballotPlies) else {
             throw .invalidLadderConfig("ballotPlies must be within 0...16")
         }
+        if let targetElo {
+            guard targetElo.isFinite, abs(targetElo) <= DraughtsSPRTBoundsConfig.maxAbsElo else {
+                throw .invalidLadderConfig("targetElo must be finite within ±\(DraughtsSPRTBoundsConfig.maxAbsElo)")
+            }
+        }
     }
 }
 
@@ -84,25 +94,49 @@ public struct DraughtsSPRTMatchReport: Sendable, Codable, Equatable {
     public let variant: DraughtsBoardVariant
     public let tier: DraughtsSPRTTier
     public let seed: UInt64
+    public let bounds: DraughtsSPRTBoundsConfig
     public let candidateName: String
     public let baselineName: String
+    public let candidateSHA256: String?
+    public let baselineSHA256: String?
     public let pairsPlayed: Int
     public let maxPairs: Int
     public let stoppedEarly: Bool
     public let pentanomial: DraughtsPentanomialCounts
     public let sprt: DraughtsSPRTResult
+    public let eloLower95: Double
+    public let targetElo: Double?
+    public let meetsTargetElo: Bool?
     public let fairness: DraughtsBallotFairnessReport
     public let tierEvaluations: [DraughtsSPRTTierSummary]
     public let pairs: [DraughtsOpeningBallotPair]
 
     enum CodingKeys: String, CodingKey {
-        case variant, tier, seed, pentanomial, sprt, fairness, pairs
+        case variant, tier, seed, bounds, pentanomial, sprt, fairness, pairs
         case candidateName = "candidate_name"
         case baselineName = "baseline_name"
+        case candidateSHA256 = "candidate_sha256"
+        case baselineSHA256 = "baseline_sha256"
         case pairsPlayed = "pairs_played"
         case maxPairs = "max_pairs"
         case stoppedEarly = "stopped_early"
+        case eloLower95 = "elo_lower_95"
+        case targetElo = "target_elo"
+        case meetsTargetElo = "meets_target_elo"
         case tierEvaluations = "tier_evaluations"
+    }
+
+    public func encodeEvidenceJSON() throws(DraughtsSPRTError) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        do {
+            return try encoder.encode(self)
+        } catch {
+            throw .invalidLadderConfig("Failed to encode SPRT evidence JSON: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -169,12 +203,18 @@ public enum DraughtsSPRTMatchRunner {
         let context = MatchPlaybackContext(candidate: candidate, baseline: baseline, maxPlies: config.maxPlies)
         if config.variant == .draughts100 {
             let ballots = DraughtsMatchBallotBuilder.draughts100(count: config.maxPairs, maxPlies: config.ballotPlies, seed: config.seed)
-            return try runWithPairPlayer(config: config, candidateName: candidate.name, baselineName: baseline.name) { idx in
+            return try runWithPairPlayer(
+                config: config, candidateName: candidate.name, baselineName: baseline.name,
+                candidateSHA256: candidate.nnueSHA256, baselineSHA256: baseline.nnueSHA256
+            ) { idx in
                 playPair(ballot: ballots[idx], context: context)
             }
         }
         let ballots = DraughtsMatchBallotBuilder.checkers(count: config.maxPairs, maxPlies: config.ballotPlies, seed: config.seed)
-        return try runWithPairPlayer(config: config, candidateName: candidate.name, baselineName: baseline.name) { idx in
+        return try runWithPairPlayer(
+            config: config, candidateName: candidate.name, baselineName: baseline.name,
+            candidateSHA256: candidate.nnueSHA256, baselineSHA256: baseline.nnueSHA256
+        ) { idx in
             playPair(ballot: ballots[idx], context: context)
         }
     }
@@ -183,6 +223,8 @@ public enum DraughtsSPRTMatchRunner {
         config: DraughtsSPRTMatchConfig,
         candidateName: String,
         baselineName: String,
+        candidateSHA256: String? = nil,
+        baselineSHA256: String? = nil,
         playPair: (Int) throws(DraughtsSPRTError) -> DraughtsOpeningBallotPair
     ) throws(DraughtsSPRTError) -> DraughtsSPRTMatchReport {
         try config.validate()
@@ -215,13 +257,25 @@ public enum DraughtsSPRTMatchRunner {
             throw .invalidBallot("Unfair ballot pair set: \(reason)")
         }
         let tiers = try evaluateAllTiers(finalCounts)
+        let meetsTarget = evaluateTargetElo(config: config, sprt: activeSPRT, pairsPlayed: pairs.count)
         return DraughtsSPRTMatchReport(
-            variant: config.variant, tier: config.tier, seed: config.seed,
+            variant: config.variant, tier: config.tier, seed: config.seed, bounds: config.bounds,
             candidateName: candidateName, baselineName: baselineName,
+            candidateSHA256: candidateSHA256, baselineSHA256: baselineSHA256,
             pairsPlayed: pairs.count, maxPairs: config.maxPairs, stoppedEarly: stoppedEarly,
-            pentanomial: finalCounts, sprt: activeSPRT, fairness: fairness,
-            tierEvaluations: tiers, pairs: pairs
+            pentanomial: finalCounts, sprt: activeSPRT, eloLower95: activeSPRT.eloDelta - activeSPRT.eloError95,
+            targetElo: config.targetElo, meetsTargetElo: meetsTarget,
+            fairness: fairness, tierEvaluations: tiers, pairs: pairs
         )
+    }
+
+    private static func evaluateTargetElo(
+        config: DraughtsSPRTMatchConfig,
+        sprt: DraughtsSPRTResult,
+        pairsPlayed: Int
+    ) -> Bool? {
+        guard let target = config.targetElo else { return nil }
+        return pairsPlayed >= config.minPairs && sprt.decision == .acceptH1 && sprt.eloDelta >= target
     }
 
     private static func evaluateAllTiers(_ counts: DraughtsPentanomialCounts) throws(DraughtsSPRTError) -> [DraughtsSPRTTierSummary] {
@@ -358,7 +412,15 @@ private enum DraughtsMatchBallotBuilder {
         var out: [MatchBallot<Checkers>] = []
         out.reserveCapacity(count)
         for index in 0 ..< count {
-            let picked = pool[index % pool.count]
+            let picked: (pos: Checkers, hashes: [UInt64], ply: Int)
+            if index < pool.count {
+                let base = pool[index]
+                picked = base.ply < maxPlies
+                    ? extendRandomWalk(base: base, targetPlies: maxPlies, seed: seed &+ UInt64(index) &* 0x9E37_79B9_7F4A_7C15)
+                    : base
+            } else {
+                picked = randomWalkBallot(start: Checkers(), plies: maxPlies, seed: seed &+ UInt64(index) &* 0x9E37_79B9_7F4A_7C15)
+            }
             out.append(MatchBallot(
                 id: "chk-\(index)", start: picked.pos, initialPDN: picked.pos.pdn,
                 historyHashes: picked.hashes, turnPly: picked.ply, bookSeed: mixedSeed(seed: seed, index: index)
@@ -390,11 +452,32 @@ private enum DraughtsMatchBallotBuilder {
     }
 
     private static func randomWalkBallot<Board: DraughtsMatchBoard>(start: Board, plies: Int, seed: UInt64) -> (pos: Board, hashes: [UInt64], ply: Int) {
-        var pos = start
-        var hashes = [pos.matchRepetitionHash]
-        var ply = 0
+        let base = (start, [start.matchRepetitionHash], 0)
+        var best = extendRandomWalk(base: base, targetPlies: plies, seed: seed)
+        var bestAbsEval = abs(best.pos.staticEvaluate())
+        if !best.pos.hasAnyCapture(), bestAbsEval <= 180 { return best }
+        for attempt in 1 ..< 6 {
+            let candidate = extendRandomWalk(base: base, targetPlies: plies, seed: seed &+ UInt64(attempt) &* 0xBF58_476D_1CE4_E5B9)
+            let evalAbs = abs(candidate.pos.staticEvaluate())
+            if !candidate.pos.hasAnyCapture(), evalAbs <= 180 { return candidate }
+            if evalAbs < bestAbsEval {
+                best = candidate
+                bestAbsEval = evalAbs
+            }
+        }
+        return best
+    }
+
+    private static func extendRandomWalk<Board: DraughtsMatchBoard>(
+        base: (pos: Board, hashes: [UInt64], ply: Int),
+        targetPlies: Int,
+        seed: UInt64
+    ) -> (pos: Board, hashes: [UInt64], ply: Int) {
+        var pos = base.pos
+        var hashes = base.hashes
+        var ply = base.ply
         var rng = EnvRNG(seed: seed)
-        while ply < plies, pos.outcome == .ongoing, pos.legalMask.count > 0 {
+        while ply < targetPlies, pos.outcome == .ongoing, pos.legalMask.count > 0 {
             let rank = Int(rng.next() % UInt64(pos.legalMask.count))
             guard let act = pos.legalMask.action(atRank: rank) else { break }
             var candidate = pos

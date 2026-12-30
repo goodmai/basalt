@@ -53,14 +53,14 @@ struct W41Qwen4RepeatBoundaryTests {
         #expect(!HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
     }
 
-    @Test("Switched affine experts use the same geometry guard", arguments: [64, 32])
+    @Test("Switched affine experts enable repeat-boundary preservation across group sizes", arguments: [64, 32])
     func switchedExperts(group: Int) throws {
         let model = try #require(TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
         let path = "model.layers.0.mlp.switch_mlp.gate_proj"
         let gate = try #require(model.namedModules().first(where: { $0.0 == path })?.1 as? SwitchLinear)
         let packed = QuantizedSwitchLinear(gate, groupSize: group, bits: 4, mode: .affine)
         try FlintModel.applyLeafModuleUpdatesChecked([(path, packed)], in: model)
-        #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model) == (group == 64))
+        #expect(HybridRecurrentCacheEligibility.preservesTemplateBoundary(model))
     }
 
     private static func installAffineGate(_ text: Qwen4ExpTextModel) throws {

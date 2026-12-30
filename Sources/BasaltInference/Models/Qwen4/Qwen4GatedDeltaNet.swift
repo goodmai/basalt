@@ -256,7 +256,7 @@ package final class Qwen4GatedDeltaNet: Module {
         let arraysCache = cache as? ArraysCache
         let gdnCache = cache as? Qwen4GDNCache
         let effectiveMask = mask ?? arraysCache?.makeMask(N: s)
-        let allowKernel = useKernel ?? !training
+        let allowKernel = (useKernel ?? !training) && Device.defaultDevice() == .gpu
         if s == 1, effectiveMask == nil, allowKernel,
            let batchCache = cache as? BatchQwen4GDNCache,
            let batched = forwardBatchedStep(x, batchCache: batchCache) {

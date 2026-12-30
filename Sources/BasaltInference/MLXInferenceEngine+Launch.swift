@@ -109,8 +109,11 @@ extension MLXInferenceEngine {
             options: options, prompt: prompt, hasProbe: context.probe != nil)
         let promptTokens = input.text.tokens.dim(-1)
         let reusedTokens = max(prompt.reuse?.reusedTokens ?? 0, prompt.sharedAHit?.reusedTokens ?? 0)
+        let tailWantsBalanced = PrefillAttentionScratch.tailYieldsBlockedD512(
+            prompt: prompt, scratch: activeScratch, promptTokens: promptTokens)
         let allowBlocked = PrefillAttentionScratch.allowsBlockedD512(
-            options: options, prompt: prompt, carriesMedia: carriesMoreThanTokens(input), hasProbe: context.probe != nil)
+            options: options, prompt: prompt, carriesMedia: carriesMoreThanTokens(input),
+            hasProbe: context.probe != nil, yieldForTail: tailWantsBalanced)
         let baseParams = options.params.reportingPrefill.paced(by: options.pacer)
         let blockedD512Scratch = (allowBlocked && activeScratch?.blockedD512 == true
             && baseParams.prefill.stepSize == nil && baseParams.prefill.chunking != .unchunked)
@@ -161,7 +164,8 @@ extension MLXInferenceEngine {
             guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
             return try launchCached(
                 start, prompt: prompt, options: options, prefill: launchParams.prefill,
-                scratch: blockedD512Scratch, tailEnabled: allowsTail(input, context, activeScratch))
+                scratch: blockedD512Scratch,
+                tailEnabled: allowsTail(input, context, blockedD512Scratch, activeScratch, promptTokens: promptTokens))
         }
         launch.stepJEPATrace = StepJEPARolloutEngine.rolloutTraceIfEnabled(input: input, options: options, context: context)
         return launch
@@ -186,8 +190,16 @@ extension MLXInferenceEngine {
         return launch
     }
 
-    static func allowsTail(_ input: LMInput, _ context: ModelContext, _ scratch: PrefillAttentionScratch?) -> Bool {
-        scratch == nil && context.probe == nil
+    static func allowsTail(
+        _ input: LMInput,
+        _ context: ModelContext,
+        _ blockedScratch: PrefillAttentionScratch?,
+        _ activeScratch: PrefillAttentionScratch?,
+        promptTokens: Int
+    ) -> Bool {
+        blockedScratch == nil
+            && activeScratch?.stepCap(keys: promptTokens) == nil
+            && context.probe == nil
             && (context.model as? any PrefillTailObservable)?.supportsTailCapture == true
             && !carriesMoreThanTokens(input)
     }

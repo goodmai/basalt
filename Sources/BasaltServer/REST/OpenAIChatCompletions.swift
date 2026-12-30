@@ -13,43 +13,22 @@ extension OpenAIController {
             if let choices = dto.n {
                 try pipeline.require((1 ... 16).contains(choices), "n must be in [1, 16]")
             }
-            var tools = try pipeline.tools(parsed.tools)
-            let controls = try pipeline.toolStopControls(in: buffer)
-            tools.choice = ChatPipeline.mergingRequired(tools.choice, required: controls.toolChoiceRequired, hasTools: tools.tools != nil)
-            let format = try pipeline.responseFormat(parsed.responseFormat)
             let stream = dto.stream == true
-            let anti = try pipeline.antiRepetition(parsed.antiRepetition, bodyBytes: buffer.readableBytes)
-            let chat = try pipeline.parsed { () throws(BasaltError) in try Self.chatMessages(dto.messages) }
-            let detailBudget = try pipeline.parsed { () throws(BasaltError) in
-                try Self.imageDetailBudget(dto.messages, overridden: dto.imageTokenBudget != nil)
-            }
-            let controlTokenPolicy = try pipeline.parsed { () throws(BasaltError) in
-                try ControlTokenPolicy.parseREST(user: dto.controlTokensPolicy, system: dto.systemControlTokensPolicy)
-            }
-            let (sampling, loopRequest) = try pipeline.samplingAndLoop(from: dto, anti: anti, in: buffer)
+            let built = try buildChatInput(parsed: parsed, buffer: buffer, stream: stream, pipeline: pipeline)
+            let validated = try pipeline.prepare(built.input, headers: request.headers)
+            let cartridgeFence = try await resolveChatCartridge(dto.cartridge, request: request, pipeline: pipeline)
+            let prepared = applyCartridgeFence(cartridgeFence, to: validated)
             let model = dto.model ?? modelId
-            let prepared = try pipeline.prepare(ChatPipeline.Input(
-                chat: chat, maxTokens: dto.maxTokens,
-                sampling: sampling,
-                reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
-                responseFormat: format, model: dto.model, stream: stream,
-                enableThinking: dto.thinkingSwitch,
-                imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
-                templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix,
-                controlTokenPolicy: controlTokenPolicy,
-                latentReasoning: dto.latentReasoning,
-                maxToolCalls: controls.maxToolCalls,
-                stopStrings: controls.stopStrings,
-                loopRequest: loopRequest), headers: request.headers)
-            if anti.xrayTrace == true, !stream {
+            if built.anti.xrayTrace == true, !stream {
                 if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
                     throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")
                 }
                 try await pipeline.admitStream(prepared.request)
-                let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
-                return try await XrayTokensController.chatXrayResponse(
-                    chat: chat, maxTokens: dto.maxTokens, temperature: dto.temperature,
-                    topLogprobs: topLP, model: model, orchestrator: orchestrator
+                let topLP = built.anti.topLogprobs ?? built.anti.nProbs ?? 5
+                let xray = XrayTokensController(orchestrator: orchestrator, caleCartridges: caleCartridges)
+                return try await xray.chatXrayResponse(
+                    chat: built.input.chat, maxTokens: dto.maxTokens, temperature: dto.temperature,
+                    topLogprobs: topLP, model: model, fence: prepared.request.requiredCaleFence
                 )
             }
             if stream { try await pipeline.admitStream(prepared.request) }
@@ -91,6 +70,7 @@ extension OpenAIController {
         var systemControlTokensPolicy: String? = nil
         var n: Int? = nil
         var latentReasoning: LatentReasoningConfig? = nil
+        var cartridge: String? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -134,6 +114,7 @@ extension OpenAIController {
             case systemControlTokensPolicy = "system_control_tokens_policy"
             case n
             case latentReasoning = "latent_reasoning"
+            case cartridge
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {

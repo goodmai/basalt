@@ -109,7 +109,9 @@ struct XrayController: Sendable {
             experts: snapshot.telemetry.experts,
             stateHealth: snapshot.telemetry.stateHealth,
             reasoning: snapshot.telemetry.reasoning
-        ).withReasoningMonitor(snapshot.telemetry.reasoningMonitor)
+        )
+            .withReasoningMonitor(snapshot.telemetry.reasoningMonitor)
+            .withLastKVRetention(snapshot.telemetry.lastKVRetention)
         return Self.jsonResponse(try JSONEncoder().encode(payload))
     }
 

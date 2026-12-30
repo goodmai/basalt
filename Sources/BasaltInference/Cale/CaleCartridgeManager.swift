@@ -124,13 +124,6 @@ public struct CaleCartridgeComposeReceipt: Sendable, Codable, Equatable {
     }
 }
 
-public struct CaleCartridgeMaintenanceHooks: Sendable {
-    public let invalidateTraces, clearMemoryCache: @Sendable () async -> Void
-    public init(invalidateTraces: @escaping @Sendable () async -> Void, clearMemoryCache: @escaping @Sendable () async -> Void) { (self.invalidateTraces, self.clearMemoryCache) = (invalidateTraces, clearMemoryCache) }
-    public static let noop = CaleCartridgeMaintenanceHooks(invalidateTraces: {}, clearMemoryCache: {})
-    public static func mlx(invalidateTraces: @escaping @Sendable () async -> Void = {}) -> CaleCartridgeMaintenanceHooks { CaleCartridgeMaintenanceHooks(invalidateTraces: invalidateTraces, clearMemoryCache: { Memory.clearCache() }) }
-}
-
 public actor CaleCartridgeManager {
     public typealias Loader = @Sendable (CaleCartridgeEntry, URL?) async throws -> Void
     public typealias TensorLoader = @Sendable (CaleCartridgeEntry, URL?) async throws -> [String: CaleTensorBuffer]
@@ -161,7 +154,9 @@ public actor CaleCartridgeManager {
 
     public func swap(
         alias: String, availableUMABytes: Int64, reservedOverheadBytes: Int64 = 0,
-        expectedGenerationID: UInt64? = nil, loader: @escaping Loader
+        expectedGenerationID: UInt64? = nil,
+        onRollback: (@Sendable (String) async -> Void)? = nil,
+        loader: @escaping Loader
     ) async throws(BasaltError) -> CaleCartridgeSwapReceipt {
         if let swapTarget {
             throw .modelSwitching(from: reducer.state.activeAlias ?? "backbone", to: swapTarget)
@@ -173,13 +168,13 @@ public actor CaleCartridgeManager {
         let capturedGen = generationID, start = ContinuousClock.now
         telemetry.totalSwaps += 1
         do { try await loader(prepared.entry, prepared.verifiedURL) }
-        catch let err as BasaltError { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: err.localizedDescription); throw err }
-        catch is CancellationError { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: "swap cancelled"); throw BasaltError.cancelled }
+        catch let err as BasaltError { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: err.localizedDescription, onRollback: onRollback); throw err }
+        catch is CancellationError { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: "swap cancelled", onRollback: onRollback); throw BasaltError.cancelled }
         catch {
-            await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: error.localizedDescription)
+            await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGen, reason: error.localizedDescription, onRollback: onRollback)
             throw BasaltError.inferenceError("cale: cartridge loader failed for '\(alias)': \(error.localizedDescription)")
         }
-        return try await finalizeSwap(entry: prepared.entry, budget: prepared.budget, begun: begun, capturedGeneration: capturedGen, start: start)
+        return try await finalizeSwap(entry: prepared.entry, budget: prepared.budget, begun: begun, capturedGeneration: capturedGen, start: start, onRollback: onRollback)
     }
 
     public func compose(
@@ -222,11 +217,12 @@ public actor CaleCartridgeManager {
 
     private func finalizeSwap(
         entry: CaleCartridgeEntry, budget: CaleMemoryBudgetCheck, begun: CaleSwapTransition,
-        capturedGeneration: UInt64, start: ContinuousClock.Instant
+        capturedGeneration: UInt64, start: ContinuousClock.Instant,
+        onRollback: (@Sendable (String) async -> Void)? = nil
     ) async throws(BasaltError) -> CaleCartridgeSwapReceipt {
-        if Task.isCancelled { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGeneration, reason: "swap cancelled before commit"); throw BasaltError.cancelled }
+        if Task.isCancelled { await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGeneration, reason: "swap cancelled before commit", onRollback: onRollback); throw BasaltError.cancelled }
         guard generationID == capturedGeneration, reducer.state.pendingToken == begun.token else {
-            await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGeneration, reason: "stale generation across await")
+            await rollbackSwapFailure(token: begun.token, capturedGeneration: capturedGeneration, reason: "stale generation across await", onRollback: onRollback)
             throw .invalidRequestStructure(details: "cale: swap generation changed across await boundary")
         }
         let committed = try reducer.commitSwap(token: begun.token)
@@ -244,10 +240,17 @@ public actor CaleCartridgeManager {
         )
     }
 
-    private func rollbackSwapFailure(token: CaleSwapToken, capturedGeneration: UInt64, reason: String) async {
+    private func rollbackSwapFailure(
+        token: CaleSwapToken, capturedGeneration: UInt64, reason: String,
+        onRollback: (@Sendable (String) async -> Void)? = nil
+    ) async {
         await withTaskCancellationShield {
             guard generationID == capturedGeneration, reducer.state.pendingToken == token else { return }
-            if let rolled = try? reducer.rollbackSwap(token: token, reason: reason) { await runMaintenance(for: rolled.state) }
+            await onRollback?(reason)
+            if let rolled = try? reducer.rollbackSwap(token: token, reason: reason) {
+                await maintenance.didRollBack?(rolled.state)
+                await runMaintenance(for: rolled.state)
+            }
             telemetry.failedSwaps += 1; telemetry.rollbacks += 1; telemetry.lastRollbackReason = reason
         }
     }

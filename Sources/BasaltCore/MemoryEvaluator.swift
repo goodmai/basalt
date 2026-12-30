@@ -222,34 +222,26 @@ public actor MemoryEvaluator {
         kvPrecision: KVPrecision?,
         kvZones: KVZones?
     ) -> MemoryAssessment {
-        let info = HFModelInfo(id: modelId, downloads: nil, likes: nil, tags: nil)
-        var estimatedMB: Int64 = 4000
-        let params = Double(info.parameterSize.replacingOccurrences(of: "B", with: ""))
-        if let params {
-            if info.quantization.contains("4bit") || info.quantization == "nvfp4" || info.quantization == "dq" {
-                estimatedMB = Int64(params * 550)
-            } else if info.quantization.contains("8bit") {
-                estimatedMB = Int64(params * 1000)
-            } else {
-                estimatedMB = Int64(params * 2000)
-            }
-        }
-
-        let total = params ?? ModelDefinition.inferTotalParameters(id: modelId, name: "", ramMB: estimatedMB)
+        let facets = ModelFacetExtractor.extract(id: modelId)
+        let bits = facets.bitWidth ?? (facets.quantization == "dq" ? 4 : 16)
+        let mibPerBillion = bits == 4 ? 550.0 : bits * 125
+        let estimatedMB = facets.parameterBillions.flatMap {
+            Int64(exactly: ($0 * mibPerBillion).rounded(.up))
+        } ?? 4000
+        let total = facets.parameterBillions ?? ModelDefinition.inferTotalParameters(id: modelId, name: "", ramMB: estimatedMB)
         let kv = KVCacheGeometry(parameterProxy: total)
         let weights = ByteCount(estimatedMB * 1024 * 1024)
         let kvBytes = kv.bytes(tokens: TokenCount(contextLength), kvPrecision: kvPrecision, zones: kvZones)
-        let quantized = info.quantization.contains("4bit") || info.quantization.contains("dq") || info.quantization.contains("nvfp4")
         var footprint = Footprint(required: weights + kvBytes, weights: weights, kv: kv, kvPrecision: kvPrecision, kvZones: kvZones)
         footprint.streaming = streaming(
             weights: weights, totalParameters: total,
             activeParameters: ModelDefinition.inferActiveParameters(id: modelId, name: "", total: total), kv: kvBytes)
         footprint.admitsStreaming = expertStreaming != nil
         return Self.assessment(
-            id: modelId, name: info.name,
+            id: modelId, name: facets.name,
             footprint: footprint,
             resources: resources, subject: "Model (estimated)",
-            recommendation: quantized ? nil : "Consider choosing a 4-bit quantized MLX model variant.")
+            recommendation: bits <= 4 ? nil : "Consider choosing a 4-bit quantized MLX model variant.")
     }
 }
 

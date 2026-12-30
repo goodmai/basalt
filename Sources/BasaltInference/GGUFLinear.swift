@@ -244,8 +244,8 @@ final class GGUFLinear: Linear {
 
     init(
         type: GGMLType,
-        outputs: Int,
         inputs: Int,
+        weight: MLXArray,
         bias: MLXArray? = nil,
         options: Options = Options()
     ) {
@@ -253,11 +253,28 @@ final class GGUFLinear: Linear {
         self._inputOrder.wrappedValue = options.permutedInput ? MLXArray.zeros([inputs], dtype: .int32) : nil
         self._preScale.wrappedValue = options.hasPreScale ? MLXArray.ones([inputs], dtype: .float32) : nil
         super.init(
-            weight: MLXArray.zeros([outputs, inputs / type.block.elements * type.block.bytes], dtype: .uint8),
+            weight: weight,
             bias: bias.map { stopGradient($0, stream: $0.dtype == .float64 ? .cpu : .default) }
         )
         freeze()
         train(false)
+    }
+
+    convenience init(
+        type: GGMLType,
+        outputs: Int,
+        inputs: Int,
+        bias: MLXArray? = nil,
+        options: Options = Options()
+    ) {
+        let packedColumns = inputs / type.block.elements * type.block.bytes
+        self.init(
+            type: type,
+            inputs: inputs,
+            weight: MLXArray.zeros([outputs, packedColumns], dtype: .uint8),
+            bias: bias,
+            options: options
+        )
     }
 
     override func callAsFunction(_ x: MLXArray) -> MLXArray {

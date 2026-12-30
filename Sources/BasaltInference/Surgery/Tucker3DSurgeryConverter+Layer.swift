@@ -198,7 +198,8 @@ extension Tucker3DSurgeryLayerProcessor {
         }
         let stacked = concatenated(batches.map { $0.reshaped([-1, dim]).asType(.float32) }, axis: 0)
         let gram = matmul(stacked.T, stacked) / Float(max(1, stacked.dim(0)))
-        return InputWhitenedSVD.computeWhiteningPair(hessian: gram, epsilonFloor: damping)
+        let effectiveDamping = stacked.dim(0) < dim ? max(damping, 0.05) : damping
+        return InputWhitenedSVD.computeWhiteningPair(hessian: gram, epsilonFloor: effectiveDamping)
     }
 
     private static func buildNopeFactors(
@@ -301,11 +302,13 @@ extension Tucker3DSurgeryLayerProcessor {
             refList.append(matmul(oRefFlat.asType(.float32), input.wO.asType(.float32).T))
         }
         guard !latList.isEmpty else { return input.wO.asType(.float32) }
+        let holdoutRows = latList.count >= 2 ? (latList.last?.dim(0) ?? 0) : 0
         return Tucker3DMath.restoreOutputProjection(
             originalWeight: input.wO,
             latentOutputs: concatenated(latList, axis: 0),
             referenceOutputs: concatenated(refList, axis: 0),
-            ridge: input.config.obrRidge)
+            ridge: input.config.obrRidge,
+            validationRows: holdoutRows)
     }
 
     private static func forwardLatentBatch(

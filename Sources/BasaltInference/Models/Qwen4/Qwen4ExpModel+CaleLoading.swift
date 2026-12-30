@@ -4,6 +4,30 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+enum CaleLoadScope: Sendable {
+    case checkpoint
+    case cartridge
+}
+
+extension CaleNativeLoader {
+    static func cartridgeLayout(for verifiedFile: URL, under root: URL) throws(BasaltError) -> CaleLoadedLayout? {
+        let parent = verifiedFile.deletingLastPathComponent()
+        for directory in parent.path == root.path ? [parent] : [parent, root] {
+            guard isCaleCheckpointDirectory(directory) else { continue }
+            let layout = try inspectLayout(at: directory)
+            guard layout.weightFileURLs.contains(where: { $0.path == verifiedFile.path }) else { continue }
+            guard layout.weightFileURLs.count == 1, !layout.manifest.layers.isEmpty else {
+                throw .modelConfigurationInvalid(
+                    path: verifiedFile.path,
+                    reason: "cale: a live expert swap requires a single verified cartridge file with expert layers"
+                )
+            }
+            return layout
+        }
+        return nil
+    }
+}
+
 public struct CaleAttachmentSummary: Sendable, Equatable {
     public let format: CaleFormatKind
     public let attachedLayerIndices: [Int]
@@ -52,6 +76,7 @@ public final class CaleQwen4SparseMoeBlock: Module, UnaryLayer {
         self._liveExpertMask.wrappedValue = liveExpertMask?.asType(.bool)
         self._sharedExpertDownDelta.wrappedValue = sharedExpertDownDelta
         super.init()
+        train(original.training)
     }
 
     package init(
@@ -69,6 +94,7 @@ public final class CaleQwen4SparseMoeBlock: Module, UnaryLayer {
         self._liveExpertMask.wrappedValue = liveExpertMask?.asType(.bool)
         self._sharedExpertDownDelta.wrappedValue = sharedExpertDownDelta
         super.init()
+        train(existing.training)
     }
 
     public func route(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
@@ -123,7 +149,14 @@ public extension Qwen4ExpModel {
 
     @discardableResult
     func applyCalePayload(_ payload: CaleLoadedPayload) throws(BasaltError) -> CaleAttachmentSummary {
+        try applyCalePayload(payload, scope: .checkpoint)
+    }
+
+    internal func applyCalePayload(_ payload: CaleLoadedPayload, scope: CaleLoadScope) throws(BasaltError) -> CaleAttachmentSummary {
         let schedule = payload.layout.schedule
+        guard scope == .checkpoint || !payload.bucketedLayers.isEmpty else {
+            throw .modelConfigurationInvalid(path: payload.layout.manifestURL.path, reason: "cale: cartridge contains no expert layers")
+        }
         try validateCaleSchedule(schedule, manifest: payload.layout.manifest)
         let sortedLayerIndices = payload.bucketedLayers.keys.sorted()
         var replacements: [(index: Int, block: CaleQwen4SparseMoeBlock)] = []
@@ -137,7 +170,9 @@ public extension Qwen4ExpModel {
             ))
             replacements.append((compactIdx, block))
         }
-        let plePlan = try prepareCalePLEPlan(schedule: schedule, pleRowStore: payload.pleRowStore)
+        let plePlan = scope == .cartridge
+            ? CalePLEPlan(attachIndex: nil, detachIndices: [])
+            : try prepareCalePLEPlan(schedule: schedule, pleRowStore: payload.pleRowStore)
         for item in replacements {
             model.layers[item.index].update(modules: ModuleChildren(values: ["mlp": .value(item.block)]))
             if item.index > 0 { model.layers[item.index - 1].compiledDecode.nextVerifyGate = nil }
@@ -198,12 +233,23 @@ public extension Qwen4ExpModel {
     ) throws(BasaltError) -> (model: Qwen4ExpModel, payload: CaleLoadedPayload, summary: CaleAttachmentSummary) {
         let layout = try CaleNativeLoader.inspectLayout(at: directory)
         let resolvedConfig = try resolveCaleConfiguration(explicit: configuration, directory: directory, layout: layout)
-        let payload = try CaleNativeLoader.loadBucketedLayers(from: directory, layout: layout)
+        let raw = layout.format == .coldStandaloneRCMBF16v2 && layout.manifest.layers.isEmpty
+        let payload = raw
+            ? try CaleNativeLoader.loadBucketedLayers(from: directory, layout: layout, scope: .checkpoint)
+            : try CaleNativeLoader.loadBucketedLayers(from: directory, layout: layout)
         do throws(BasaltError) {
             guard !payload.backboneWeights.isEmpty else {
                 throw .weightsCorrupted(path: directory.path, reason: "Cale requires a complete backbone for standalone loading")
             }
+            guard !raw || resolvedConfig.base.vocabSize <= CaleRawManifest.maxVocabularySize else {
+                throw .modelConfigurationInvalid(path: directory.path, reason: "Cale vocabulary exceeds compact BPE loader bounds")
+            }
             let model = Qwen4ExpModel(resolvedConfig)
+            if raw {
+                try model.validateCaleSchedule(layout.schedule, manifest: layout.manifest)
+                let summary = try model.installRawCore(payload, from: directory)
+                return (model, payload, summary)
+            }
             try model.applyCaleBackboneWeights(payload)
             let summary = try model.applyCalePayload(payload)
             return (model, payload, summary)
@@ -357,7 +403,9 @@ private extension Qwen4ExpModel {
         do { try update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch]) }
         catch { throw .weightsCorrupted(path: configuration.base.modelType, reason: "failed to apply Cale backbone weights: \(error.localizedDescription)") }
     }
+}
 
+extension Qwen4ExpModel {
     static func resolveCaleConfiguration(
         explicit: Qwen4ExpConfiguration?, directory: URL, layout: CaleLoadedLayout
     ) throws(BasaltError) -> Qwen4ExpConfiguration {
@@ -373,6 +421,14 @@ private extension Qwen4ExpModel {
         if baseConfig.base.numHiddenLayers == layout.schedule.donorLayerCount,
            (!layout.schedule.dropLayers.isEmpty || layout.schedule.isPLEStandaloneOff) {
             return try layout.schedule.applying(to: baseConfig)
+        }
+        if layout.format == .coldStandaloneRCMBF16v2, layout.manifest.layers.isEmpty {
+            var compact = baseConfig
+            compact.pleLayerIds = []
+            compact.pleVocabSize = 0
+            compact.ngramVocabSizeBase = nil
+            compact.pleLayerIdx = 0
+            return try compact.validated()
         }
         return baseConfig
     }

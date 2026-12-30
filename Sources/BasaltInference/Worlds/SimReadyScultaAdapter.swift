@@ -151,15 +151,16 @@ public final class SimReadyPhysicsEncoder: Module {
 
 public enum SimReadyScultaTokenizer {
     public static let bosTokenID: Int32 = 256, eosTokenID: Int32 = 257, padTokenID: Int32 = 258
-    public static let vocabSize = 259
+    public static let vocabSize = 259, tokenLimit = 16_384
 
-    public static func encode(_ bundle: SimReadyScultaBundle, maxTokens: Int = 512) throws(BasaltError) -> [Int32] {
-        guard (2 ... 16_384).contains(maxTokens) else { throw .invalidRequestStructure(details: "simready_tokenizer: maxTokens must be in 2...16384") }
-        let body = bundle.scultaSource.utf8.prefix(maxTokens - 2)
-        var tokens: [Int32] = [bosTokenID]
-        tokens.reserveCapacity(body.count + 2)
-        for byte in body { tokens.append(Int32(byte)) }
-        tokens.append(eosTokenID)
+    public static func encode(_ bundle: SimReadyScultaBundle, maxTokens: Int = SimReadyScultaTokenizer.tokenLimit) throws(BasaltError) -> [Int32] {
+        let body = bundle.scultaSource.utf8
+        guard (2 ... tokenLimit).contains(maxTokens), body.count <= maxTokens - 2 else {
+            throw .invalidRequestStructure(details: "simready_tokenizer: full program with BOS and EOS must fit maxTokens in 2...16384")
+        }
+        var tokens = Array(repeating: eosTokenID, count: body.count + 2)
+        tokens[0] = bosTokenID
+        for (index, byte) in body.enumerated() { tokens[index + 1] = Int32(byte) }
         return tokens
     }
 }
@@ -267,7 +268,7 @@ public struct SimReadyScultaSample: Sendable, Equatable {
     public static func from(
         manifest: SimReadySceneManifest, pose: SimReadyArticulationPose = .neutral,
         semanticCategoryID: Int? = nil, categoryTable: [String: Int] = [:],
-        semanticVocabSize: Int = SimReadyPhysicsEncoderConfig.defaultSemanticVocabSize, maxTokens: Int = 512
+        semanticVocabSize: Int = SimReadyPhysicsEncoderConfig.defaultSemanticVocabSize, maxTokens: Int = SimReadyScultaTokenizer.tokenLimit
     ) throws(BasaltError) -> SimReadyScultaSample {
         let bundle = try SimReadyScultaCompiler.compile(manifest, pose: pose)
         let physics = try SimReadyPhysicsDescriptor.from(
@@ -310,11 +311,11 @@ public struct SimReadyScultaBatcher: Sendable, Equatable {
     public let padTokenID: Int32
 
     public init(
-        batchSize: Int, maxSequenceLength: Int = 512, vocabSize: Int = SimReadyScultaTokenizer.vocabSize,
+        batchSize: Int, maxSequenceLength: Int = SimReadyScultaTokenizer.tokenLimit, vocabSize: Int = SimReadyScultaTokenizer.vocabSize,
         semanticVocabSize: Int = SimReadyPhysicsEncoderConfig.defaultSemanticVocabSize,
         padTokenID: Int32 = SimReadyScultaTokenizer.padTokenID, maxParts: Int = PartGroundCore.maxParts
     ) throws(BasaltError) {
-        guard (1 ... 1024).contains(batchSize), (1 ... 16_384).contains(maxSequenceLength),
+        guard (1 ... 1024).contains(batchSize), (1 ... SimReadyScultaTokenizer.tokenLimit).contains(maxSequenceLength),
               vocabSize >= 2, semanticVocabSize >= 1, padTokenID >= 0, Int(padTokenID) < vocabSize,
               (1 ... PartGroundCore.maxParts).contains(maxParts) else {
             throw .invalidRequestStructure(details: "simready_batcher: invalid batcher configuration bounds")
@@ -348,7 +349,7 @@ public struct SimReadyScultaBatcher: Sendable, Equatable {
         for sample in samples {
             guard seenIDs.insert(sample.assetID).inserted else { throw .invalidRequestStructure(details: "simready_batcher: duplicate assetID '\(sample.assetID)'") }
             try sample.physics.validate(semanticVocabSize: semanticVocabSize)
-            guard sample.tokenIDs.count >= 2, sample.partHullValid.count <= maxParts else {
+            guard (1 ... maxSequenceLength).contains(sample.tokenIDs.count - 1), sample.partHullValid.count <= maxParts else {
                 throw .invalidRequestStructure(details: "simready_batcher: invalid token or part count for '\(sample.assetID)'")
             }
             for token in sample.tokenIDs where token < 0 || Int(token) >= vocabSize {
@@ -376,7 +377,7 @@ public struct SimReadyScultaBatcher: Sendable, Equatable {
     }
 
     private func collate(_ chunk: [SimReadyScultaSample], padToMultipleOf: Int) throws(BasaltError) -> SimReadyScultaBatch {
-        let count = chunk.count, lengths = chunk.map { min($0.tokenIDs.count - 1, maxSequenceLength) }
+        let count = chunk.count, lengths = chunk.map { $0.tokenIDs.count - 1 }
         let seqLen = min(maxSequenceLength, max(1, (((lengths.max() ?? 1) + padToMultipleOf - 1) / padToMultipleOf) * padToMultipleOf))
         var inputs = Array(repeating: padTokenID, count: count * seqLen), targets = inputs
         var tokMask = Array(repeating: Float(0), count: count * seqLen), hullMask = Array(repeating: Float(0), count: count * maxParts)

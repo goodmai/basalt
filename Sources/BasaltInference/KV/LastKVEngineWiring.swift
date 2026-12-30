@@ -99,27 +99,7 @@ public struct LastKVRetentionRuntimeOptions: Sendable, Codable, Equatable, Hasha
     }
 }
 
-public struct LastKVRetentionTelemetrySnapshot: Sendable, Codable, Equatable, Hashable {
-    public let compactionCount: Int
-    public let evictedTokens: Int
-    public let residentTokens: Int
-    public let maxBudget: Int
-
-    public var isActive: Bool { maxBudget > 0 }
-    public var logicalTokens: Int { residentTokens + evictedTokens }
-
-    public init(
-        compactionCount: Int = 0,
-        evictedTokens: Int = 0,
-        residentTokens: Int = 0,
-        maxBudget: Int = 0
-    ) {
-        self.compactionCount = compactionCount
-        self.evictedTokens = evictedTokens
-        self.residentTokens = residentTokens
-        self.maxBudget = maxBudget
-    }
-}
+public typealias LastKVRetentionTelemetrySnapshot = BasaltCore.LastKVRetentionTelemetrySnapshot
 
 public enum LastKVRetentionCacheFactory: Sendable {
     public static func wrap(

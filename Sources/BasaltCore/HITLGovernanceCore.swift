@@ -28,6 +28,9 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "sarm_steer",
         "concept_control",
         "heretic_pareto_abliterate",
+        "cale_cartridges_swap",
+        "cale_cartridges_compose",
+        "surgery_carve",
     ]
 
     public var mutatingTools: Set<String>

@@ -267,7 +267,11 @@ extension RESTServer {
     }
 
     private func addGenerationRoutes(to oai: RouterGroup<BasicRequestContext>, defaultId: String, registry: PipelineRegistry, readModel: ReadModelSource) {
-        let openAI = OpenAIController(orchestrator: orchestrator, modelId: defaultId, zeroCopyBody: config.experimentalZeroCopyBody, harnessRouting: config.harnessRouting)
+        let openAI = OpenAIController(
+            orchestrator: orchestrator, modelId: defaultId,
+            zeroCopyBody: config.experimentalZeroCopyBody, harnessRouting: config.harnessRouting,
+            caleCartridges: caleCartridges
+        )
         let embedding = EmbeddingsController(engine: embeddings, gate: orchestrator.gate)
         oai.post("/chat/completions", use: openAI.chatCompletions)
         oai.post("/responses", use: openAI.responses)
@@ -400,6 +404,7 @@ extension RESTServer {
             .withResearchTools(researchTools)
             .withToolFilter(toolFilter)
             .withHITLApprovals(hitlApprovals)
+            .withCaleCartridges(caleCartridges)
             .withEmbeddings(embeddings)
         var services = GraphServices(
             toolExecutor: { name, args throws(BasaltError) in try await mcp.invokeInProcess(name, arguments: args) },

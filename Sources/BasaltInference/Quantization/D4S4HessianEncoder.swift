@@ -3,15 +3,15 @@ import Foundation
 import MLX
 
 package struct D4S4HessianConfig: Sendable, Equatable {
-    package var calibrationBatches = 8
+    package var calibrationBatches = 16
     package var calibrationSeqLen = 256
     package var blockGroupSize = 4
     package var maxHessianBytes = 2_400_000_000
-    package var damp: Double = 0.01
-    package var flipSweeps = 2
+    package var damp: Double = 0.15
+    package var flipSweeps = 0
     package var flipTopK = 16
     package var emSteps = 1
-    package var rowChunkElements = 2_097_152
+    package var rowChunkElements = 8_388_608
 
     package init() {}
 }
@@ -93,7 +93,8 @@ package enum D4S4HessianEncoder {
         weight: MLXArray,
         hessian: MLXArray?,
         seedKey: String,
-        config: D4S4HessianConfig = D4S4HessianConfig()
+        config: D4S4HessianConfig = D4S4HessianConfig(),
+        sampleCount: Int? = nil
     ) throws(BasaltError) -> D4S4EncodedProjection {
         guard weight.ndim == 2 else {
             throw .modelConfigurationInvalid(path: seedKey, reason: "D4S4 expects 2D weight, got rank \(weight.ndim)")
@@ -118,7 +119,24 @@ package enum D4S4HessianEncoder {
         guard let hRot = rotateHessianIfValid(hessian, factors: factors, cols: cols) else {
             return try encodeWeightOnly(wRot: wRot, factors: factors)
         }
-        return encodeWithHessian(wRot: wRot, hRot: hRot, factors: factors, seedKey: seedKey, config: config)
+        return encodeWithHessian(
+            wRot: wRot, hRot: hRot, factors: factors, seedKey: seedKey, config: config, sampleCount: sampleCount)
+    }
+
+    package static func effectiveDamp(baseDamp: Double, cols: Int, sampleCount: Int?) -> Double {
+        let base = max(1e-5, baseDamp.isFinite ? baseDamp : 0.15)
+        guard let sampleCount, sampleCount > 0 else { return base }
+        let sampleFloor = min(0.50, 0.12 * Double(max(1, cols)) / Double(sampleCount))
+        return max(base, sampleFloor)
+    }
+
+    static func regularizeHessian(_ hRot: MLXArray, cols: Int, damp: Double) -> MLXArray {
+        let diagMean = diagonal(hRot).mean()
+        eval(diagMean)
+        let shift = Float(damp * max(1e-30, Double(diagMean.item(Float.self))))
+        let hReg = hRot + shift * eye(cols, dtype: .float32)
+        eval(hReg)
+        return hReg
     }
 
     private static func toFloat32(_ array: MLXArray) -> MLXArray {
@@ -155,26 +173,35 @@ package enum D4S4HessianEncoder {
     }
 
     private static func encodeWithHessian(
-        wRot: MLXArray, hRot: MLXArray, factors: MLXArray, seedKey: String, config: D4S4HessianConfig
+        wRot: MLXArray, hRot: MLXArray, factors: MLXArray, seedKey: String,
+        config: D4S4HessianConfig, sampleCount: Int?
     ) -> D4S4EncodedProjection {
-        let hDiag = MACaQVQHessianRefiner.extractHessianDiag(hRot, cols: wRot.dim(1))
+        let cols = wRot.dim(1)
+        let effDamp = effectiveDamp(baseDamp: config.damp, cols: cols, sampleCount: sampleCount)
+        let hReg = regularizeHessian(hRot, cols: cols, damp: effDamp)
+        let hDiag = MACaQVQHessianRefiner.extractHessianDiag(hReg, cols: cols)
         let fit = fitInt8Codebook(wRot: wRot, hDiag: hDiag, seed: hashSeed(seedKey), emSteps: config.emSteps)
         let ladder = fitAdaptiveLadder(wRot: wRot)
         let ladderF = ladder.asType(.float32)
         let tableF = fit.table.asType(.float32)
         let baseline = quantizeDiagonalBaseline(
-            wRot: wRot, hRot: hRot, hDiag: hDiag, tableF: tableF, ladderF: ladderF, unitDivisor: fit.unitDivisor)
+            wRot: wRot, hRot: hReg, hDiag: hDiag, tableF: tableF, ladderF: ladderF, unitDivisor: fit.unitDivisor)
         var chosen = baseline
+        var ldlqConfig = config
+        ldlqConfig.damp = effDamp
         if let ldlq = quantizeBlockLDLQ(
-            wRot: wRot, hRot: hRot, tableF: tableF, ladderF: ladderF, unitDivisor: fit.unitDivisor, config: config) {
+            wRot: wRot, hRot: hRot, tableF: tableF, ladderF: ladderF,
+            unitDivisor: fit.unitDivisor, config: ldlqConfig) {
+            let laddered = refineLadderIndices(
+                candidate: ldlq, wRot: wRot, hRot: hReg, tableF: tableF, ladderF: ladderF)
             let polished = flipPolish(
-                candidate: ldlq, wRot: wRot, hRot: hRot, tableF: tableF, ladderF: ladderF, config: config)
+                candidate: laddered, wRot: wRot, hRot: hReg, tableF: tableF, ladderF: ladderF, config: ldlqConfig)
             let refitScales = refitRowScales(
-                wRot: wRot, candidate: polished, ladderF: ladderF, tableF: tableF, hRot: hRot)
+                wRot: wRot, candidate: polished, ladderF: ladderF, tableF: tableF, hRot: hReg)
             let finalCand = QuantCandidate(
                 codes: polished.codes, rowScales: refitScales, ladderIndices: polished.ladderIndices)
             chosen = selectBetterRows(
-                baseline: baseline, candidate: finalCand, wRot: wRot, hRot: hRot, ladderF: ladderF, tableF: tableF)
+                baseline: baseline, candidate: finalCand, wRot: wRot, hRot: hReg, ladderF: ladderF, tableF: tableF)
         }
         return D4S4EncodedProjection(
             codes: chosen.codes, rowScales: chosen.rowScales, ladderIndices: chosen.ladderIndices,
@@ -208,7 +235,7 @@ private extension D4S4HessianEncoder {
         guard total >= D4S4Constants.codebookSize - 1 else { return centeredTableFit() }
         let targetK = D4S4Constants.codebookSize - 1
         var rng = SplitMix64(seed: seed)
-        let cap = max(targetK, 262_144)
+        let cap = max(targetK, 49_152)
         let samples = total > cap
             ? vecs.take(MLXArray(EMeansCore.sampleUniqueIndices(count: total, k: cap, rng: &rng)), axis: 0)
             : vecs
@@ -400,10 +427,14 @@ extension D4S4HessianEncoder {
 private extension D4S4HessianEncoder {
     struct LDLQFactors {
         let uF32: MLXArray
-        let vecInv: [MLXArray]
+        let invAll: MLXArray
+        let cbWAll: MLXArray
+        let sqAll: MLXArray
     }
 
-    static func computeLDLQFactors(hessian: MLXArray, cols: Int, damp: Double) -> LDLQFactors? {
+    static func computeLDLQFactors(
+        hessian: MLXArray, cols: Int, damp: Double, tableF: MLXArray
+    ) -> LDLQFactors? {
         guard let uF64 = try? Float64LazyBatchLDLQ.factor(hessian: hessian, damp: max(1e-5, damp)) else { return nil }
         let uHost: [Double] = Device.withDefaultDevice(.cpu) {
             let flat = contiguous(uF64).reshaped(-1)
@@ -411,17 +442,21 @@ private extension D4S4HessianEncoder {
             return flat.asArray(Double.self)
         }
         guard uHost.count == cols * cols, uHost.allSatisfy(\.isFinite) else { return nil }
-        var invList: [MLXArray] = []
-        invList.reserveCapacity(cols / 4)
-        for v in 0 ..< (cols / 4) {
-            invList.append(invertUpper4x4(uHost, offset: v * 4, fullDim: cols))
+        let vecCount = cols / 4
+        var invHost: [Float] = []
+        invHost.reserveCapacity(vecCount * 16)
+        for v in 0 ..< vecCount {
+            invHost.append(contentsOf: invertUpper4x4(uHost, offset: v * 4, fullDim: cols))
         }
+        let invAll = MLXArray(invHost, [vecCount, 4, 4])
+        let cbWAll = matmul(tableF.expandedDimensions(axis: 0), invAll)
+        let sqAll = (cbWAll * cbWAll).sum(axis: -1)
         let uF32 = MLXArray(uHost.map(Float.init), [cols, cols])
-        eval(uF32)
-        return LDLQFactors(uF32: uF32, vecInv: invList)
+        eval(uF32, invAll, cbWAll, sqAll)
+        return LDLQFactors(uF32: uF32, invAll: invAll, cbWAll: cbWAll, sqAll: sqAll)
     }
 
-    static func invertUpper4x4(_ uHost: [Double], offset: Int, fullDim cols: Int) -> MLXArray {
+    static func invertUpper4x4(_ uHost: [Double], offset: Int, fullDim cols: Int) -> [Float] {
         var inv = [Double](repeating: 0.0, count: 16)
         for i in stride(from: 3, through: 0, by: -1) {
             let dVal = uHost[(offset + i) * cols + (offset + i)]
@@ -435,7 +470,7 @@ private extension D4S4HessianEncoder {
                 }
             }
         }
-        return MLXArray(inv.map(Float.init), [4, 4])
+        return inv.map(Float.init)
     }
 
     static func quantizeBlockLDLQ(
@@ -443,8 +478,9 @@ private extension D4S4HessianEncoder {
         unitDivisor: Float, config: D4S4HessianConfig
     ) -> QuantCandidate? {
         let (rows, cols) = (wRot.dim(0), wRot.dim(1))
-        guard let factor = computeLDLQFactors(hessian: hRot, cols: cols, damp: config.damp) else { return nil }
-        let rowScales = initialRowScales(wRot: wRot, unitDivisor: unitDivisor, headroom: 1.35)
+        guard let factor = computeLDLQFactors(
+            hessian: hRot, cols: cols, damp: config.damp, tableF: tableF) else { return nil }
+        let rowScales = initialRowScales(wRot: wRot, unitDivisor: unitDivisor, headroom: 1.10)
         let chunkRows = max(1, min(rows, config.rowChunkElements / max(1, cols)))
         var (codeChunks, idxChunks) = ([MLXArray](), [MLXArray]())
         for r0 in stride(from: 0, to: rows, by: chunkRows) {
@@ -485,10 +521,10 @@ private extension D4S4HessianEncoder {
             for lv in 0 ..< 16 {
                 let (gVec, gCol0, gCol1) = (g * 16 + lv, gStart + lv * 4, gStart + (lv + 1) * 4)
                 let wVec = wGrp[0..., 0 ..< 4]
-                let inv4 = factor.vecInv[gVec]
-                let cbW = matmul(tableF, inv4)
+                let inv4 = factor.invAll[gVec]
+                let cbW = factor.cbWAll[gVec]
+                let sq = factor.sqAll[gVec].reshaped(1, D4S4Constants.codebookSize)
                 let xW = matmul(wVec / step, inv4)
-                let sq = (cbW * cbW).sum(axis: -1).reshaped(1, D4S4Constants.codebookSize)
                 let code = argMin(sq - Float(2) * matmul(xW, cbW.T), axis: -1).asType(.int32)
                 vecCodes.append(code.asType(.uint8))
                 let qVec = tableF.take(code, axis: 0) * step
