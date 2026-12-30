@@ -229,3 +229,34 @@ extension CaleRawRuntimeTests {
         }
     }
 }
+
+extension CaleRawRuntimeTests {
+    @Test
+    func nextTokenPropagatesScopedErrorsAndValidatesScores() throws {
+        try Device.withDefaultDevice(.cpu) {
+            try withError { outer in
+                #expect(throws: MLXError.self) {
+                    try CaleRawGeneration.next(vocabularySize: 2) {
+                        _ = matmul(MLXArray.ones([1, 2]), MLXArray.ones([3, 1]))
+                        return MLXArray.ones([1, 2])
+                    }
+                }
+                #expect(outer.firstError == nil)
+            }
+            #expect(throws: CancellationError.self) {
+                try CaleRawGeneration.next(vocabularySize: 2) { throw CancellationError() }
+            }
+            for scores in [MLXArray.ones([1, 3]), MLXArray.ones([2, 1]),
+                           MLXArray([Float.nan, 0]).reshaped([1, 2]),
+                           MLXArray([Float.infinity, 1]).reshaped([1, 2])] {
+                #expect(throws: BasaltError.self) {
+                    try CaleRawGeneration.next(vocabularySize: 2) { scores }
+                }
+            }
+            let valid = try CaleRawGeneration.next(vocabularySize: 2) {
+                MLXArray([Float(-1), 2]).reshaped([1, 2])
+            }
+            #expect(valid == 1)
+        }
+    }
+}

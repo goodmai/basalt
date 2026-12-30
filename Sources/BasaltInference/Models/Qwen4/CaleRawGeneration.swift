@@ -79,10 +79,11 @@ package struct CaleRawGeneration: Encodable, Sendable {
         let ids = vocab.tokenizer.encode(text: prompt, addSpecialTokens: false)
         let input = try vocab.compact(ids, limit: CaleRawCoreModel.contextLimit - maxTokens)
         guard !input.isEmpty else { throw BasaltError.inferenceError("Empty Cale prompt") }
-        var model = try CaleRawCoreModel(at: directory)
+        var model = try withError { try CaleRawCoreModel(at: directory) }
         guard model.layout == layout else { throw BasaltError.inferenceError("Cale layout changed during load") }
         let start = ProcessInfo.processInfo.systemUptime
-        var token = try next(model.forward(input, lastOnly: true))
+        let vocabularySize = layout.compactToOriginal.count
+        var token = try next(vocabularySize: vocabularySize) { try model.forward(input, lastOnly: true) }
         let first = ProcessInfo.processInfo.systemUptime
         var generated: [Int] = [], stop: Int?, steps = 0
         while generated.count < maxTokens {
@@ -90,7 +91,8 @@ package struct CaleRawGeneration: Encodable, Sendable {
             if id == 248_044 || id == 248_046 { stop = id; break }
             generated.append(id)
             if generated.count == maxTokens { break }
-            token = try next(model.forward([token], lastOnly: true))
+            let previous = token
+            token = try next(vocabularySize: vocabularySize) { try model.forward([previous], lastOnly: true) }
             steps += 1
         }
         let end = ProcessInfo.processInfo.systemUptime
@@ -99,9 +101,21 @@ package struct CaleRawGeneration: Encodable, Sendable {
                     prefillSeconds: first - start, decodeSeconds: end - first, decodeSteps: steps)
     }
 
-    private static func next(_ logits: MLXArray) throws(BasaltError) -> Int {
-        let result = MLX.where(isFinite(logits).all(), logits.argMax().asType(.int32), -1).item(Int.self)
-        guard result >= 0 else { throw .inferenceError("Non-finite Cale logits") }
-        return result
+    static func next(vocabularySize: Int, forward: () throws -> MLXArray) throws -> Int {
+        try withError { errors in
+            let logits = try forward()
+            try errors.check()
+            guard vocabularySize > 0, logits.shape == [1, vocabularySize] else {
+                throw BasaltError.inferenceError("Invalid Cale logits shape")
+            }
+            let selected = MLX.where(isFinite(logits).all(), logits.argMax().asType(.int32), -1)
+            try errors.check()
+            try checkedEval(selected)
+            let result = selected.item(Int.self)
+            guard (0 ..< vocabularySize).contains(result) else {
+                throw BasaltError.inferenceError("Non-finite Cale logits or invalid token")
+            }
+            return result
+        }
     }
 }
