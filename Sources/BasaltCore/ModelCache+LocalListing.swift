@@ -230,6 +230,20 @@ extension ModelCache {
         return nil
     }
 
+    package static func localModelSize(at path: String) -> Int64? {
+        guard !path.isEmpty, !path.contains("\0"),
+              let resolved = HubPathContainment.canonicalPath(path), resolved != "/" else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: resolved)
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]) else {
+            return nil
+        }
+        if values.isRegularFile == true, let size = values.fileSize { return Int64(size) }
+        guard values.isDirectory == true else { return nil }
+        return directoryStats(at: url, repoPrefix: resolved + "/").sizeBytes
+    }
+
     private static func directoryStats(at url: URL, repoPrefix: String? = nil) -> (sizeBytes: Int64, modifiedAt: Date?) {
         var latestDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
         guard let enumerator = FileManager.default.enumerator(

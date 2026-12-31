@@ -73,15 +73,23 @@ struct ModelsController: Sendable {
         return makeJSONResponse(["object": "list", "data": entries])
     }
 
-    // MARK: — GET /v1/models/current
+    private static func currentStorage(of owner: isolated any ModelOrchestrating) -> (id: String, bytes: Int64?) {
+        let id = owner.currentModelId
+        guard id.hasPrefix("/") || id.hasPrefix(".") else {
+            return (id, owner.cachedModels().first { $0.id == id }?.sizeBytes)
+        }
+        let path = owner.modelPath
+        guard !path.isEmpty, id == path || URL(fileURLWithPath: id, isDirectory: false).standardizedFileURL.path == path else {
+            return (id, nil)
+        }
+        return (id, ModelCache.localModelSize(at: path))
+    }
 
     @Sendable
     func currentModel(request: Request, context: BasicRequestContext) async throws -> Response {
         let snapshot = await orchestrator.healthSnapshot(modelId: nil)
-        let loadedId = await orchestrator.currentModelId
-        let rope     = await orchestrator.ropeStatus
-        let cached   = await orchestrator.cachedModels()
-        let sizeInfo = cached.first(where: { $0.id == loadedId })
+        let rope = await orchestrator.ropeStatus
+        let (loadedId, sizeBytes) = await Self.currentStorage(of: orchestrator)
         let hfId     = loadedId.isEmpty ? defaultModelId : loadedId
 
         var payload: [String: Any] = [
@@ -92,8 +100,8 @@ struct ModelsController: Sendable {
             "owned_by":     "basalt",
             "is_ready":     snapshot.isReady,
             "status":       snapshot.status,
-            "size_bytes":   sizeInfo?.sizeBytes ?? 0,
-            "size_human":   sizeInfo?.sizeFormatted ?? "unknown",
+            "size_bytes":   sizeBytes ?? 0,
+            "size_human":   sizeBytes.map(formatRAMBytes) ?? "unknown",
         ]
         Self.applyRoPEFields(rope, to: &payload)
         return makeJSONResponse(payload)
