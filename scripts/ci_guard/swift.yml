@@ -1,0 +1,199 @@
+rules:
+  - id: swift-credential-diagnostics
+    languages: [swift]
+    severity: ERROR
+    message: Remove authentication data from diagnostics.
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern: $VALUE
+          - metavariable-regex:
+              metavariable: $VALUE
+              regex: >-
+                (?ix)^(?:[\w?.]*\.)?(?:
+                  \w*api_?key
+                | (?:access|refresh|auth|oauth|github|hub|hf|hfHub|ms|modelScope|playStrategy|session|bearer|id|subscription|explicit|personalAccess|api|cloud)_?token
+                | (?:auth|account|credential|subscription|request|config|session|response|tokenStore)[?.]+token
+                | (?:(?:auth|oauth|login|account|subscription|browser|cloud|user)_?session|subscription\.session)(?:_?id|_?key|_?cookie|_?data)?
+                | (?:(?:session|auth|http)_?)?cookies?|session_?key|cookie_?header|(?:raw|paid)_?session
+                | (?:subscription|auth|account|oauth)\??\.(?:(?:current|active|live|get|load|read)?session|sessionKey|headers|cookie|credentials?)
+                | auth(?:orization)?_?header|authorization|(?:url)?credentials?|password|client_?secret|bearer|virtual_?keys?|telemetry_?key|private_?key|secret
+                | playStrategyToken(?:Lower|Upper|Full)
+                | (?:http|allHTTP|all|request|response|extra)headers?|(?:allHTTP|http)headerFields|request\.headers
+                )$
+        exact: true
+      - pattern: '$R.value(forHTTPHeaderField: $H)'
+      - patterns:
+          - pattern: $C[$K]
+          - metavariable-regex:
+              metavariable: $K
+              regex: '(?i)^"(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|[\w-]*(?:api[_-]?key|token|password|credential|secret|session(?:[_-]id)?))"$'
+        exact: true
+      - pattern: '$R.resolvedToken(...)'
+        exact: true
+      - pattern: '$R.resolveToken(...)'
+        exact: true
+      - patterns:
+          - pattern: $R.read(...)
+          - metavariable-regex:
+              metavariable: $R
+              regex: '(?i).*keychain(?:client)?$'
+        exact: true
+      - patterns:
+          - pattern: getenv($K)
+          - metavariable-regex:
+              metavariable: $K
+              regex: '(?i)^"\w*(?:api_?key|token|password|credential|secret|session)"$'
+        exact: true
+      - pattern: 'ServerConfig.resolveApiKey(...)'
+        exact: true
+      - pattern: ServerConfig.generateCryptographicallyStrongToken(...)
+        exact: true
+      - pattern: ProcessInfo.processInfo.environment
+        exact: true
+      - pattern: BasaltEnvironment.processValues
+        exact: true
+      - pattern: CloudKeys.environment(...)
+        exact: true
+      - patterns:
+          - pattern: $R.headers
+          - metavariable-regex:
+              metavariable: $R
+              regex: '^[\w]+'
+        exact: true
+      - patterns:
+          - pattern-either: &optionalBinding
+              - pattern-inside: |
+                  guard let $TOKEN = $EXPR else { ... }
+                  ...
+              - pattern-inside: |
+                  if let $TOKEN = $EXPR { ... }
+          - metavariable-regex:
+              metavariable: $EXPR
+              regex: >-
+                (?ix)^(?!.*\.(?:count|isEmpty)\b).*\b(?:\w*api_?key|allHTTPHeaderFields|(?:resolved?|(?:access|refresh|session|subscription|auth|oauth|api|id|hf|hfHub|ms|modelScope|bearer)_?)token
+                |(?:auth|oauth|account|subscription)\??\.(?:current|active|live|get|load|read)?session(?:key|cookie|token)?
+                |subscription_?session|auth_?session|(?:url)?credentials?|cookies?|virtualKeys?|authorization|telemetryKey|value\s*\(forHTTPHeaderField)\b
+          - pattern: $TOKEN
+        exact: true
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  let $EXPR: $TYPE = ...
+                  ...
+              - pattern-inside: |
+                  var $EXPR: $TYPE = ...
+                  ...
+              - pattern-inside: |
+                  func $F(..., $EXPR: $TYPE, ...) { ... }
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: '^(?:Foundation\.)?(?:SubscriptionSession|AuthSession|OAuthSession|OAuthToken|URLCredential|HTTPCookie)\??$'
+          - pattern-either:
+              - pattern: $EXPR
+              - patterns:
+                  - pattern-either: *optionalBinding
+                  - pattern: $TOKEN
+        exact: true
+    pattern-sanitizers:
+      - patterns:
+          - pattern-either:
+              - pattern: ProcessInfo.processInfo.environment[$NAME]
+              - patterns:
+                  - pattern-inside: |
+                      let $ENV = ProcessInfo.processInfo.environment
+                      ...
+                  - pattern: $ENV[$NAME]
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: '^"BASALT_E2E_(?:FLUX3_(?:KLEIN_PATH|OUT_PNG|SIZE|STEPS)|MIRAGE_(?:IMAGE|MODEL)_PATH|RAON1_MODEL_PATH)"$'
+        exact: true
+      - patterns:
+          - pattern-inside: |
+              let $CLIENT = try OpenRouterClient(...)
+              ...
+          - pattern: $CLIENT.getModels()
+        exact: true
+      - patterns:
+          - pattern-inside: |
+              let $CLIENT = ModelScopeHubClient(...)
+              ...
+          - pattern: $CLIENT.searchModels(...)
+        exact: true
+      - pattern: 'Self.agentLaunchPreview($PLAN)'
+      - pattern: '$X.count'
+      - pattern: '$X.isEmpty'
+      - pattern: '$X == nil'
+      - pattern: '$X != nil'
+    pattern-sinks:
+      - pattern: print(...)
+      - pattern: Swift.print(...)
+      - pattern: debugPrint(...)
+      - pattern: dump(...)
+      - pattern: os_log(...)
+      - pattern: os_signpost(...)
+      - pattern: NSLog(...)
+      - pattern: log(...)
+      - pattern: printError(...)
+      - pattern: printWarning(...)
+      - pattern: printSuccess(...)
+      - pattern: fputs(...)
+      - pattern: fatalError(...)
+      - pattern: assertionFailure(...)
+      - pattern: 'FileHandle.standardError.write(...)'
+      - pattern: 'FileHandle.standardError.write(contentsOf: ...)'
+      - pattern: 'FileHandle.standardOutput.write(...)'
+      - pattern: 'FileHandle.standardOutput.write(contentsOf: ...)'
+      - patterns:
+          - pattern-inside: |
+              let $H = FileHandle.$STREAM
+              ...
+          - metavariable-regex:
+              metavariable: $STREAM
+              regex: '^standard(?:Output|Error)$'
+          - pattern-either:
+              - pattern: $H.write(...)
+              - pattern: '$H.write(contentsOf: ...)'
+      - pattern: stdout.write(...)
+      - pattern: stderr.write(...)
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $L.$F(...)
+                  - metavariable-regex:
+                      metavariable: $L
+                      regex: '(?i).*(?:logger|log|logSink|telemetry|diagnostics)(?:\([^)]*\)|\.shared)?$'
+              - patterns:
+                  - pattern: $L.$F(...)
+                  - pattern-inside: |
+                      let $L = $TYPE(...)
+                      ...
+                  - metavariable-regex:
+                      metavariable: $TYPE
+                      regex: '^(?:BasaltLogger|Logger|OSLog\.Logger)$'
+          - metavariable-regex:
+              metavariable: $F
+              regex: '^(?:debug|warning|warn|trace|error|info|notice|critical|fault|log)$'
+  - id: diagnostic-auth-material
+    languages: [generic]
+    severity: ERROR
+    message: Remove credential values and raw session data from diagnostic output.
+    pattern-either:
+      - patterns:
+          - pattern-inside: |
+              if let $VALUE = ... $STORE.$FIELD ... { ... }
+          - metavariable-regex:
+              metavariable: $STORE
+              regex: '(?i)^(?:auth|oauth|account|subscription)$'
+          - metavariable-regex:
+              metavariable: $FIELD
+              regex: '(?i)^(?:(?:get|load|read|active|current|live)?session|(?:access|refresh|session|id)token|apiKey)$'
+          - pattern: $SINK($VALUE)
+          - metavariable-regex:
+              metavariable: $SINK
+              regex: '^(?:print|debugPrint|dump|NSLog|os_log|log|printError|fputs|info|debug|notice|trace|warn|error|warning|critical)$'
+      - pattern-regex: >-
+          (?ix)\b(?:print|debugPrint|dump|NSLog|os_log|log|printError|fputs|logger\.(?:info|log|error|debug|notice|trace|warn|warning|critical))\s*\(
+          \s*(?:"[^"\r\n]{0,256}?\\\(\s*)?
+          (?:(?:[a-z_]\w*\??\.)*(?:api_?key|auth_?session|subscription_?session|session_?key|cookie|credentials?|authorization|(?:access|refresh|session|bearer|auth|subscription|hf)_?token)\b(?!\s*(?:[!=]=\s*nil|\??\.(?:count|isEmpty)\b))
+          |(?:ProcessInfo\.processInfo\.environment|BasaltEnvironment\.(?:live|processValues)|(?:request|response)\.headers)\s*[,)])

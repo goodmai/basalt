@@ -159,3 +159,94 @@ struct SessionLogRedactionTests {
         #expect((requests["elsewhere"]?["content"] as? [String: Any])?["parent"] == nil)
     }
 }
+
+extension SessionLogRedactionTests {
+    @Test("The app log and stderr share a redacted entry")
+    func appLogEntry() {
+        let marker = UUID().uuidString
+        let message = "BASALT_API_KEY=\(marker) HF_TOKEN=\(marker)\nAuthorization: Token \(marker)\nCookie: client=\(marker)"
+        let entry = BasaltLogger(module: "test").logEntry(.warn, message, file: "path/Client.swift", line: 42)
+        #expect(entry.contains("[test] Client.swift:42"))
+        #expect(entry.hasSuffix("\n"))
+        #expect(!entry.contains(marker))
+        #expect(entry.contains("[REDACTED:authorization]"))
+        #expect(entry.contains("[REDACTED:auth_parameter]"))
+        #expect(entry.contains("[REDACTED:cookie]"))
+    }
+
+    @Test("API and subscription fields retain JSON structure without retaining credential values")
+    func protectedFields() throws {
+        let marker = UUID().uuidString
+        let fields = ["access_token", "refreshToken", "api_key", "sessionKey", "Cookie", "X-API-Key",
+                      "Authorization", "subscriptionSession", "subscription_token", "auth_session",
+                      "client_secret", "password", "bearerToken", "apiToken", "authjs.session-token",
+                      "__Secure-next-auth.session-token.0", "CLAUDE_CODE_OAUTH_TOKEN"]
+        var object = fields.reduce(into: [String: String]()) { $0[$1] = "prefix\" \(marker)" }
+        object["sessionCount"] = "2"
+        let data = try JSONEncoder().encode(object)
+        let text = SecretRedactor.redact(String(decoding: data, as: UTF8.self))
+        let result = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
+        #expect(result["sessionCount"] == "2")
+        #expect(fields.allSatisfy { result[$0] == "[REDACTED:auth_field]" })
+        #expect(!text.contains(marker))
+    }
+
+    @Test("Environment keys are protected in structured and plain diagnostics")
+    func environmentFields() throws {
+        let fields = [
+            "ANTHROPIC_AUTH_TOKEN", "ARC_PRIZE_API_KEY", "BASALT_API_KEY", "BASALT_TEACHER_API_KEY",
+            "GEMINI_API_KEY", "GITEA_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+            "KAGGLE_API_TOKEN", "MODELSCOPE_API_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PLAYSTRATEGY_TOKEN",
+            "POSTIZ_API_KEY", "SWEBENCH_API_KEY", "WANDB_API_KEY",
+        ]
+        let value = UUID().uuidString
+        let snapshot = Dictionary(uniqueKeysWithValues: fields.map { ($0, value) })
+        let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+        let plain = fields.map { "\($0)=\(value)" }.joined(separator: "\n")
+        #expect(!SecretRedactor.redact(json).contains(value))
+        #expect(!SecretRedactor.redact(plain).contains(value))
+        let metadata = "FP8_PER_CHANNEL_PER_TOKEN=1 max_tokens=8 sessionCount=2"
+        #expect(SecretRedactor.redact(metadata) == metadata)
+    }
+
+    @Test("Quoted credentials and subscription session IDs leave no visible suffix")
+    func quotedCredentials() {
+        let value = UUID().uuidString
+        let samples = [
+            "authSession=\"signed \\\"value\\\" \(value)\"",
+            "refresh_token='signed \\'value\\' \(value)'",
+            "subscription.session=\(value)",
+            "subscription_session_id=\(value)",
+            "subscriptionSessionID: \(value)",
+            "auth.session=\(value)",
+            "api_key: \"signed \(value)",
+            "X-API-Key: custom \(value)",
+        ]
+        for sample in samples {
+            let result = SecretRedactor.redact("\(sample)\nstatus=ok")
+            #expect(!result.contains(value))
+            #expect(result.hasSuffix("\nstatus=ok"))
+        }
+    }
+
+    @Test("Session headers, cookies and key material are scrubbed before writing JSONL")
+    func subscriptionLog() async throws {
+        let dir = SessionLogTests.tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = SessionLogWriter(mode: .full, directory: dir, redacts: true, defaultSession: "test")
+        let marker = String(repeating: "b2e3", count: 16)
+        let prompt = "Cookie: other=1; client=\(marker)\r\nkept\nX-API-Key: \(marker)\nrefresh_token=\(marker)\nAuthorization: Basic \(marker)"
+        let request = GenerationRequest(prompt: prompt)
+        await writer.logRequest(request, id: "r1", origin: .unspecified, modelRequested: nil)
+        var result = SessionLogResult()
+        result.absorb(.text("hf_" + marker + " basalt_" + marker + " __Secure-next-auth.session-token.0=" + marker))
+        await writer.logResponse(request, id: "r1", status: "ok", result: result, queueWait: .zero)
+        await writer.flush()
+        let text = SessionLogTests.rawText(in: dir)
+        #expect(text.contains("kept"))
+        for label in ["cookie", "auth_parameter", "huggingface_token", "basalt_key", "basic_auth"] {
+            #expect(text.contains("[REDACTED:\(label)]"))
+        }
+        #expect(!text.contains(marker))
+    }
+}

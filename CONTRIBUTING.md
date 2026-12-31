@@ -197,7 +197,7 @@ Every audit, regression fix, spec review, PR review, post-model Gate C run, and 
 ## CI policy & PR queue
 
 - **Draft PRs skip CI completely.** Open work-in-progress changes as Draft pull requests (`gh pr create --draft`). Draft PRs never trigger self-hosted runners or fast-check jobs.
-- **PR CI runs fast checks only.** For active (non-draft) PRs (`opened`, `synchronize`, `reopened`, or `ready_for_review`), GitHub Actions runs only fast hygiene checks (`No Comments`, `Size Limits`, `Concurrency Hatches`, `Quality Metrics`, `README Models`, `Changed Coverage Checker`, `Security Audit`, and `Homebrew Formula` when touched).
+- **PR CI runs fast checks only.** For active (non-draft) PRs (`opened`, `synchronize`, `reopened`, or `ready_for_review`), GitHub Actions runs only fast hygiene checks (`No Comments`, `Size Limits`, `Concurrency Hatches`, `Quality Metrics`, `README Models`, `Changed Coverage Checker`, `Security Audit`, [`Credential safety`](SECURITY.md#credential-safety-in-pull-requests), and `Homebrew Formula` when touched).
 - **Unit, TSan, coverage, E2E, and real-model tests run locally.** `Unit Tests`, `TS Epic Tests`, `Model Compatibility Tests`, `Acceptance Gate`, `Parity Script`, and `ARC-AGI Sandbox` do not run automatically on PRs (`workflow_dispatch`, push to `main`, or nightly `schedule` only). Run and attach local verification before moving a PR out of Draft:
   1. `swift build -Xswiftc -warnings-as-errors` and `swift build -c release -Xswiftc -warnings-as-errors`
   2. `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=6 swift test --enable-code-coverage` and `swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" origin/main`

@@ -106,8 +106,9 @@ result = check(["Sources/E.swift": "let t = 1\n"], allow: allowEngine)
 expect(result.status == 1 && result.output.contains("Sources/E.swift:Task.detached is listed 1 time(s) but found 0: remove the stale line"),
        "a stale allowlist line fails, so the list only shrinks", result.output)
 
-result = check(["Sources/E.swift": "let t = Task.detached { }\n"], allow: "Sources/E.swift:Task.detached\n")
-expect(result.status == 1 && result.output.contains("scripts/concurrency-hatches.allow:1: expected `path:symbol: reason`"),
+result = check(["Sources/E.swift": "let t = Task.detached { }\n"], allow: "Sources/E.swift:private-marker\n")
+expect(result.status == 1 && !result.output.contains("private-marker")
+       && result.output.contains("scripts/concurrency-hatches.allow:1: expected `path:symbol: reason`"),
        "an allowlist line without a reason is rejected", result.output)
 
 result = check(["Tests/T.swift": "let c = NSLock()\n", "Sources/Ok.swift": "let a = 1\r\n// NSLock\r\nlet b = NSLock()\r\n"])

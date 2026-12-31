@@ -88,7 +88,7 @@ expect(result.status == 0 && result.output.contains("No comments added."), "code
 
 result = check(["Bad.swift": commented.joined(separator: "\n") + "\n"])
 expect(result.status == 1 && (1 ... commented.count).allSatisfy { result.output.contains("Bad.swift:\($0):") }
-    && result.output.contains("Bad.swift:1: let t = 1 // trailing")
+    && result.output.contains("Bad.swift:1: added comment") && !result.output.contains("trailing")
     && result.output.contains("\n\n\(commented.count) added comment line(s). Move the explanation to the commit message, the PR or a test name (see CONTRIBUTING.md)."),
     "every comment form is reported", result.output)
 
@@ -96,7 +96,7 @@ result = check(["R.swift": "let r = /\"/\n// real comment\nlet s = \"x\"\n"])
 expect(result.status == 1 && result.output.contains("R.swift:2:"), "a quote inside a bare regex cannot hide the next line", result.output)
 
 result = check(["Crlf.swift": "let a = 1\r\n// c\r\n", "Other.swift": "// swift-tools-version: 6.0\n"])
-expect(result.output.contains("Crlf.swift:2: // c\n") && result.output.contains("Other.swift:1:"), "crlf and directive only in Package.swift", result.output)
+expect(result.output.contains("Crlf.swift:2:") && result.output.contains("Other.swift:1:"), "crlf and directive only in Package.swift", result.output)
 
 result = check(["Old.swift": "", "Renamed.swift": before])
 expect(result.status == 1 && result.output.contains("Renamed.swift:1:"), "a renamed file counts as added", result.output)
@@ -127,7 +127,7 @@ expect(result.status == 1 && !result.output.contains("tools/sub/Package.swift:1:
        "nested Package.swift allows the directive on line 1 only", result.output)
 
 result = check(["Continued.swift": "let m = \"\"\"\n    a \\\n    b\n    \"\"\"\n// real\nlet r = /a\\\n// two\n"])
-expect(result.status == 1 && result.output.contains("Continued.swift:5: // real") && result.output.contains("Continued.swift:7: // two"),
+expect(result.status == 1 && result.output.contains("Continued.swift:5:") && result.output.contains("Continued.swift:7:"),
        "a backslash before a newline keeps the line count", result.output)
 
 result = check(["Interpolated.swift": "let a = #\"\\#(x) // no\"#\nlet b = \"\\(\"(\") // no\"\nlet c = 1 /*\n\n*/\n"])

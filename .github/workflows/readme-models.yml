@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Checker self-test
         run: swift scripts/check_readme_models_test.swift
       - name: Every golden-tested model in the README links an existing fixture

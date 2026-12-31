@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def query_pin(pin):
@@ -9,6 +10,9 @@ def query_pin(pin):
     location = pin.get("location")
     if not isinstance(location, str) or not location.strip() or not isinstance(state, dict):
         raise ValueError("invalid location or state")
+    url = urlsplit(location)
+    if url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment:
+        raise ValueError("expected a public Swift package URL")
     version, revision = state.get("version"), state.get("revision")
     if version not in (None, ""):
         if not isinstance(version, str) or not version.strip():
@@ -24,7 +28,7 @@ def findings(query):
     tokens = set()
     for _ in range(10):
         data = subprocess.check_output([
-            "curl", "-sSf", "-m", "30", "https://api.osv.dev/v1/query", "-d", json.dumps(query)
+            "curl", "-q", "-sSf", "-m", "30", "https://api.osv.dev/v1/query", "-d", json.dumps(query)
         ])
         page = json.loads(data)
         if not isinstance(page, dict) or page.keys() - {"vulns", "next_page_token"}:

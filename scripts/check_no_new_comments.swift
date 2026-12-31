@@ -214,7 +214,7 @@ func commentHits(base: String) throws -> [String] {
         for number in lexer.commentLines().intersection(try addedLineNumbers(base: base, path: path)).sorted() {
             let text = number <= rows.count ? rows[number - 1] : ""
             if (path == "Package.swift" || path.hasSuffix("/Package.swift")), number == 1, text.prefixMatch(of: directive) != nil { continue }
-            hits.append("\(path):\(number): \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+            hits.append("\(path):\(number): added comment")
         }
     }
     return hits

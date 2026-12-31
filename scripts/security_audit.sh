@@ -52,8 +52,8 @@ echo "1️⃣  Checking for hardcoded secrets..."
 CRED_VALUE='sk-ant-[A-Za-z0-9_-]{20}|sk-[A-Za-z0-9]{32}|gh[pousr]_[A-Za-z0-9]{30}|github_pat_[A-Za-z0-9_]{30}|hf_[A-Za-z0-9]{30}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20}|-----BEGIN (RSA|OPENSSH|EC|PRIVATE) PRIVATE KEY'
 CRED_ASSIGN='(let|var)[[:space:]]+[A-Za-z_]*([Pp]assword|[Ss]ecret|[Aa]pi[Kk]ey|[Aa]uth[Tt]oken)[A-Za-z_]*[[:space:]]*(:[^=]*)?=[[:space:]]*"[^"]{12,}"'
 
-if git grep -InE "$CRED_VALUE" -- . ||
-   grep -rInE "$CRED_ASSIGN" Sources/ --include="*.swift" | grep -v "^[^:]*:[0-9]*: *case "; then
+if git grep -IqE "$CRED_VALUE" -- . ||
+   grep -rInE "$CRED_ASSIGN" Sources/ --include="*.swift" | grep -v "^[^:]*:[0-9]*: *case " >/dev/null; then
     echo -e "${RED}❌ FAIL: Potential hardcoded secrets found${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 else
@@ -62,7 +62,7 @@ fi
 # A redaction placeholder in a tracked file means a tool rewrote a credential reference
 # while editing it; the v0.3.0 release push broke on exactly that in release.yml.
 PLACEHOLDER='<''REDACTED>'
-if git grep -nIF "$PLACEHOLDER" -- . ':!scripts/security_audit.sh' 2>/dev/null; then
+if git grep -qIF "$PLACEHOLDER" -- . ':!scripts/security_audit.sh' 2>/dev/null; then
     echo -e "${RED}❌ FAIL: redaction placeholder in a tracked file (a credential reference was overwritten)${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 fi
@@ -70,7 +70,7 @@ echo ""
 
 # 2. Check for SQL injection vulnerabilities
 echo "2️⃣  Checking for SQL injection vulnerabilities..."
-if grep -r "SELECT.*\\$\|INSERT.*\\$\|UPDATE.*\\$\|DELETE.*\\$" Sources/ --include="*.swift" | grep -v "//"; then
+if grep -r "SELECT.*\\$\|INSERT.*\\$\|UPDATE.*\\$\|DELETE.*\\$" Sources/ --include="*.swift" | grep -v "//" >/dev/null; then
     echo -e "${RED}❌ FAIL: Potential SQL injection via string interpolation${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 else
@@ -104,7 +104,7 @@ echo "5️⃣  Checking for debug print statements..."
 DEBUG_PRINTS=$({ grep -r "print(\|dump(\|debugPrint(" Sources/ --include="*.swift" | grep -v "// " || true; } | wc -l)
 if [ "$DEBUG_PRINTS" -gt 5 ]; then
     echo -e "${YELLOW}⚠️  WARNING: Found $DEBUG_PRINTS print/dump statements${NC}"
-    echo "   (Use logger instead for production code)"
+    echo "   (Keep credentials and raw sessions out of all diagnostics)"
 else
     echo -e "${GREEN}✅ PASS: Minimal print statements ($DEBUG_PRINTS)${NC}"
 fi
@@ -112,7 +112,7 @@ echo ""
 
 # 6. Check for weak cryptography
 echo "6️⃣  Checking for weak cryptography..."
-if grep -rE 'MD5|SHA1|RC4|DES($|[^C]|C[[:alnum:]_])' Sources/ --include="*.swift" | grep -v "// " | grep -v "^Sources/BasaltCore/HubTransfer.swift:.*\(gitBlobSHA1\|Insecure\.SHA1()\)"; then
+if grep -rE 'MD5|SHA1|RC4|DES($|[^C]|C[[:alnum:]_])' Sources/ --include="*.swift" | grep -v "// " | grep -v "^Sources/BasaltCore/HubTransfer.swift:.*\(gitBlobSHA1\|Insecure\.SHA1()\)" >/dev/null; then
     echo -e "${RED}❌ FAIL: Weak cryptographic algorithms detected${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 else
@@ -122,7 +122,7 @@ echo ""
 
 # 7. Check for HTTP (non-HTTPS) URLs
 echo "7️⃣  Checking for HTTP (insecure) URLs..."
-if grep -r "http://" Sources/ --include="*.swift" | grep -v "// " | grep -v "localhost\|127.0.0.1"; then
+if grep -r "http://" Sources/ --include="*.swift" | grep -v "// " | grep -v "localhost\|127.0.0.1" >/dev/null; then
     echo -e "${YELLOW}⚠️  WARNING: HTTP URLs found (should use HTTPS)${NC}"
 else
     echo -e "${GREEN}✅ PASS: No insecure HTTP URLs found${NC}"
@@ -143,8 +143,7 @@ echo ""
 echo "9️⃣  Checking for sensitive files in repository..."
 SENSITIVE_FILES=$(git ls-files | grep -E "\.key$|\.pem$|\.p12$|credentials|secret" || true)
 if [ -n "$SENSITIVE_FILES" ]; then
-    echo -e "${RED}❌ FAIL: Sensitive files found in repository:${NC}"
-    echo "$SENSITIVE_FILES"
+    echo -e "${RED}❌ FAIL: Sensitive files found in repository${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 else
     echo -e "${GREEN}✅ PASS: No sensitive files in repository${NC}"
@@ -166,8 +165,7 @@ echo ""
 echo "1️⃣1️⃣ Checking third-party GitHub Actions are pinned to full commit SHAs..."
 UNPINNED_ACTIONS=$(grep -En 'uses:[[:space:]]+[^.].*@v[0-9]' .github/workflows/*.yml .github/actions/*/action.yml 2>/dev/null || true)
 if [ -n "$UNPINNED_ACTIONS" ]; then
-    echo -e "${RED}❌ FAIL: Unpinned third-party actions found (must use 40-character commit SHAs):${NC}"
-    echo "$UNPINNED_ACTIONS"
+    echo -e "${RED}❌ FAIL: Unpinned third-party actions found (must use 40-character commit SHAs)${NC}"
     ISSUES_FOUND=$((ISSUES_FOUND + 1))
 else
     echo -e "${GREEN}✅ PASS: All third-party GitHub Actions pinned to full commit SHAs${NC}"

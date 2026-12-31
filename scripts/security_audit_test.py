@@ -62,12 +62,21 @@ class OSVScanTest(unittest.TestCase):
                 f.write(".env\n")
             with open(os.path.join(d, "Sources", "Sample.swift"), "w") as f:
                 f.write(source)
+            subprocess.run(["git", "add", "Sources"], cwd=d, check=True)
         result = subprocess.run(args, cwd=d, capture_output=True, text=True, env=env, timeout=30)
         sent = []
         if os.path.exists(queries):
             with open(queries) as stream:
                 sent = [json.loads(line) for line in stream]
         return result, sent
+
+    def test_source_failures_do_not_log_the_match(self):
+        marker = "ghp_" + "Z9" * 18
+        source = f'let apiKey = "{marker}"\nlet url = "http://example.invalid/{marker}/MD5"'
+        result, _ = self.scan([pin("lib", version="1.0.0")], source)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Potential hardcoded secrets", result.stdout)
+        self.assertNotIn(marker, result.stdout + result.stderr)
 
     def test_sql_desc_is_not_des(self):
         sql = 'let order = "SELECT n FROM t ORDER BY n DESC;"\nlet index = "CREATE INDEX idx ON t(n DESC);"'
@@ -79,6 +88,15 @@ class OSVScanTest(unittest.TestCase):
                 result, _ = self.scan(pins, sql + "; let algorithm = " + name)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("Weak cryptographic algorithms detected", result.stdout)
+
+    def test_authenticated_package_urls_never_reach_osv_or_logs(self):
+        for location in ("https://user:private-marker@example.invalid/lib.git",
+                         "https://example.invalid/lib.git?token=private-marker",
+                         "https://example.invalid/lib.git#private-marker"):
+            result, sent = self.scan([dict(pin("lib", version="1.0"), location=location)])
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(sent)
+            self.assertNotIn("private-marker", result.stdout + result.stderr)
 
     def test_a_revision_only_pin_is_queried_by_its_commit(self):
         result, sent = self.scan([pin("lib", revision="0123abcd", version=None), pin("nio", revision="ffff", version="2.1.0")])

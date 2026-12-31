@@ -58,7 +58,12 @@ public struct BasaltLogger: Sendable {
     
     public func log(_ level: BasaltLogLevel, _ message: String, file: String = #file, function: String = #function, line: Int = #line) {
         guard level >= BasaltLogger.globalLevel else { return }
-        
+        let entry = logEntry(level, message, file: file, line: line)
+        fputs(entry, stderr)
+        if let url = BasaltLogger.logFileURL { Self.append(entry, to: url.path) }
+    }
+
+    func logEntry(_ level: BasaltLogLevel, _ message: String, file: String, line: Int) -> String {
         let dateStr = BasaltLogger.dateFormatter.string(from: Date())
         let levelStr: String
         switch level {
@@ -70,10 +75,7 @@ public struct BasaltLogger: Sendable {
         }
         
         let filename = (file as NSString).lastPathComponent
-        let formatted = "\(dateStr) \(levelStr) [\(module)] \(filename):\(line) - \(message)"
-        
-        fputs(formatted + "\n", stderr)
-        if let url = BasaltLogger.logFileURL { Self.append(formatted + "\n", to: url.path) }
+        return SecretRedactor.redact("\(dateStr) \(levelStr) [\(module)] \(filename):\(line) - \(message)") + "\n"
     }
 
     static func append(_ text: String, to path: String) {
