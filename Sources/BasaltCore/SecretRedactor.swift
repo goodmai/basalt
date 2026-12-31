@@ -75,16 +75,27 @@ public enum SecretRedactor {
         return out + text[cursor...]
     }
 
+    static func identifier(_ value: String) -> String {
+        redact(value) == value ? value : "redacted-" + SessionLogRecord.Digest(value).sha256
+    }
+
+    static func redact(_ tool: ToolDefinition) -> ToolDefinition {
+        ToolDefinition(
+            name: identifier(tool.name), description: tool.description.map(redact),
+            parametersJSON: tool.parametersJSON.flatMap { redact($0) == $0 ? $0 : nil })
+    }
+
     public static func redact(_ messages: [ChatMessageInput]) -> [ChatMessageInput] {
         messages.map { message in
             ChatMessageInput(
                 role: message.role, text: redact(message.text),
-                toolCalls: message.toolCalls.map(redact), toolCallId: message.toolCallId, toolName: message.toolName,
+                toolCalls: message.toolCalls.map(redact), toolCallId: message.toolCallId.map(identifier),
+                toolName: message.toolName.map(identifier),
                 images: message.images)
         }
     }
 
     public static func redact(_ calls: [ToolCallOutput]) -> [ToolCallOutput] {
-        calls.map { ToolCallOutput(id: $0.id, name: $0.name, arguments: redact($0.arguments)) }
+        calls.map { ToolCallOutput(id: identifier($0.id), name: identifier($0.name), arguments: redact($0.arguments)) }
     }
 }

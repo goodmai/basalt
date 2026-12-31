@@ -20,10 +20,14 @@ Gem **does not** collect telemetry, analytics, crash reports, or usage statistic
 
 `basalt serve` keeps a **local session log** so you can debug a client or compare models on real traffic: one JSONL file per session under `~/.basalt/sessions/<date>/`, the directory readable only by you (`0700`, files `0600`).
 - **`full` (default)** stores the conversation sent to the model and its reply, besides the metrics. Your prompts are therefore on disk in this mode.
-- **`meta`** stores only metrics, sizes and SHA-256 hashes: no prompt, reply, reasoning or tool arguments.
+- **`meta`** stores metadata such as session IDs, model names, metrics, sizes, SHA-256 hashes, decisions and error descriptions. It omits the prompt, reply, reasoning and tool arguments. Diagnostics can still contain text supplied by the caller.
 - **`off`** writes nothing.
 
-Choose with `--session-log full|meta|off`; the server prints the mode and directory at start. In `full` mode private keys and API tokens found in prompts and replies are replaced by `[REDACTED:*]` before they are written (best effort; `--session-log-redact off` disables it). HTTP headers (`Authorization`, `x-api-key`) are never recorded, and a request that fails to decode is logged only by its size. Files older than 14 days, and the oldest beyond 1 GB in total, are deleted at start (`--session-log-retention-days`, `--session-log-max-total-mb`).
+Choose the mode with `--session-log full|meta|off`. The server prints the mode and directory at start. Rejected requests record a status code, diagnostic message and byte count. The logger does not copy the raw request body or the HTTP headers into this record.
+
+By default, both modes mask recognized credentials in text before writing it. This includes diagnostic messages, tool descriptions and, in `full` mode, prompts and replies. The logger omits tool schemas that match a credential pattern and uses a stable digest for sensitive identifiers, including session filenames. Use the ID shown by `basalt sessions list` to find such a session. Detection is best effort. It does not inspect image contents or rewrite old logs. On the server, `--session-log-redact off` disables this protection. Choose `--session-log off` to avoid writing session records.
+
+Files older than 14 days, and the oldest beyond 1 GB in total, are deleted at start (`--session-log-retention-days`, `--session-log-max-total-mb`).
 
 **Persisted prompt cache (opt-in).** With `--prompt-cache-disk-mb N` (on `serve` and `chat`, default `0`, off) the model's prompt cache, the KV tensors computed from your conversations, is written to `~/.basalt/prompt-cache/` (`--prompt-cache-dir`; directory `0700`, files `0600`) so a resumed session skips the prefill. Each file is the conversation in another encoding: its token ids are stored too, and redaction (`[REDACTED:*]`) cannot apply to it. It is therefore refused unless `--session-log full`, the mode that already keeps the conversation on disk. Files are bounded by `N` MB, deleted after `--prompt-cache-disk-days` (7) without use, and `basalt sessions prune` (or deleting the directory) removes them at any time.
 

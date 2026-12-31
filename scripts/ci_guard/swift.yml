@@ -197,6 +197,16 @@ rules:
           \s*(?:"[^"\r\n]{0,256}?\\\(\s*)?
           (?:(?:[a-z_]\w*\??\.)*(?:api_?key|auth_?session|subscription_?session|session_?key|cookie|credentials?|authorization|(?:access|refresh|session|bearer|auth|subscription|hf)_?token)\b(?!\s*(?:[!=]=\s*nil|\??\.(?:count|isEmpty)\b))
           |(?:ProcessInfo\.processInfo\.environment|BasaltEnvironment\.(?:live|processValues)|(?:request|response)\.headers)\s*[,)])
+  - id: swift-session-record-credentials
+    languages: [swift]
+    severity: ERROR
+    message: Scrub diagnostic text and tool schemas before adding them to a session record.
+    pattern-either:
+      - pattern: 'SessionLogRecord.Rejection(..., message: message, ...)'
+      - pattern: 'SessionLogRecord.Response(..., error: error)'
+      - pattern: 'SessionLogRecord.RequestContent(..., tools: $R.tools)'
+      - pattern: '.init(messages: $M, prompt: $P, tools: $R.tools)'
+
   - id: swift-http-diagnostics
     languages: [generic]
     severity: ERROR

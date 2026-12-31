@@ -1235,7 +1235,7 @@ extension Vikado1688Wave21AstraTests {
                 await gates.cancelEntered.wait()
 
                 await vm.triggerRender()
-                #expect(vm.state.errorMessage?.contains("job-b-failed") == true)
+                #expect(vm.state.errorMessage == VikadoAppError.http(500, "Request failed.").localizedDescription)
 
                 await gates.releaseAll()
                 await cancelTask.value
@@ -1243,7 +1243,7 @@ extension Vikado1688Wave21AstraTests {
 
                 #expect(vm.state.activeJob?.phase != .cancelled && vm.state.activeJob?.phase != .completed)
                 #expect(vm.state.activeJob?.localDownloadReceipt == nil)
-                #expect(vm.state.errorMessage?.contains("job-b-failed") == true)
+                #expect(vm.state.errorMessage == VikadoAppError.http(500, "Request failed.").localizedDescription)
                 vm.detachObserver()
             }.value
         }

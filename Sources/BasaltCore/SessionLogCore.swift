@@ -36,30 +36,35 @@ struct SessionLogFormat: Sendable {
         redacts ? SecretRedactor.redact(text) : text
     }
 
+    func identifier(_ value: String) -> String {
+        redacts ? SecretRedactor.identifier(value) : value
+    }
+
     func request(
         _ request: GenerationRequest, id: String, origin: RequestOrigin, modelRequested: String?,
         parent: Parent?, at stamp: SessionLogRecord.Stamp
     ) -> SessionLogRecord.Request {
         SessionLogRecord.Request(
-            v: SessionLogRecord.schemaVersion, type: "request", ts: stamp.ts, session: stamp.session, id: id,
-            source: origin.source, endpoint: origin.endpoint, stream: origin.stream, service: request.isServiceRequest == true,
-            modelRequested: modelRequested,
+            v: SessionLogRecord.schemaVersion, type: "request", ts: stamp.ts, session: stamp.session, id: identifier(id),
+            source: scrub(origin.source), endpoint: scrub(origin.endpoint), stream: origin.stream, service: request.isServiceRequest == true,
+            modelRequested: modelRequested.map(scrub),
             params: .init(maxTokens: request.maxTokens, temperature: request.temperature, topP: request.topP,
-                          topK: request.topK, minP: request.minP, reasoningEffort: request.reasoningEffort,
+                          topK: request.topK, minP: request.minP, reasoningEffort: request.reasoningEffort.map(scrub),
                           thinkingBudget: request.thinkingBudget),
-            cacheKey: request.cacheKey, messagesCount: request.messages?.count ?? 1, toolsCount: request.tools?.count ?? 0,
+            cacheKey: request.cacheKey.map(identifier), messagesCount: request.messages?.count ?? 1, toolsCount: request.tools?.count ?? 0,
             prompt: .init(request.messages.map(ChatMessageInput.plainText) ?? request.prompt),
             content: mode == .full ? content(of: request, parent: parent) : nil)
     }
 
     func content(of request: GenerationRequest, parent: Parent?) -> SessionLogRecord.RequestContent {
+        let tools = redacts ? request.tools?.map(SecretRedactor.redact) : request.tools
         guard let messages = request.messages else {
-            return .init(messages: nil, prompt: scrub(request.prompt), tools: request.tools)
+            return .init(messages: nil, prompt: scrub(request.prompt), tools: tools)
         }
         let stored = parent.map { Array(messages.dropFirst($0.count)) } ?? messages
         var content = SessionLogRecord.RequestContent(
-            messages: redacts ? SecretRedactor.redact(stored) : stored, prompt: nil, tools: request.tools)
-        content.parent = parent?.id
+            messages: redacts ? SecretRedactor.redact(stored) : stored, prompt: nil, tools: tools)
+        content.parent = parent.map { identifier($0.id) }
         content.prefixCount = parent?.count
         return content
     }
@@ -70,8 +75,8 @@ struct SessionLogFormat: Sendable {
     ) -> SessionLogRecord.Response {
         let meta = result.metadata
         return SessionLogRecord.Response(
-            v: SessionLogRecord.schemaVersion, type: "response", ts: stamp.ts, session: stamp.session, requestId: id,
-            status: status, finishReason: meta?.finishReason.rawValue,
+            v: SessionLogRecord.schemaVersion, type: "response", ts: stamp.ts, session: stamp.session, requestId: identifier(id),
+            status: scrub(status), finishReason: meta?.finishReason.rawValue,
             tokens: meta.map { .init(prompt: $0.promptTokens, completion: $0.completionTokens, cached: $0.cachedPromptTokens) },
             timing: meta.map {
                 .init(queueWaitMs: Self.milliseconds(queueWait), ttftMs: Int(($0.timeToFirstToken * 1_000).rounded()),
@@ -80,7 +85,7 @@ struct SessionLogFormat: Sendable {
             memory: meta.map { .init(activeBytes: $0.memory.activeBytes, peakBytes: $0.memory.peakBytes) },
             output: output(of: result),
             toolCallsCount: result.toolCalls.count, toolCallRepairs: meta?.toolCallRepairs,
-            toolCallRejections: meta?.toolCallRejections, confidence: meta?.confidence, error: error)
+            toolCallRejections: meta?.toolCallRejections, confidence: meta?.confidence, error: error.map(scrub))
     }
 
     func output(of result: SessionLogResult) -> SessionLogRecord.Output {
