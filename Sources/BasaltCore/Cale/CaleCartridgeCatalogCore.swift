@@ -33,7 +33,11 @@ public struct CaleCartridgeEntry: Sendable, Codable, Equatable, Hashable {
     public let kind: CaleCartridgeKind
     public let sizeBytes: Int64
     public let description: String?
-    enum CodingKeys: String, CodingKey { case alias, kind, sha256, description, relativePath = "relative_path", sizeBytes = "size_bytes" }
+    public var manifestSHA256: String?
+    enum CodingKeys: String, CodingKey {
+        case alias, kind, sha256, description, relativePath = "relative_path", sizeBytes = "size_bytes"
+        case manifestSHA256 = "manifest_sha256"
+    }
     public init(
         alias: String, kind: CaleCartridgeKind, relativePath: String, sha256: String, sizeBytes: Int64, description: String? = nil
     ) {
@@ -45,6 +49,9 @@ public struct CaleCartridgeEntry: Sendable, Codable, Equatable, Hashable {
         try CaleCartridgeCatalog.validateAlias(alias)
         try CaleCartridgeCatalog.validateRelativePath(relativePath, label: "cartridge '\(alias)' relative_path")
         try CaleCartridgeCatalog.validateSHA256Hex(sha256, path: relativePath)
+        if let manifestSHA256 {
+            try CaleCartridgeCatalog.validateSHA256Hex(manifestSHA256, path: relativePath)
+        }
         guard sizeBytes > 0, sizeBytes <= CaleCartridgeCatalog.maxCartridgeBytes else {
             throw .modelConfigurationInvalid(path: relativePath, reason: "cartridge '\(alias)' size_bytes \(sizeBytes) out of bounds")
         }

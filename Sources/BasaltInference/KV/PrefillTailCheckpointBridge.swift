@@ -299,8 +299,11 @@ private extension PrefillTailCheckpointBridge {
         var snapshotBytes = 0
         clonedLayers.reserveCapacity(layers.count)
         signatures.reserveCapacity(layers.count)
+        let allowsOffsetSlice = !layers.contains { $0.isSnapshotOnly && !$0.isIndexedSnapshotLayer }
         for index in layers.indices {
-            let entry = try cloneAndDetachLayer(layers[index], index: index, boundaryOffset: boundaryOffset)
+            let entry = try cloneAndDetachLayer(
+                layers[index], index: index, boundaryOffset: boundaryOffset, allowsOffsetSlice: allowsOffsetSlice
+            )
             clonedLayers.append(entry.cache)
             signatures.append(entry.signature)
             toEval.append(contentsOf: entry.cache.innerState())
@@ -312,9 +315,11 @@ private extension PrefillTailCheckpointBridge {
         return (clonedLayers, signatures, totalBytes, snapshotBytes)
     }
 
-    static func cloneAndDetachLayer(_ layer: any KVCache, index: Int, boundaryOffset: Int) throws(PrefillTailBridgeError) -> ClonedLayer {
+    static func cloneAndDetachLayer(
+        _ layer: any KVCache, index: Int, boundaryOffset: Int, allowsOffsetSlice: Bool
+    ) throws(PrefillTailBridgeError) -> ClonedLayer {
         if type(of: layer) == KVCacheSimple.self, let simple = layer as? KVCacheSimple {
-            return try cloneSimpleLayer(simple, index: index, boundaryOffset: boundaryOffset)
+            return try cloneSimpleLayer(simple, index: index, boundaryOffset: boundaryOffset, allowGreater: allowsOffsetSlice)
         }
         if type(of: layer) == RotatingKVCache.self {
             return try cloneMetaStateLayer(layer, index: index, boundaryOffset: boundaryOffset, snapshotOnly: true)
@@ -323,8 +328,12 @@ private extension PrefillTailCheckpointBridge {
             return try cloneSparseArraysBackedLayer(layer, index: index, boundaryOffset: boundaryOffset)
         }
         if let gdn = layer as? Qwen4GDNCache { return try cloneQwen4GDNLayer(gdn, index: index, boundaryOffset: boundaryOffset) }
-        if let dsa = layer as? DSALatentKVCache { return try cloneDSALatentLayer(dsa, index: index, boundaryOffset: boundaryOffset) }
-        if let row = layer as? KEqVRowKVCache { return try cloneKEqVRowLayer(row, index: index, boundaryOffset: boundaryOffset) }
+        if let dsa = layer as? DSALatentKVCache {
+            return try cloneDSALatentLayer(dsa, index: index, boundaryOffset: boundaryOffset, allowGreater: allowsOffsetSlice)
+        }
+        if let row = layer as? KEqVRowKVCache {
+            return try cloneKEqVRowLayer(row, index: index, boundaryOffset: boundaryOffset, allowGreater: allowsOffsetSlice)
+        }
         return try cloneFallbackLayer(layer, index: index, boundaryOffset: boundaryOffset)
     }
 
@@ -341,8 +350,10 @@ private extension PrefillTailCheckpointBridge {
         return typed
     }
 
-    static func cloneSimpleLayer(_ layer: KVCacheSimple, index: Int, boundaryOffset: Int) throws(PrefillTailBridgeError) -> ClonedLayer {
-        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: true)
+    static func cloneSimpleLayer(
+        _ layer: KVCacheSimple, index: Int, boundaryOffset: Int, allowGreater: Bool
+    ) throws(PrefillTailBridgeError) -> ClonedLayer {
+        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: allowGreater)
         let raw = layer.state
         guard raw.count == 2, raw.allSatisfy({ $0.ndim >= 3 && $0.dim(2) >= boundaryOffset }) else { throw .missingLayerState(layer: index) }
         let copied = try typedCopy(layer, as: KVCacheSimple.self, index: index)
@@ -354,6 +365,9 @@ private extension PrefillTailCheckpointBridge {
     static func cloneMetaStateLayer(_ layer: any KVCache, index: Int, boundaryOffset: Int, snapshotOnly: Bool) throws(PrefillTailBridgeError) -> ClonedLayer {
         try requireOffset(layer.offset, matches: boundaryOffset, at: index)
         var copied = layer.copy()
+        if let rotating = copied as? RotatingKVCache {
+            HybridTailCheckpointAdapter.compactRotatingSnapshot(rotating)
+        }
         let raw = copied.state
         guard !raw.isEmpty else { throw .missingLayerState(layer: index) }
         let savedMeta = copied.metaState
@@ -401,8 +415,10 @@ private extension PrefillTailCheckpointBridge {
         return makeClonedLayer(copied, boundaryOffset: boundaryOffset, sparseLayout: PrefillTailSparseLayout(slotCount: 4, presentSlots: present), snapshotOnly: true)
     }
 
-    static func cloneDSALatentLayer(_ layer: DSALatentKVCache, index: Int, boundaryOffset: Int) throws(PrefillTailBridgeError) -> ClonedLayer {
-        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: true)
+    static func cloneDSALatentLayer(
+        _ layer: DSALatentKVCache, index: Int, boundaryOffset: Int, allowGreater: Bool
+    ) throws(PrefillTailBridgeError) -> ClonedLayer {
+        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: allowGreater)
         guard !layer.innerState().isEmpty else { throw .missingLayerState(layer: index) }
         let copied = try typedCopy(layer, as: DSALatentKVCache.self, index: index)
         if copied.offset > boundaryOffset { _ = copied.trim(copied.offset - boundaryOffset) }
@@ -413,8 +429,10 @@ private extension PrefillTailCheckpointBridge {
         return makeClonedLayer(copied, boundaryOffset: boundaryOffset, sparseLayout: nil, snapshotOnly: true)
     }
 
-    static func cloneKEqVRowLayer(_ layer: KEqVRowKVCache, index: Int, boundaryOffset: Int) throws(PrefillTailBridgeError) -> ClonedLayer {
-        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: true)
+    static func cloneKEqVRowLayer(
+        _ layer: KEqVRowKVCache, index: Int, boundaryOffset: Int, allowGreater: Bool
+    ) throws(PrefillTailBridgeError) -> ClonedLayer {
+        try requireOffset(layer.offset, matches: boundaryOffset, at: index, allowGreater: allowGreater)
         let raw = layer.state
         guard raw.count == 1, raw[0].ndim >= 3, raw[0].dim(2) >= boundaryOffset else { throw .missingLayerState(layer: index) }
         let copied = layer.emptied()

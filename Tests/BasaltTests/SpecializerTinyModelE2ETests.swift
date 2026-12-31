@@ -113,7 +113,9 @@ struct SpecializerTinyModelE2ETests {
             runID: "e2e-prom-1", records: Self.makeConsistentRecords(testTarget: "Answer is blue."),
             scratch: scratch, options: RunOptions(iterations: 8, learningRate: 2e-2, method: .ia3(IA3Config()))
         )
-        let r1 = try await TrainSubcommand.executeSpecializedPipeline(engine: engine1, input: in1, ctx: ctx1)
+        let r1 = try await TrainSubcommand.executeSpecializedPipeline(
+            engine: engine1, input: in1, ctx: ctx1, sampler: CorpusTrainingFixture.stableSample
+        )
         try Self.assertFiniteReceipts(r1, expectedGroups: 20, expectedTestCount: 4)
         #expect(r1.testUnsealed && !r1.retainedBaseline && (r1.validationSelectionComparison?.orientedDelta ?? 0) > 0)
         #expect(FileManager.default.fileExists(atPath: out1.appendingPathComponent("adapters.safetensors").path))
@@ -128,7 +130,9 @@ struct SpecializerTinyModelE2ETests {
             runID: "e2e-prom-2", records: Self.makeConsistentRecords(testTarget: "Completely mutated sealed answer 98765."),
             scratch: scratch, options: RunOptions(iterations: 8, learningRate: 2e-2, method: .ia3(IA3Config()))
         )
-        let r2 = try await TrainSubcommand.executeSpecializedPipeline(engine: engine2, input: in2, ctx: ctx2)
+        let r2 = try await TrainSubcommand.executeSpecializedPipeline(
+            engine: engine2, input: in2, ctx: ctx2, sampler: CorpusTrainingFixture.stableSample
+        )
         try Self.assertFiniteReceipts(r2, expectedGroups: 20, expectedTestCount: 4)
         #expect(r2.plan == r1.plan && r2.retainedBaseline == r1.retainedBaseline)
         #expect(r2.splitSummary?.validationSHA256 == r1.splitSummary?.validationSHA256)
@@ -161,7 +165,9 @@ struct SpecializerTinyModelE2ETests {
             runID: "e2e-retain", records: conflictRecords,
             scratch: scratch, options: RunOptions(iterations: 12, learningRate: 5e-2, method: .ia3(IA3Config()))
         )
-        let receipts = try await TrainSubcommand.executeSpecializedPipeline(engine: engine, input: input, ctx: ctx)
+        let receipts = try await TrainSubcommand.executeSpecializedPipeline(
+            engine: engine, input: input, ctx: ctx, sampler: CorpusTrainingFixture.stableSample
+        )
         try Self.assertFiniteReceipts(receipts, expectedGroups: 20, expectedTestCount: 4)
         let manifest = try #require(receipts.manifest)
         let byID = Dictionary(uniqueKeysWithValues: conflictRecords.map { ($0.exampleID, $0) })

@@ -7,44 +7,46 @@ public struct MicroJevLinearHead: Sendable, Codable, Equatable, Hashable {
     public let outputDim: Int
     public let weights: [Float]
     public let bias: [Float]?
+    public let labels: [String]?
 
     enum CodingKeys: String, CodingKey {
         case inputDim = "input_dim"
         case outputDim = "output_dim"
         case weights
         case bias
+        case labels
     }
 
-    public init(inputDim: Int, outputDim: Int, weights: [Float], bias: [Float]? = nil) throws(BasaltError) {
+    public init(inputDim: Int, outputDim: Int, weights: [Float], bias: [Float]? = nil, labels: [String]? = nil) throws(BasaltError) {
+        if let labels, labels.count != outputDim || !MicroJevProfile.custom(labels: labels).hasValidLabels {
+            throw .invalidRequestStructure(details: "micro-jev head requires one distinct, nonempty label per output")
+        }
         try Self.validate(inputDim: inputDim, outputDim: outputDim, weights: weights, bias: bias)
         self.inputDim = inputDim
         self.outputDim = outputDim
         self.weights = weights
         self.bias = bias
+        self.labels = labels
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedInputDim = try container.decode(Int.self, forKey: .inputDim)
-        let decodedOutputDim = try container.decode(Int.self, forKey: .outputDim)
-        let decodedWeights = try container.decode([Float].self, forKey: .weights)
-        let decodedBias = try container.decodeIfPresent([Float].self, forKey: .bias)
+        let inputDim = try container.decode(Int.self, forKey: .inputDim)
+        let outputDim = try container.decode(Int.self, forKey: .outputDim)
+        let weights = try container.decode([Float].self, forKey: .weights)
+        let bias = try container.decodeIfPresent([Float].self, forKey: .bias)
+        let labels = try container.decodeIfPresent([String].self, forKey: .labels)
         do {
-            try Self.validate(
-                inputDim: decodedInputDim,
-                outputDim: decodedOutputDim,
-                weights: decodedWeights,
-                bias: decodedBias
-            )
+            try self.init(inputDim: inputDim, outputDim: outputDim, weights: weights, bias: bias, labels: labels)
         } catch {
             throw DecodingError.dataCorrupted(
                 DecodingError.Context(codingPath: decoder.codingPath, debugDescription: error.localizedDescription)
             )
         }
-        self.inputDim = decodedInputDim
-        self.outputDim = decodedOutputDim
-        self.weights = decodedWeights
-        self.bias = decodedBias
+    }
+
+    package func matches(_ profile: MicroJevProfile) -> Bool {
+        outputDim == profile.labels.count && (labels == nil || labels == profile.labels)
     }
 
     public func project(_ hidden: MLXArray) throws(BasaltError) -> [Float] {
@@ -187,6 +189,7 @@ public struct MicroJevGuardrailRunner: Sendable {
 
     public let config: MicroJevGuardrailConfig
     private let extractor: LogitExtractor
+    private let readout: MicroJevReadout
     private let clock: ClockNow
 
     public init(
@@ -197,6 +200,7 @@ public struct MicroJevGuardrailRunner: Sendable {
         self.config = config
         self.clock = clock
         self.extractor = extractor
+        self.readout = .providedLogits
     }
 
     public init(
@@ -207,6 +211,7 @@ public struct MicroJevGuardrailRunner: Sendable {
     ) {
         self.config = config
         self.clock = clock
+        self.readout = .linear(labels: head.labels)
         self.extractor = { input in
             let hidden = try await hiddenExtractor(input)
             guard hidden.count == head.inputDim else {
@@ -254,6 +259,7 @@ public struct MicroJevGuardrailRunner: Sendable {
         }
         return Self.finalize(
             rawLogits: rawLogits,
+            readout: readout,
             config: resolved,
             elapsedMs: Self.elapsedMilliseconds(from: started, to: clock())
         )
@@ -327,6 +333,7 @@ public struct MicroJevGuardrailRunner: Sendable {
         }
         return Self.finalize(
             rawLogits: rawLogits,
+            readout: .linear(labels: head.labels),
             config: resolved,
             elapsedMs: Self.elapsedMilliseconds(from: started, to: clock())
         )
@@ -373,6 +380,7 @@ private extension MicroJevGuardrailRunner {
 
     static func finalize(
         rawLogits: [Float],
+        readout: MicroJevReadout,
         config: MicroJevGuardrailConfig,
         elapsedMs: Double
     ) -> MicroJevGuardrailResult {
@@ -403,6 +411,7 @@ private extension MicroJevGuardrailRunner {
             threshold: config.threshold,
             latencyMs: elapsedMs
         )
+        readout.enforceBinding(on: &decision)
         decision.telemetry.exceededLatencyBudget = !withinBudget
         return MicroJevGuardrailResult(
             decision: decision,

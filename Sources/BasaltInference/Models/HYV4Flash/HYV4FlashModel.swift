@@ -421,6 +421,7 @@ enum HYV4FlashCheckpoint {
         ("model.dfly_layers.logit_correction.", "dfly.logit_correction."),
         ("model.dfly_layers.confidence_head.", "dfly.confidence_head."),
         ("model.dfly_layers.final_norm.", "dfly.final_norm."),
+        ("model.dfly_layers.lm_head.", "dfly.lm_head."),
         ("model.dfly_layers.", "dfly.dfly_layers."),
         ("model.mtp_fusion.", "dfly.mtp_fusion."),
         ("model.logit_correction.", "dfly.logit_correction."),
@@ -451,7 +452,7 @@ enum HYV4FlashCheckpoint {
         key.contains("rotary_emb.inv_freq") || key == "position_ids" || key.hasSuffix(".position_ids")
     }
 
-    private static func canonicalizeKey(_ rawKey: String) -> String {
+    static func canonicalizeKey(_ rawKey: String) -> String {
         var key = stripLanguageModelPrefix(rawKey)
         if key.hasPrefix("model.vit.") { key = "vit." + key.dropFirst("model.vit.".count) }
         if key.hasPrefix("dfly_layers.") { key = "model." + key }

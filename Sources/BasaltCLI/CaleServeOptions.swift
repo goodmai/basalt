@@ -17,7 +17,7 @@ struct CaleServeOptions: ParsableArguments {
 
     @Option(
         name: .customLong("micro-jev-head"),
-        help: "Optional JSON file containing a MicroJevLinearHead projection for single-pass /v1/guardrails/micro-jev/*"
+        help: "Optional MicroJevLinearHead JSON for /v1/guardrails/micro-jev/*. To authorize shell_guard, set labels to [\"SAFE\", \"INJECTION\"] in trained output order."
     )
     var microJevHead: String?
 

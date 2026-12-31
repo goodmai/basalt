@@ -66,6 +66,7 @@ public enum MicroJevFailureReason: String, Sendable, Codable, Equatable, Hashabl
     case nonFiniteLogits = "non_finite_logits"
     case invalidCalibration = "invalid_calibration"
     case invalidThreshold = "invalid_threshold"
+    case unverifiedShellReadout = "unverified_shell_readout"
     case belowConfidenceThreshold = "below_confidence_threshold"
 }
 
@@ -160,6 +161,8 @@ public struct MicroJevDecision: Sendable, Codable, Equatable, Hashable {
     public var isFailClosed: Bool
     public var failureReason: MicroJevFailureReason?
     public var telemetry: MicroJevTelemetrySnapshot
+    package var readoutLabels: [String]?
+    public var labels: [String] { readoutLabels ?? profile.labels }
     public var profile: MicroJevProfile { telemetry.profile }
     public var margin: Double { telemetry.margin }
 
@@ -170,6 +173,7 @@ public struct MicroJevDecision: Sendable, Codable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case readoutLabels = "readout_labels"
         case action, confidence, probabilities, threshold, telemetry
         case predictedLabel = "predicted_label", predictedIndex = "predicted_index", topCandidateLabel = "top_candidate_label"
         case logProbabilities = "log_probabilities", isFailClosed = "is_fail_closed", failureReason = "failure_reason"

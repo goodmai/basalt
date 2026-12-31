@@ -216,7 +216,7 @@ extension HybridTailCheckpointAdapter {
         return clone.offset == end ? clone : nil
     }
 
-    private static func compactRotatingSnapshot(_ rotating: RotatingKVCache) {
+    static func compactRotatingSnapshot(_ rotating: RotatingKVCache) {
         guard let maxSize = rotating.maxSize, maxSize > 0 else { return }
         var meta = rotating.metaState
         guard meta.count >= 7, meta[6] == "false", let keep = Int(meta[0]), keep >= 0, keep < maxSize else { return }

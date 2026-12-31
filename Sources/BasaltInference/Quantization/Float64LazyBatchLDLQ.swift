@@ -11,12 +11,11 @@ public enum Float64LazyBatchLDLQ: Sendable {
         guard damp.isFinite, damp >= 0.0 else {
             throw .invalidRequestStructure(details: "ldlq factor requires finite non-negative damp, got \(damp)")
         }
-        let prepared = try prepareSymmetrizedHessian(hessian)
+        let prepared = try prepareUpperHessian(hessian)
         let k = prepared.dim
         let dampMultipliers: [Double] = [damp, 10.0 * damp, 100.0 * damp]
-        var work = [Double](repeating: 0.0, count: k * k)
         for multiplier in dampMultipliers {
-            work = prepared.sym
+            var work = prepared.upper
             let shift = multiplier * prepared.diagMean
             for i in 0 ..< k {
                 work[i * k + i] += shift
@@ -71,58 +70,55 @@ private extension Float64LazyBatchLDLQ {
 }
 
 private extension Float64LazyBatchLDLQ {
-    static func prepareSymmetrizedHessian(
+    static func prepareUpperHessian(
         _ hessian: MLXArray
-    ) throws(BasaltError) -> (sym: [Double], diagMean: Double, dim: Int) {
+    ) throws(BasaltError) -> (upper: [Double], diagMean: Double, dim: Int) {
         guard hessian.ndim == 2, hessian.dim(0) > 0, hessian.dim(0) == hessian.dim(1) else {
             throw .invalidRequestStructure(
                 details: "ldlq factor requires non-empty square 2D Hessian, got shape \(hessian.shape)"
             )
         }
         let k = hessian.dim(0)
-        var sym = toDoubleHost(hessian)
-        guard sym.count == k * k, sym.allSatisfy(\.isFinite) else {
+        var upper = toDoubleHost(hessian)
+        guard upper.count == k * k, upper.allSatisfy(\.isFinite) else {
             throw .invalidRequestStructure(details: "ldlq factor Hessian contains non-finite entries")
         }
-        for i in 0 ..< k {
-            for j in (i + 1) ..< k {
-                let avg = 0.5 * (sym[i * k + j] + sym[j * k + i])
-                sym[i * k + j] = avg
-                sym[j * k + i] = avg
+        let tile = 32
+        for start in stride(from: 0, to: k, by: tile) {
+            let end = min(start + tile, k)
+            for i in 0 ..< end {
+                for j in max(i + 1, start) ..< end {
+                    upper[i * k + j] = 0.5 * (upper[i * k + j] + upper[j * k + i])
+                }
             }
         }
         var diagSum = 0.0
         for i in 0 ..< k {
-            diagSum += sym[i * k + i]
+            diagSum += upper[i * k + i]
         }
         let diagMean = diagSum / Double(k)
         guard diagMean.isFinite, diagMean > 0.0 else {
             throw .invalidRequestStructure(details: "ldlq factor Hessian diagonal mean must be positive and finite")
         }
-        return (sym, diagMean, k)
+        return (upper, diagMean, k)
     }
 
     static func choleskyInvertAndUpperFactor(_ work: inout [Double], dim k: Int) -> Bool {
-        var uplo: CChar = 76
+        var lapackLower = CChar(UInt8(ascii: "L"))
         var n = Int32(k)
         var lda = Int32(k)
         var info: Int32 = 0
         work.withUnsafeMutableBufferPointer { buf in
-            dpotrf_(&uplo, &n, buf.baseAddress, &lda, &info)
+            dpotrf_(&lapackLower, &n, buf.baseAddress, &lda, &info)
         }
         guard info == 0 else { return false }
         work.withUnsafeMutableBufferPointer { buf in
-            dpotri_(&uplo, &n, buf.baseAddress, &lda, &info)
+            dpotri_(&lapackLower, &n, buf.baseAddress, &lda, &info)
         }
         guard info == 0 else { return false }
-        for col in 0 ..< k {
-            for row in (col + 1) ..< k {
-                work[row * k + col] = work[col * k + row]
-            }
-        }
         guard work.allSatisfy(\.isFinite) else { return false }
         work.withUnsafeMutableBufferPointer { buf in
-            dpotrf_(&uplo, &n, buf.baseAddress, &lda, &info)
+            dpotrf_(&lapackLower, &n, buf.baseAddress, &lda, &info)
         }
         guard info == 0 else { return false }
         for row in 1 ..< k {

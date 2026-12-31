@@ -6,9 +6,8 @@ import Testing
 
 @Suite("Float64 Lazy-Batch LDLQ Cholesky & Rounding Solver (#1405)")
 struct Float64LazyBatchLDLQTests {
-    @Test("Factor produces exact upper Cholesky of damped inverse and escalates damping")
-    func factorProducesExactUpperCholeskyAndEscalatesDamping() throws {
-        let k = 12
+    @Test("Damped inverse of an asymmetric Hessian across tile boundaries", arguments: [1, 12, 31, 32, 33, 65])
+    func factorProducesExactUpperCholesky(k: Int) throws {
         var rng = TestSplitMix64(seed: 140501)
         let raw = makeRandomDoubles(count: k * k, rng: &rng)
         var asymH = [Double](repeating: 0.0, count: k * k)
@@ -29,7 +28,10 @@ struct Float64LazyBatchLDLQTests {
         #expect(uArray.shape == [k, k])
         let uHost = readDoubles(uArray)
         verifyUpperCholeskyOfInverse(uHost: uHost, rawHessian: asymH, dim: k, damp: 0.01, tolerance: 1e-11)
+    }
 
+    @Test("Factor retries with tenfold and hundredfold damping")
+    func factorEscalatesDamping() throws {
         let h10 = [
             2.0, 0.0, 0.0, 0.0,
             0.0, 2.0, 0.0, 0.0,

@@ -406,6 +406,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     package var dflashTapStyle: DFlashTapStyle = .output
     package var kvaConfig = KVAPrefillConfig()
     let lmHeadAliasSlot = LMHeadAliasSlot()
+    var activeMicroJev: MicroJevCartridge?
 
     @ModuleInfo(key: "model") public var model: Qwen4ExpTextModel
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -438,12 +439,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        activeMicroJev = nil
         invalidateCompiledTraces()
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
         if key != "lm_head" || !ClusteredOutputHead.swapsOwnDraft(lmHead, with: value) {
+            activeMicroJev = nil
             invalidateCompiledTraces()
         }
         try super.updateModule(key: key, value)

@@ -83,8 +83,10 @@ struct W39GGUFServeTests {
             #expect(Data(layer.weight.asArray(UInt8.self)) == file.payload(q))
             let run = try BlockFP8TestFixtures.runPrefillAndDecode(model: context.model, prompt: prompt, decodeSteps: 3)
             #expect(run.greedyTokens == reference.greedyTokens)
-            #expect(try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, reference.prefillFlat) < 0.05)
-            #expect(try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, reference.decodeFlats) < 0.05)
+            let prefillMaxDiff = try BlockFP8TestFixtures.maxAbsDiff(run.prefillFlat, reference.prefillFlat)
+            #expect(prefillMaxDiff < 0.05)
+            let decodeMaxDiff = try BlockFP8TestFixtures.maxDecodeDiff(run.decodeFlats, reference.decodeFlats)
+            #expect(decodeMaxDiff < 0.05)
         }
     }
 

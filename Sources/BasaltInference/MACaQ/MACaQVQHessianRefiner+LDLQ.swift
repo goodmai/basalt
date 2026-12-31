@@ -216,51 +216,44 @@ private extension MACaQVQHessianRefiner {
     private static func assignLDLQVector(
         weight: MLXArray, scales: MLXArray, codebook: MLXArray, spec: LDLQChunkSpec, gVec: Int
     ) -> (codes: MLXArray, unit: MLXArray) {
-        if spec.layout == .sign4U8 {
-            let scale = scales.asType(.float32)
-            let normalized = weight / which(abs(scale) .> Float(1e-12), scale, Float(1))
-            if let result = MACaQVectorAssignment.signed4(
-                normalized: normalized, codebook: codebook, diagonal: spec.factor.vecEffDiag[gVec]
+        let scale = scales.asType(.float32)
+        let normalized = weight / which(abs(scale) .> Float(1e-12), scale, Float(1))
+        let rows = weight.dim(0)
+        let invFactor = spec.factor.vecInv[gVec]
+        let assigned: LayoutAssignment
+        if spec.layout.isSigned {
+            let diagonal = spec.factor.vecEffDiag[gVec]
+            if spec.layout == .sign4U8, let result = MACaQVectorAssignment.signed4(
+                normalized: normalized, codebook: codebook, diagonal: diagonal
             ) {
                 return result
             }
-        }
-        let a = assignWhitenedForLayout(weight: weight, scales: scales, codebook: codebook, spec: spec, gVec: gVec)
-        return (
-            rawCodesFromAssignment(a, layout: spec.layout),
-            reconstructedUnit(assigned: a, codebook: codebook, layout: spec.layout, rows: weight.dim(0), cols: weight.dim(1))
-        )
-    }
-
-    private static func assignWhitenedForLayout(
-        weight: MLXArray, scales: MLXArray, codebook: MLXArray, spec: LDLQChunkSpec, gVec: Int
-    ) -> LayoutAssignment {
-        let invFactor = spec.factor.vecInv[gVec]
-        if spec.layout.isSigned {
-            return assignForLayout(
-                weight: weight, scales: scales, codebook: codebook, hDiag: spec.factor.vecEffDiag[gVec], layout: spec.layout)
-        }
-        let rows = weight.dim(0)
-        let sF = scales.asType(.float32)
-        let normW = matmul(weight / which(abs(sF) .> Float(1e-12), sF, Float(1)), invFactor)
-        if spec.layout == .residual2x8 {
+            assigned = assignForLayout(
+                weight: weight, scales: scales, codebook: codebook, hDiag: diagonal, layout: spec.layout)
+        } else if spec.layout == .residual2x8 {
+            let normW = matmul(normalized, invFactor)
             let (cb0W, sq0, cb1W, sq1) = resolveResidualWhitened(
                 codebook: codebook, invFactor: invFactor, whitened: spec.whitened, gVec: gVec)
-            if let ids = MACaQVectorAssignment.nearestResidual(
-                weighted: normW, primary: cb0W, primaryPenalty: sq0, secondary: cb1W, secondaryPenalty: sq1
+            if let result = MACaQVectorAssignment.residual(
+                weighted: normW, primary: cb0W, primaryPenalty: sq0, secondary: cb1W, secondaryPenalty: sq1, codebook: codebook
             ) {
-                return LayoutAssignment(primary: ids.primary, secondary: ids.secondary, negMask: nil, signFactors: nil)
+                return result
             }
             var c0 = nearestWhitenedPrecomputed(xW: normW, codebookW: cb0W, sq: sq0)
             var c1 = nearestWhitenedPrecomputed(xW: normW - cb0W.take(c0, axis: 0), codebookW: cb1W, sq: sq1)
             c0 = nearestWhitenedPrecomputed(xW: normW - cb1W.take(c1, axis: 0), codebookW: cb0W, sq: sq0)
             c1 = nearestWhitenedPrecomputed(xW: normW - cb0W.take(c0, axis: 0), codebookW: cb1W, sq: sq1)
-            return LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: c1.reshaped(rows, 1), negMask: nil, signFactors: nil)
+            assigned = LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: c1.reshaped(rows, 1), negMask: nil, signFactors: nil)
+        } else {
+            let cbW = spec.whitened?.primaryW[gVec] ?? matmul(codebook, invFactor)
+            let sq = spec.whitened?.primarySq[gVec] ?? (cbW * cbW).sum(axis: -1).reshaped(1, cbW.dim(0))
+            let c0 = nearestWhitenedPrecomputed(xW: matmul(normalized, invFactor), codebookW: cbW, sq: sq)
+            assigned = LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: nil, negMask: nil, signFactors: nil)
         }
-        let cbW = spec.whitened?.primaryW[gVec] ?? matmul(codebook.asType(.float32), invFactor)
-        let sq = spec.whitened?.primarySq[gVec] ?? (cbW * cbW).sum(axis: -1).reshaped(1, cbW.dim(0))
-        let c0 = nearestWhitenedPrecomputed(xW: normW, codebookW: cbW, sq: sq)
-        return LayoutAssignment(primary: c0.reshaped(rows, 1), secondary: nil, negMask: nil, signFactors: nil)
+        return (
+            rawCodesFromAssignment(assigned, layout: spec.layout),
+            reconstructedUnit(assigned: assigned, codebook: codebook, layout: spec.layout, rows: rows, cols: weight.dim(1))
+        )
     }
 
     private static func resolveResidualWhitened(

@@ -3,11 +3,11 @@ import Foundation
 import MLX
 
 package enum VectorCodebookV2Dispatch {
-    package static let telemetryCategory = "macaq_vq_v2"
-    package static let qmvKernelName = "basalt_vq_v2_qmv"
-    package static let qmmKernelName = "basalt_vq_v2_qmm"
-    package static let gatherQmvKernelName = "basalt_vq_v2_gather_qmv"
-    package static let gatherQmmKernelName = "basalt_vq_v2_gather_qmm"
+    package static let telemetryCategory = MACaQVQV2DispatchPolicy.telemetryCategory
+    package static let qmvKernelName = MACaQVQV2DispatchPolicy.qmvKernelName
+    package static let qmmKernelName = MACaQVQV2DispatchPolicy.qmmKernelName
+    package static let gatherQmvKernelName = MACaQVQV2DispatchPolicy.gatherQmvKernelName
+    package static let gatherQmmKernelName = MACaQVQV2DispatchPolicy.gatherQmmKernelName
 
     @TaskLocal private static var scopedRegistry: NativeKernelStatusRegistry?
 
@@ -335,42 +335,29 @@ extension VectorCodebookV2Dispatch {
         ))
     }
 
-    private static func mulOverflows(_ a: Int, _ b: Int) -> Bool {
-        a < 0 || b < 0 || UInt64(a).multipliedReportingOverflow(by: UInt64(b)).overflow
-    }
-
-    private static func mul3Overflows(_ a: Int, _ b: Int, _ c: Int) -> Bool {
-        guard a >= 0, b >= 0, c >= 0 else { return true }
-        let (ab, ov1) = UInt64(a).multipliedReportingOverflow(by: UInt64(b))
-        return ov1 || ab.multipliedReportingOverflow(by: UInt64(c)).overflow
-    }
-
     private static func hasDenseOverflow(
         rows: Int, outputs: Int, columns: Int, words: Int, groups: Int
     ) -> Bool {
-        let uMax = Int(UInt32.max)
-        guard rows <= uMax, outputs <= uMax, columns <= uMax, words <= uMax, groups <= uMax else {
-            return true
-        }
-        return mulOverflows(rows, columns)
-            || mulOverflows(rows, outputs)
-            || mulOverflows(outputs, words)
-            || mulOverflows(outputs, groups)
+        let req = MACaQVQV2DispatchRequest(
+            layout: .singleU8, rowsM: rows, outDimN: outputs, inDimK: columns
+        )
+        return MACaQVQV2DispatchPolicy.evaluateOffsets(
+            request: req, wordsPerRow: words, groups: groups
+        ).overflows64Bit
     }
 
     private static func hasGatherOverflow(
         geo: GatherGeometry, experts: Int, words: Int, groups: Int, cbStride: Int
     ) -> Bool {
-        let uMax = Int(UInt32.max)
-        guard geo.batch <= uMax, geo.rows <= uMax, geo.outputs <= uMax,
-              experts <= uMax, geo.inputs <= uMax, words <= uMax, groups <= uMax else {
-            return true
-        }
-        return mul3Overflows(geo.batch, geo.rows, geo.inputs)
-            || mul3Overflows(geo.batch, geo.rows, geo.outputs)
-            || mul3Overflows(experts, geo.outputs, words)
-            || mul3Overflows(experts, geo.outputs, groups)
-            || mulOverflows(experts, cbStride)
+        let ctx = MACaQVQV2ExecutionContext(
+            workload: .gather(experts: experts, batch: geo.batch)
+        )
+        let req = MACaQVQV2DispatchRequest(
+            layout: .singleU8, rowsM: geo.rows, outDimN: geo.outputs, inDimK: geo.inputs, context: ctx
+        )
+        return MACaQVQV2DispatchPolicy.evaluateOffsets(
+            request: req, wordsPerRow: words, groups: groups, cbStride: cbStride
+        ).overflows64Bit
     }
 }
 
@@ -389,7 +376,7 @@ extension VectorCodebookV2Dispatch {
             contiguous(x), contiguous(weights.codes), contiguous(weights.scales),
             contiguous(weights.codebook), meta,
         ]
-        if plan.rows <= 7 {
+        if plan.rows <= MACaQVQV2DispatchPolicy.qmvMaxRows {
             recordHit(qmvKernelName)
             return VectorCodebookV2MetalKernels.qmv(
                 inputs,
@@ -433,7 +420,7 @@ extension VectorCodebookV2Dispatch {
             contiguous(x), contiguous(weights.codes), contiguous(weights.scales),
             contiguous(weights.codebook), idxFlat, meta,
         ]
-        if plan.rows <= 7 {
+        if plan.rows <= MACaQVQV2DispatchPolicy.qmvMaxRows {
             recordHit(gatherQmvKernelName)
             return VectorCodebookV2MetalKernels.gatherQmv(
                 inputs,
@@ -496,7 +483,10 @@ extension VectorCodebookV2Dispatch {
     ) -> MLXArray {
         if !training, let reason {
             let rows = weights.columns > 0 ? (x.size / weights.columns) : 0
-            recordFallback(rows <= 7 ? qmvKernelName : qmmKernelName, reason: reason)
+            recordFallback(
+                rows <= MACaQVQV2DispatchPolicy.qmvMaxRows ? qmvKernelName : qmmKernelName,
+                reason: reason
+            )
         }
         let inexact = x.dtype.isFloatingPoint || x.dtype.isComplex
         let cType: DType = inexact ? x.dtype : .float32
@@ -519,7 +509,10 @@ extension VectorCodebookV2Dispatch {
     ) -> MLXArray {
         let rows = xExpanded.dim(-2)
         if !training, let reason {
-            recordFallback(rows <= 7 ? gatherQmvKernelName : gatherQmmKernelName, reason: reason)
+            recordFallback(
+                rows <= MACaQVQV2DispatchPolicy.qmvMaxRows ? gatherQmvKernelName : gatherQmmKernelName,
+                reason: reason
+            )
         }
         let batchShape = rhsIndices.shape
         let batch = rhsIndices.size
