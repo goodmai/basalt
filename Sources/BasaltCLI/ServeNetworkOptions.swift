@@ -153,13 +153,22 @@ struct NetworkSettings: Sendable, Equatable {
         let virtualKeys = try Self.virtualKeys(in: file)
         return NetworkSettings(
             port: port,
-            host: try flags.host ?? file.value("host", as: String.self) ?? "127.0.0.1",
+            host: try validHost(flags.host ?? file.value("host", as: String.self) ?? "127.0.0.1"),
             apiKey: try nonBlank(flags.apiKey) ?? file.value("api_key", as: String.self),
             rateLimit: rateLimit,
             rateBurst: rateBurst,
             allowedOrigins: allowedOrigins,
             virtualKeys: virtualKeys
         )
+    }
+
+    static func validHost(_ host: String) throws -> String {
+        let value = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let forbidden = CharacterSet(charactersIn: "/@?#=\\").union(.whitespacesAndNewlines).union(.controlCharacters)
+        guard !value.isEmpty, (value.removingPercentEncoding ?? value).rangeOfCharacter(from: forbidden) == nil else {
+            throw ValidationError("Expected a hostname or IP address without credentials, paths or query parameters.")
+        }
+        return value
     }
 
     static func validPort(_ port: Int, key: String) throws -> Int {
@@ -183,7 +192,7 @@ struct NetworkSettings: Sendable, Equatable {
     static func allowedOrigins(_ cli: [String], in file: ConfigSection) throws -> [String] {
         let origins = try cli + (file.value("allowed_origins", as: [String].self) ?? [])
         for origin in origins where RequestGuardMiddleware.parseOrigin(origin) == nil {
-            throw ValidationError("allowed origin must be scheme://host[:port]: http or https, no path, no trailing slash, no wildcard; got \(origin)")
+            throw ValidationError("Expected an HTTP or HTTPS origin with a host and optional port, without credentials, paths or wildcards.")
         }
         return origins
     }

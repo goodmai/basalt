@@ -55,12 +55,16 @@ struct LaunchCommand: AsyncParsableCommand {
         }
     }
 
+    func serverHost(in env: BasaltEnvironment) throws -> String {
+        try NetworkSettings.validHost(host ?? env.string(.launchHost) ?? "127.0.0.1")
+    }
+
     mutating func run() async throws {
         guard let target = CodingAgentTarget(rawValue: agent.lowercased()) else {
             throw ExitCode.failure
         }
         let env = BasaltEnvironment.live
-        let resolvedHost = host ?? env.string(.launchHost) ?? "127.0.0.1"
+        let resolvedHost = try serverHost(in: env)
         let resolvedPort = port ?? env.optionalInt(.launchPort, in: 1 ... 65_535) ?? (tls ? 8443 : 8080)
         let resolvedKey = apiKey ?? env.apiKey ?? "local"
         let cachedModels = ModelCache.localModels().map(\.id)

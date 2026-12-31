@@ -5,6 +5,38 @@ import BasaltCore
 
 @Suite("Server credential handoff (#1858)")
 struct ServeAccessDiagnosticsTests {
+    @Test("Host validation preserves local, wildcard and IPv6 addresses", arguments: [
+        "localhost", "0.0.0.0", "127.0.0.1", "::", "::1", "[::1]", "fe80::1%en0", "basalt.local"
+    ])
+    func acceptedHost(_ host: String) throws {
+        #expect(try NetworkSettings.validHost(" \(host) ") == host)
+    }
+
+    @Test("Host and origin diagnostics never echo URL credentials")
+    func credentialInEndpoint() throws {
+        let marker = UUID().uuidString
+        let launch = try LaunchCommand.parse(["claude"])
+        for value in ["https://user:\(marker)@example.org", "user:\(marker)@localhost", "localhost?key=\(marker)", "localhost%3Fkey%3D\(marker)"] {
+            let file = ConfigSection(values: ["host": value])
+            let explicit = try LaunchCommand.parse(["claude", "--host", value])
+            let env = BasaltEnvironment(["BASALT_LAUNCH_HOST": value])
+            #expect(throws: (any Error).self) { try explicit.serverHost(in: BasaltEnvironment([:])) }
+            #expect(throws: (any Error).self) { try launch.serverHost(in: env) }
+            do {
+                _ = try NetworkSettings.resolve(.init(), file: file)
+                Issue.record("Accepted a malformed host")
+            } catch {
+                #expect(!String(describing: error).contains(marker))
+            }
+        }
+        do {
+            _ = try NetworkSettings.allowedOrigins(["https://user:\(marker)@example.org"], in: ConfigSection(values: [:]))
+            Issue.record("Accepted an origin with credentials")
+        } catch {
+            #expect(!String(describing: error).contains(marker))
+        }
+    }
+
     @Test("The launcher consumes its credential and preview flags on either side of the target", arguments: [false, true])
     func launchOptionOrder(targetFirst: Bool) throws {
         let marker = UUID().uuidString
