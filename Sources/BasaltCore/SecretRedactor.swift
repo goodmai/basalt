@@ -3,10 +3,15 @@ import Foundation
 public enum SecretRedactor {
     typealias Pattern = (label: String, regex: NSRegularExpression)
 
+    private static let credentialName =
+        #"(?:\w+_)?(?:api[-_]?key|x-api-key|client[-_]?secret|password|"#
+        + #"(?:access|refresh|id|auth|oauth|session|subscription|hf|api|hub|bearer|github|gitlab|gitea|playstrategy)[-_]?token|"#
+        + #"session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:__Secure-)?(?:next-auth|authjs)\.session-token(?:\.\d+)?)"#
+
     static let patterns = compile([
-        ("auth_field", #"(?i)("(?:api[-_]?key|x-api-key|(?:access|refresh|id|auth|oauth|session|subscription)[-_]?token|session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:set-)?cookie|(?:proxy-)?authorization)"\s*:\s*")(?:[^"\\]|\\.)++"#),
+        ("auth_field", #"(?i)("(?:\#(credentialName)|(?:set-)?cookie|(?:proxy-)?authorization)"\s*:\s*")(?:[^"\\]|\\.)++"#),
         ("cookie", #"(?i)\b(?:set-)?cookie\h*[:=][^\r\n]+"#),
-        ("auth_parameter", #"(?i)\b(?:\w+_)?(?:api[-_]?key|x-api-key|(?:access|refresh|id|auth|oauth|session|subscription|hf|api|hub)[-_]?token|session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:next-auth|authjs)\.session-token(?:\.\d+)?)\h*[:=]\h*[^&;\s,]+"#),
+        ("auth_parameter", #"(?i)\b\#(credentialName)\h*[:=]\h*[^&;\s,]+"#),
         ("basic_auth", #"(?i)\bauthorization\h*:\h*basic\h+[A-Za-z0-9+/=]+"#),
         ("basalt_key", #"\bbasalt_[0-9a-fA-F]{64}\b"#),
         ("huggingface_token", #"\bhf_[A-Za-z0-9]{20,}\b"#),
