@@ -121,7 +121,7 @@ extension ServeCommand {
         do {
             _ = try ComposeRecord.write(name: name, port: port, file: file)
         } catch {
-            fputs("[compose] could not write the run record for \(name): \(error.localizedDescription)\n", stderr)
+            ComposeCommand.log("Could not write the run record for \(name) (\(type(of: error)))")
         }
     }
 

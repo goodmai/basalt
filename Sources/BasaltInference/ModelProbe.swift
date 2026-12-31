@@ -485,6 +485,7 @@ extension MLXInferenceEngine {
     private static let nonTextProbeTypeIDs: Set<ObjectIdentifier> = [
         ObjectIdentifier(ParakeetModel.self),
         ObjectIdentifier(CohereAsrV2Model.self),
+        ObjectIdentifier(Qwen3ASRModel.self),
         ObjectIdentifier(WhisperModel.self),
         ObjectIdentifier(NemotronTranscribeModel.self),
         ObjectIdentifier(UniversalBrainBaseModel.self),
@@ -504,6 +505,7 @@ extension MLXInferenceEngine {
         ObjectIdentifier(DINOv2ViTModel.self),
         ObjectIdentifier(DINOv3ViTModel.self),
         ObjectIdentifier(ModernBERTModel.self),
+        ObjectIdentifier(QwenAudioJevModel.self),
     ]
 
     static func skipsTeacherForcedProbe(_ model: any LanguageModel) -> Bool {

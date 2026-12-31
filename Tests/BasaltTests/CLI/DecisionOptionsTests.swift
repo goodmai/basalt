@@ -30,6 +30,18 @@ struct DecisionOptionsTests {
         #expect(read(flags) == "cloud:~typesafe/jev-latest self 0.75")
     }
 
+    @Test("Decision model validation gives escalation guidance without echoing the supplied model")
+    func decisionValidationPrivacy() throws {
+        let marker = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let thrown = #expect(throws: (any Error).self) {
+            _ = try ServeCommand.parse(["--decision-model", "cloud:session_key=\(marker)"])
+        }
+        let failure = try #require(thrown)
+        let message = ServeCommand.message(for: failure)
+        #expect(message.contains("--decision-escalate"))
+        #expect(!message.contains(marker))
+    }
+
     @Test("Without the key a cloud decision model refuses to start; with it, serve builds a cascade whose local stage is gated")
     func servedCascade() throws {
         let command = try ServeCommand.parse(["--decision-model", "cloud:~typesafe/jev-latest", "--decision-escalate", "self"])

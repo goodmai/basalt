@@ -210,8 +210,19 @@ rules:
   - id: swift-http-diagnostics
     languages: [generic]
     severity: ERROR
-    message: Keep HTTP diagnostics to status and context. Omit raw endpoints and response bodies.
+    message: Keep HTTP diagnostics to status and context. Redact model IDs and omit raw errors, endpoints and response bodies.
     pattern-either:
+      - pattern-regex: >-
+          (?ix)\b(?:fputs\s*\(\s*"\[(?:serve|chat|compose)\]|throw\s+ValidationError\s*\(\s*"--decision-model\b)
+          [^;\r\n]{0,150}?\\\(\s*(?:msg|message|cloudModel|name|error\.localizedDescription|\$0)\s*\)
+      - pattern-regex: >-
+          (?ix)\b(?:throw\s+ValidationError|log|print|fputs|debugPrint|NSLog|logger\.\w+)\s*\(
+          [^;\r\n]{0,100}?\b(?:cloud|openrouter|routing\s+outcome|routingoutcomebias|costtracker|save\s+usage|connection\s+failed|failed\s+to\s+fetch\s+models|router_params)\b
+          [^;\r\n]{0,160}?\\\(\s*(?:raw|error(?:\.localizedDescription)?|(?:url|params|configURL\(\))\.path|(?:\w+\.)?baseURL\.absoluteString)\s*\)
+      - pattern-regex: >-
+          (?ix)\b(?:fputs|print|debugPrint|NSLog|logger\.\w+)\s*\(
+          [^;\r\n]{0,80}?(?:\[(?:Models|REST)\]|decode\s+error:)[^;\r\n]{0,120}?
+          \\\(\s*(?:dto\.model|hfId|loadedId|message|error(?:\.localizedDescription)?)\s*\)
       - pattern-regex: >-
           (?ix)\b(?:throw\s+|(?:print|debugPrint|NSLog|log|fputs|printError|logger\.\w+)\s*\()
           [^;\r\n]{0,240}?\\\(\s*(?:rawBase|endpoint|request\.url\?\.absoluteString|(?:request\.url\?\.absoluteString\s*\?\?\s*)?endpoint\.absoluteString)\s*\)

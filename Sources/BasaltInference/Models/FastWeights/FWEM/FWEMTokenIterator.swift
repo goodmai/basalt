@@ -197,6 +197,11 @@ extension MLXInferenceEngine {
                 input: input, model: context.model, runtime: fwem, parameters: launchParams, components: options.components)
             return start.uncached(iterator, layers: iterator.cache)
         }
+        if let marlin = try launchMarlinLoopedIfNeeded(
+            start: start, input: input, options: options, context: context, launchParams: launchParams
+        ) {
+            return marlin
+        }
         guard !carriesMoreThanTokens(input), options.batch == nil, !options.mtp, options.ringShards == nil else {
             return nil
         }

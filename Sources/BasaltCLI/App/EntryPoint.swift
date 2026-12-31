@@ -114,6 +114,8 @@ public struct BasaltCLI: AsyncParsableCommand {
             MediaAdapterCommand.self,
             CaleCartridgesCommand.self,
             CaleSurgeryCommand.self,
+            QwenAudioCommand.self,
+            OpenFrontierCommand.self,
             ChangelogCommand.self,
             UpdateCommand.self,
         ],

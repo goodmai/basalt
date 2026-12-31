@@ -108,6 +108,11 @@ extension MLXInferenceEngine {
     func checkGenerationSelection(_ request: borrowing GenerationRequest) throws(BasaltError) {
         try checkAdapter(request.adapter)
         try request.requiredCaleFence?.validate(current: modelFacts.caleCartridgeFence)
+        if let marlin = request.marlinMemory {
+            _ = try marlin.validated()
+            try configuration.marlinExecutionModeState(requestSpeculativeLookup: request.speculativeLookup)
+                .validate(marlin: marlin)
+        }
     }
 
     func finishCaleRollback(_ state: CaleSwapState) {

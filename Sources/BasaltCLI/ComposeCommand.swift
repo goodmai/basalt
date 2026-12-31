@@ -165,7 +165,7 @@ struct ComposeCommand: AsyncParsableCommand {
     }
 
     static func log(_ message: String) {
-        fputs("[compose] \(message)\n", stderr)
+        fputs("[compose] \(SecretRedactor.redact(message))\n", stderr)
     }
 
     static let sizes = ComposeSpec.Sizes(

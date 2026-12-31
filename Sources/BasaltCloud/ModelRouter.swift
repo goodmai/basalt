@@ -121,7 +121,7 @@ public actor ModelRouter: Sendable {
         do {
             try cost.outcomeBias.save(to: url)
         } catch {
-            log("Saving the routing outcome bias to \(url.path) failed: \(error)")
+            log("Saving the routing outcome bias failed (\(type(of: error)))")
         }
     }
 
@@ -193,7 +193,7 @@ public actor ModelRouter: Sendable {
                     throw error
                 }
                 lastError = error
-                log("Cloud model \(model) failed, trying the next in the chain: \(error)")
+                log("Cloud model \(SecretRedactor.redact(model)) failed (\(type(of: error)))")
             }
         }
         if let fallback = localFallback ?? localFallbackModel {
@@ -220,7 +220,7 @@ extension ModelRouter {
         guard let fallback = override ?? localFallbackModel else {
             throw .invalidRequestStructure(details: "Cloud budget exhausted and no local fallback model is configured")
         }
-        log("Cloud budget exhausted, serving locally with \(fallback)")
+        log("Cloud budget exhausted, serving locally with \(SecretRedactor.redact(fallback))")
         return fallback
     }
 
@@ -237,7 +237,7 @@ extension ModelRouter {
         do {
             try await costTracker.recordUsage(model: model, cost: cost, scopes: context.budgetScopes)
         } catch {
-            log("Recording cloud cost for \(model) failed: \(error)")
+            log("Recording cloud cost for \(SecretRedactor.redact(model)) failed (\(type(of: error)))")
         }
     }
 

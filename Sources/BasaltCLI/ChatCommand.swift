@@ -45,6 +45,8 @@ struct ChatCommand: AsyncParsableCommand {
 
     @OptionGroup var speculative: SpeculativeOptions
 
+    @OptionGroup var marlin: MarlinLoopedOptions
+
     @Flag(name: .long, help: "Display release notes and exit")
     var changelog: Bool = false
 
@@ -66,6 +68,7 @@ struct ChatCommand: AsyncParsableCommand {
     func validate() throws {
         try KVCacheOptions.validateRopeYarn(ropeYarn)
         try speculative.validate()
+        try marlin.validate(modeState: marlinModeState)
         try promptCacheDisk.validate(sessionLog: sessionLog)
         if latentReasoning {
             _ = try LatentReasoningConfig(
@@ -138,6 +141,7 @@ struct ChatCommand: AsyncParsableCommand {
         configuration.ropeYarn = ropeYarn
         controlTokens.configure(&configuration)
         speculative.configure(&configuration)
+        try marlin.configure(&configuration)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store())
         let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: Self.orchestratorMaxTokens(for: maxTokens), sessionLog: writer)
 
@@ -239,12 +243,20 @@ struct ChatCommand: AsyncParsableCommand {
     }
 
     private func log(_ msg: String) {
-        fputs("[chat] \(msg)\n", stderr)
+        fputs("[chat] \(SecretRedactor.redact(msg))\n", stderr)
     }
 }
 
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 extension ChatCommand {
+    var marlinModeState: MarlinExecutionModeState {
+        let alwaysSpec = speculative.speculative == .always && !speculative.noSpeculative
+        var state = MarlinExecutionModeState()
+        state.explicitMTP = speculative.mtp || speculative.mtpModel != nil || (alwaysSpec && !speculative.noMtp)
+        state.explicitSpeculativeLookup = speculative.speculativeLookup || (alwaysSpec && !speculative.noSpeculativeLookup)
+        return state
+    }
+
     func startingSession() throws -> (session: String, history: [ChatMessageInput]) {
         let sessionId = "chat-" + ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime])
             .replacingOccurrences(of: ":", with: "")

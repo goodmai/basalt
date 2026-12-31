@@ -44,6 +44,29 @@ struct ServeOptionsTests {
         #expect(NetworkSettings.nonBlank("k") == "k")
     }
 
+    @Test("Cloud fallback diagnostics omit credentials on both single and tiered routes")
+    func fallbackPrivacy() throws {
+        let marker = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let raw = "https://user:\(marker)@example.org:8443/\(marker)?signed=\(marker)#\(marker)"
+        let endpoint = try ServeCommand.CloudFallbackSettings.endpoint(raw)
+        var settings = ServeCommand.CloudFallbackSettings(
+            model: "acme/model", baseURL: endpoint, apiKey: marker, localContextLimit: nil)
+        #expect(settings.diagnosticSummary.contains("acme/model"))
+        #expect(settings.diagnosticSummary.contains("https://example.org:8443"))
+        #expect(!settings.diagnosticSummary.contains(marker))
+        settings.tiers = [
+            .init(baseURL: endpoint, model: "hf_" + marker, apiKey: marker),
+            .init(baseURL: endpoint, model: "local/model", apiKey: marker, free: true),
+        ]
+        #expect(settings.diagnosticSummary.contains("local/model"))
+        #expect(settings.diagnosticSummary.contains("(free)"))
+        #expect(!settings.diagnosticSummary.contains(marker))
+        #expect(settings.tiers.first?.baseURL == endpoint)
+        #expect(settings.tiers.first?.apiKey == marker)
+        let failure = try #require(message { _ = try ServeCommand.CloudFallbackSettings.endpoint("ftp://host/\(marker)") })
+        #expect(!failure.contains(marker))
+    }
+
     @Test("Cloud base URL must be http(s) with a host", arguments: ["ftp://h/v1", "http:///v1", "not a url"])
     func badBaseURL(_ raw: String) {
         #expect(throws: ValidationError.self) { try ServeCommand.CloudFallbackSettings.endpoint(raw) }

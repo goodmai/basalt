@@ -429,6 +429,12 @@ extension MLXInferenceEngine {
         if let req = request.loopRequest {
             settings.loopCacheTag = configuration.loopCacheTag(for: req)
         }
+        if let marlin = request.marlinMemory {
+            var effective = configuration
+            effective.marlinMemory = marlin
+            settings.usesMarlinLoopedMemory = marlin.isActive
+            settings.autoSpeculative = effective.allowsAutoSpeculative
+        }
         return settings
     }
 
@@ -458,6 +464,7 @@ extension MLXInferenceEngine {
             ropeLabel: modelFacts.ropeStatus.ropeLabel,
             usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty,
             usesLastKVRetention: configuration.lastKVRetention.isEnabled,
+            usesMarlinLoopedMemory: configuration.marlinMemory?.isActive == true,
             lookupChain: configuration.lookupChain,
             loopCacheTag: configuration.loopCacheTag)
     }

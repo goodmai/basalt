@@ -76,6 +76,7 @@ extension ServeCommand {
             throw ValidationError("--cache-blend-ratio must be between 0 and 1, got \(promptCache.cacheBlendRatio)")
         }
         try kvCache.validateCombination()
+        try marlin.validate(modeState: marlinModeState)
         try validateLastKVRetention(kvCache.lastKVRetention)
         try validateKVSharedRow()
         try validatePagedKV()
@@ -85,6 +86,21 @@ extension ServeCommand {
         guard promptCacheDisk.megabytes == 0 || promptCache.promptCacheMB != 0 else {
             throw ValidationError("--prompt-cache-disk-mb persists the in-memory prompt cache, which --prompt-cache-mb 0 turns off")
         }
+    }
+
+    private var marlinModeState: MarlinExecutionModeState {
+        let alwaysSpec = speculative.speculative == .always && !speculative.noSpeculative
+        var state = MarlinExecutionModeState()
+        state.fwemEnabled = experimental.fwem.adapterPath != nil
+        state.explicitMTP = speculative.mtp || speculative.mtpModel != nil || (alwaysSpec && !speculative.noMtp)
+        state.explicitDFlash = experimental.dflash || experimental.dflashPack != nil
+        state.explicitBatchSlots = maxConcurrent >= 2 ? batchSlots : 1
+        state.explicitSpeculativeLookup = speculative.speculativeLookup || (alwaysSpec && !speculative.noSpeculativeLookup)
+        state.dllmEnabled = experimental.dllm
+        state.ringShards = experimental.ringAttention
+        state.pagedKVEnabled = experimental.pagedKV
+        state.lastKVRetentionEnabled = kvCache.lastKVRetention.budget != nil
+        return state
     }
 
     var targetModel: String { model ?? target ?? modelPath ?? Self.defaultModel }
@@ -150,6 +166,7 @@ extension ServeCommand {
         try experimental.fwem.configure(&configuration)
         try validateLastKVRetention(kvCache.lastKVRetention)
         configuration.lastKVRetention = try kvCache.lastKVRetention.makeRuntimeOptions()
+        try marlin.configure(&configuration)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
         if let ringBackend = experimental.ringBackend {
             engine.configureRingBackend(ringBackend)

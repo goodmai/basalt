@@ -42,7 +42,7 @@ struct DecisionOptions: ParsableArguments {
         }
         guard !cloudModel.trimmingCharacters(in: .whitespaces).isEmpty else { throw ValidationError("--decision-model cloud: needs a model, such as cloud:~typesafe/jev-latest") }
         guard let escalate, !escalate.hasPrefix(Self.cloudPrefix) else {
-            throw ValidationError("--decision-model cloud:\(cloudModel) needs --decision-escalate <self|repo|dir>: a local decision model for unsure questions and failed cloud calls")
+            throw ValidationError("--decision-model cloud:<model> needs --decision-escalate <self|repo|dir>: a local decision model for unsure questions and failed cloud calls")
         }
     }
 }

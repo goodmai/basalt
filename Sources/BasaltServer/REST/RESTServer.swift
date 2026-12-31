@@ -196,7 +196,7 @@ package struct RESTServer: Sendable {
     }
 
     private func log(_ message: String) {
-        fputs("[REST] \(message)\n", stderr)
+        fputs("[REST] \(SecretRedactor.redact(message))\n", stderr)
     }
 }
 

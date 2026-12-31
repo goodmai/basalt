@@ -102,6 +102,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var thinking: ThinkingOptions
 
+    @OptionGroup var marlin: MarlinLoopedOptions
+
     @OptionGroup var controlTokens: ControlTokenOptions
 
     @OptionGroup var reasoningMonitor: ReasoningMonitorOptions

@@ -114,6 +114,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var logitBias: ValidatedLogitBias? = nil
     public var deterministic: Bool? = nil
     public var loopRequest: LoopedRequestConfig? = nil
+    public var marlinMemory: MarlinLoopedMemoryConfig? = nil
 
     public var templateContext: [String: any Sendable] {
         var context = ocrMode?.templateContext ?? [:]
@@ -132,7 +133,7 @@ public struct GenerationRequest: Codable, Sendable {
         case stopStrings = "stop"
         case logitBias = "logit_bias"
         case deterministic
-        case loopRequest = "loop_request"
+        case loopRequest = "loop_request", marlinMemory = "marlin_memory"
     }
 
     public init(
@@ -258,6 +259,7 @@ public struct GenerationRequest: Codable, Sendable {
         }
         try ImageTokenBudget.check(imageTokenBudget)
         if let latentReasoning { _ = try latentReasoning.validated() }
+        if let marlinMemory { _ = try marlinMemory.validated() }
         if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {
             throw .invalidRequestStructure(details:
                 "max_tokens \(maxT) cannot hold the thinking_budget transition (\(Self.thinkingTransitionHeadroom) tokens) and an answer reserve of min(512, max_tokens/4)")

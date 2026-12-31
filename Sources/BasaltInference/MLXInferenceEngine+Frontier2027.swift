@@ -21,6 +21,8 @@ extension MLXInferenceEngine {
         for type in GatedDeltaNetStandaloneModel.modelTypes {
             await llmRegistry.registerModelType(type) { try GatedDeltaNetStandaloneModel(configurationData: $0) }
         }
+        for type in Dory2Model.modelTypes { await llmRegistry.registerModelType(type) { try Dory2Model(configurationData: $0) } }
+        await Qwen3ASRModel.registerAliases()
     }
 
     public static func detectFrontier2027ModelType(
@@ -44,6 +46,7 @@ extension MLXInferenceEngine {
         if modelType == GatedDeltaNetStandaloneModel.modelType || architectures.contains("gateddeltanetforcausallm") {
             return GatedDeltaNetStandaloneModel.modelType
         }
+        if modelType == Dory2Model.modelType || architectures.contains("dory2forcausallm") { return Dory2Model.modelType }
         if modelType.isEmpty && architectures.isEmpty && HNetDetectionCore.detectDirectory(at: directory) {
             return "hnet"
         }
