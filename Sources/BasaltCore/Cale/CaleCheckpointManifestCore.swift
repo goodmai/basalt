@@ -304,6 +304,12 @@ extension CaleCheckpointManifestCore {
 }
 
 extension CaleCheckpointManifestCore {
+    static func validatePackedPLE(_ manifest: CaleCheckpointManifest, under root: URL) throws(CaleManifestError) {
+        var issues = [CaleManifestValidationIssue]()
+        validatePLE(manifest, scope: PathScope(root: root, requireExisting: true), issues: &issues)
+        if !issues.isEmpty { throw .validationFailed(issues) }
+    }
+
     private static func validatePLE(_ manifest: CaleCheckpointManifest, scope: PathScope, issues: inout [CaleManifestValidationIssue]) {
         if manifest.format == .coldStandaloneRCMBF16v2 { emit(manifest.pleEnabled || manifest.pleStore != nil, .pleForbidden, "ple_enabled", "rcm_bf16_v2 requires PLE=OFF", &issues); return }
         guard let ple = manifest.pleStore else { return }

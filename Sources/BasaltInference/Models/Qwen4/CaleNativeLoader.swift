@@ -19,7 +19,7 @@ public enum CaleNativeLoader: Sendable {
         return (name, data)
     }
 
-    public static func inspectLayout(at directory: URL) throws(BasaltError) -> CaleLoadedLayout {
+    static func inspectSingleLayout(at directory: URL) throws(BasaltError) -> CaleLoadedLayout {
         let rootCan = try canonicalRoot(directory), rootURL = URL(fileURLWithPath: rootCan, isDirectory: true)
         let name = try discoverManifestFilename(in: try listDirectoryEntries(at: rootCan), path: rootCan)
         let (manifestData, manifestURL) = try readContainedBytes(relativePath: name, rootCanonical: rootCan, maxBytes: CaleCheckpointManifestCore.maxManifestBytes)
@@ -84,34 +84,34 @@ public enum CaleNativeLoader: Sendable {
     }
 }
 
-private extension CaleNativeLoader {
-    struct FileStamp: Equatable, Sendable {
+extension CaleNativeLoader {
+    private struct FileStamp: Equatable, Sendable {
         let dev: dev_t, ino: ino_t, size: Int64, mtimeSec: Int, mtimeNsec: Int
         init(_ st: Darwin.stat) { (dev, ino, size, mtimeSec, mtimeNsec) = (st.st_dev, st.st_ino, st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec) }
     }
-    struct VerifiedShard { let url: URL; let rawCore: CaleRawCoreLayout?; let stamp: FileStamp }
+    private struct VerifiedShard { let url: URL; let rawCore: CaleRawCoreLayout?; let stamp: FileStamp }
 
     static func invalid(_ path: String, _ reason: String) -> BasaltError { .modelConfigurationInvalid(path: path, reason: reason) }
-    static func corrupt(_ path: String, _ reason: String) -> BasaltError { .weightsCorrupted(path: path, reason: reason) }
-    static func rootPrefix(_ rootCanonical: String) -> String { rootCanonical.hasSuffix("/") ? rootCanonical : rootCanonical + "/" }
+    private static func corrupt(_ path: String, _ reason: String) -> BasaltError { .weightsCorrupted(path: path, reason: reason) }
+    private static func rootPrefix(_ rootCanonical: String) -> String { rootCanonical.hasSuffix("/") ? rootCanonical : rootCanonical + "/" }
 
     static func canonicalRoot(_ directory: URL) throws(BasaltError) -> String {
         guard directory.isFileURL, PosixIO.isDirectoryNoFollow(path: directory.path),
               let canonical = PosixIO.realpath(directory.path), PosixIO.isDirectory(path: canonical) else { throw invalid(directory.path, "cale checkpoint root missing or not a real directory") }
         return canonical
     }
-    static func listDirectoryEntries(at rootCanonical: String) throws(BasaltError) -> [String] {
+    private static func listDirectoryEntries(at rootCanonical: String) throws(BasaltError) -> [String] {
         do { return try FileManager.default.contentsOfDirectory(atPath: rootCanonical).sorted() }
         catch { throw invalid(rootCanonical, "failed to list directory: \(error.localizedDescription)") }
     }
-    static func discoverManifestFilename(in entries: [String], path: String) throws(BasaltError) -> String {
+    private static func discoverManifestFilename(in entries: [String], path: String) throws(BasaltError) -> String {
         if entries.contains("core_meta.json") { return "core_meta.json" }
         if entries.contains("cartridge_meta.json") { return "cartridge_meta.json" }
         let manifests = entries.filter { $0.hasSuffix(".manifest.json") }
         guard manifests.count == 1, let single = manifests.first else { throw invalid(path, "expected one Cale manifest file") }
         return single
     }
-    static func openContainedDescriptor(relativePath: String, rootCanonical: String) throws(BasaltError) -> PosixFileDescriptor {
+    private static func openContainedDescriptor(relativePath: String, rootCanonical: String) throws(BasaltError) -> PosixFileDescriptor {
         guard CaleCheckpointManifestCore.isSafeRelativePath(relativePath) else { throw invalid(relativePath, "unsafe relative path escapes root") }
         let parts = relativePath.split(separator: "/").map(String.init)
         guard let leaf = parts.last else { throw invalid(relativePath, "empty relative path") }
@@ -128,7 +128,7 @@ private extension CaleNativeLoader {
         let data = try fd.readAll(maxBytes: maxBytes, path: relativePath); fd.close()
         return (data, URL(fileURLWithPath: rootPrefix(rootCanonical) + relativePath))
     }
-    static func readOptionalContainedBytes(relativePath: String, rootCanonical: String, maxBytes: Int) throws(BasaltError) -> (data: Data, url: URL)? {
+    private static func readOptionalContainedBytes(relativePath: String, rootCanonical: String, maxBytes: Int) throws(BasaltError) -> (data: Data, url: URL)? {
         var st = Darwin.stat()
         if Darwin.lstat(rootPrefix(rootCanonical) + relativePath, &st) != 0 {
             if errno == ENOENT { return nil }
@@ -137,7 +137,7 @@ private extension CaleNativeLoader {
         return try readContainedBytes(relativePath: relativePath, rootCanonical: rootCanonical, maxBytes: maxBytes)
     }
 
-    static func withPinnedSafetensors(relativePath: String, rootCanonical: String, load: Bool, manifest: CaleCheckpointManifest? = nil, standalone: CaleLoadedLayout? = nil) throws(BasaltError) -> (info: VerifiedShard, arrays: [String: MLXArray]) {
+    private static func withPinnedSafetensors(relativePath: String, rootCanonical: String, load: Bool, manifest: CaleCheckpointManifest? = nil, standalone: CaleLoadedLayout? = nil) throws(BasaltError) -> (info: VerifiedShard, arrays: [String: MLXArray]) {
         let fd = try openContainedDescriptor(relativePath: relativePath, rootCanonical: rootCanonical)
         let before = FileStamp(try fd.stat()), url = URL(fileURLWithPath: rootPrefix(rootCanonical) + relativePath)
         let handle = FileHandle(fileDescriptor: fd.rawValue, closeOnDealloc: false)
@@ -156,7 +156,7 @@ private extension CaleNativeLoader {
         return (VerifiedShard(url: url, rawCore: rawCore, stamp: before), loaded)
     }
 
-    static func loadPinnedSafetensors(url: URL, rootCanonical: String, layout: CaleLoadedLayout? = nil) throws(BasaltError) -> [String: MLXArray] {
+    private static func loadPinnedSafetensors(url: URL, rootCanonical: String, layout: CaleLoadedLayout? = nil) throws(BasaltError) -> [String: MLXArray] {
         let prefix = rootPrefix(rootCanonical)
         guard url.isFileURL, url.path.hasPrefix(prefix) else { throw invalid(url.path, "shard path escapes root") }
         let shard = try withPinnedSafetensors(relativePath: String(url.path.dropFirst(prefix.count)), rootCanonical: rootCanonical, load: true, manifest: layout?.manifest)
@@ -164,7 +164,7 @@ private extension CaleNativeLoader {
         return shard.arrays
     }
 
-    static func loadMergedWeightShards(layout: CaleLoadedLayout, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
+    private static func loadMergedWeightShards(layout: CaleLoadedLayout, rootCanonical: String) throws(BasaltError) -> [String: MLXArray] {
         var merged: [String: MLXArray] = [:]
         for shardURL in layout.weightFileURLs {
             for (key, tensor) in try loadPinnedSafetensors(url: shardURL, rootCanonical: rootCanonical, layout: layout) {
@@ -205,8 +205,8 @@ extension CaleNativeLoader {
     }
 }
 
-private extension CaleNativeLoader {
-    static func parseManifestAndPLE(manifestData: Data, pleData: Data?, rootURL: URL, rootCanonical: String) throws(BasaltError) -> (CaleCheckpointManifest, CalePLEStoreDescriptor?) {
+extension CaleNativeLoader {
+    private static func parseManifestAndPLE(manifestData: Data, pleData: Data?, rootURL: URL, rootCanonical: String) throws(BasaltError) -> (CaleCheckpointManifest, CalePLEStoreDescriptor?) {
         if pleData != nil, let obj = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
            let rawFmt = obj["format"] as? String, CaleFormatKind.resolve(rawFmt) == .coldStandaloneRCMBF16v2 {
             throw invalid(rootURL.path, "rcm_bf16_v2 requires PLE=OFF and forbids ple-store.json")
@@ -221,7 +221,7 @@ private extension CaleNativeLoader {
         }
     }
 
-    static func parseDescriptorPLEFallback(manifestData: Data, pleData: Data, rootURL: URL, rootCanonical: String) throws(BasaltError) -> (CaleCheckpointManifest, CalePLEStoreDescriptor?) {
+    private static func parseDescriptorPLEFallback(manifestData: Data, pleData: Data, rootURL: URL, rootCanonical: String) throws(BasaltError) -> (CaleCheckpointManifest, CalePLEStoreDescriptor?) {
         let descriptor = try CalePLEStoreDescriptor.decode(from: pleData, path: CalePLEStoreDescriptor.defaultFilename), prefix = rootPrefix(rootCanonical)
         for shardURL in try descriptor.resolveContainedShardURLs(in: rootURL) {
             guard shardURL.path.hasPrefix(prefix) else { throw invalid(shardURL.path, "PLE shard escapes root") }
@@ -236,7 +236,7 @@ private extension CaleNativeLoader {
         } catch { throw invalid(rootURL.path, error.localizedDescription) }
     }
 
-    static func validateManifestByteOffsets(manifest: CaleCheckpointManifest, shards: [VerifiedShard], path: String) throws(BasaltError) {
+    private static func validateManifestByteOffsets(manifest: CaleCheckpointManifest, shards: [VerifiedShard], path: String) throws(BasaltError) {
         if let expected = manifest.expectedFileByteSize, shards.count == 1, UInt64(shards[0].stamp.size) != expected {
             throw corrupt(shards[0].url.path, "file byte size \(shards[0].stamp.size) != expected \(expected)")
         }
@@ -248,7 +248,7 @@ private extension CaleNativeLoader {
         }
     }
 
-    static func resolveBackboneURL(format: CaleFormatKind, weightURLs: [URL], rootCanonical: String) throws(BasaltError) -> URL? {
+    private static func resolveBackboneURL(format: CaleFormatKind, weightURLs: [URL], rootCanonical: String) throws(BasaltError) -> URL? {
         if format == .coldStandaloneRCMBF16v2 { return weightURLs.first }
         var st = Darwin.stat()
         if Darwin.lstat(rootPrefix(rootCanonical) + "backbone.safetensors", &st) != 0 {
@@ -258,7 +258,7 @@ private extension CaleNativeLoader {
         return try withPinnedSafetensors(relativePath: "backbone.safetensors", rootCanonical: rootCanonical, load: false).info.url
     }
 
-    static func readOptionalConfiguration(rootCanonical: String) throws(BasaltError) -> Qwen4ExpConfiguration? {
+    private static func readOptionalConfiguration(rootCanonical: String) throws(BasaltError) -> Qwen4ExpConfiguration? {
         guard let (data, url) = try readOptionalContainedBytes(relativePath: "config.json", rootCanonical: rootCanonical, maxBytes: maxConfigBytes) else { return nil }
         do { return try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data).validated() }
         catch let error as BasaltError { throw error }
@@ -274,7 +274,7 @@ private extension CaleNativeLoader {
         return try CaleQwen4LayerSchedule(donorLayerCount: donorCount, survivingDonorIndices: surviving, layerKinds: kinds, pleEnabled: pleEnabled, survivingPLECompactIndices: pleIndices)
     }
 
-    static func resolveSurvivingLayers(topology: CaleModelTopology, config: Qwen4ExpConfiguration?) throws(BasaltError) -> (Int, [Int]) {
+    private static func resolveSurvivingLayers(topology: CaleModelTopology, config: Qwen4ExpConfiguration?) throws(BasaltError) -> (Int, [Int]) {
         if !topology.keptOrigLayers.isEmpty {
             let kept = topology.keptOrigLayers, drop = topology.dropLayers
             let donor = max((kept.last ?? 0) + 1, (drop.max() ?? -1) + 1, kept.count + drop.count, config?.base.numHiddenLayers ?? 0)
@@ -291,7 +291,7 @@ private extension CaleNativeLoader {
         return (count, Array(0 ..< count))
     }
 
-    static func resolveLayerKinds(topology: CaleModelTopology, config: Qwen4ExpConfiguration?, donorCount: Int, surviving: [Int]) throws(BasaltError) -> [CaleQwen4LayerKind] {
+    private static func resolveLayerKinds(topology: CaleModelTopology, config: Qwen4ExpConfiguration?, donorCount: Int, surviving: [Int]) throws(BasaltError) -> [CaleQwen4LayerKind] {
         let raw = !topology.layerTypes.isEmpty ? topology.layerTypes : (config?.base.layerTypes ?? [])
         if raw.isEmpty { return surviving.map { ($0 + 1).isMultiple(of: 4) ? .indexedAttention : .linearAttention } }
         var parsed: [CaleQwen4LayerKind] = []; parsed.reserveCapacity(raw.count)
@@ -301,7 +301,7 @@ private extension CaleNativeLoader {
         throw invalid("cale_schedule", "layer_types count \(parsed.count) mismatches schedule")
     }
 
-    static func resolvePLECompactIndices(pleEnabled: Bool, config: Qwen4ExpConfiguration?, pleDescriptor: CalePLEStoreDescriptor?, surviving: [Int]) throws(BasaltError) -> [Int] {
+    private static func resolvePLECompactIndices(pleEnabled: Bool, config: Qwen4ExpConfiguration?, pleDescriptor: CalePLEStoreDescriptor?, surviving: [Int]) throws(BasaltError) -> [Int] {
         guard pleEnabled else { return [] }
         if let layerID = pleDescriptor?.layerID {
             guard layerID >= 0, layerID < surviving.count else { throw invalid("ple-store.json", "PLE layer_id out of bounds") }

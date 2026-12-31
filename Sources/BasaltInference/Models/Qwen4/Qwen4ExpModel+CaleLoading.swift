@@ -10,20 +10,25 @@ enum CaleLoadScope: Sendable {
 }
 
 extension CaleNativeLoader {
-    static func cartridgeLayout(for verifiedFile: URL, under root: URL) throws(BasaltError) -> CaleLoadedLayout? {
+    static func cartridgeLayout(for verifiedFile: URL, under root: URL, entry: CaleCartridgeEntry? = nil) throws(BasaltError) -> CaleLoadedLayout? {
         let canonicalFile = verifiedFile.resolvingSymlinksInPath().standardizedFileURL
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let parent = canonicalFile.deletingLastPathComponent()
         for directory in parent.path == canonicalRoot.path ? [parent] : [parent, canonicalRoot] {
             guard isCaleCheckpointDirectory(directory) else { continue }
-            let layout = try inspectLayout(at: directory)
+            let layout = try inspectSingleLayout(at: directory)
             guard layout.weightFileURLs.contains(where: {
                 $0.resolvingSymlinksInPath().standardizedFileURL.path == canonicalFile.path
             }) else { continue }
-            guard layout.weightFileURLs.count == 1, !layout.manifest.layers.isEmpty else {
+            if let entry, entry.packedShards != nil {
+                try layout.verifyReadout(for: entry)
+            } else if layout.weightFileURLs.count != 1 {
+                throw invalid(verifiedFile.path, "cale: expert swaps require one file or a verified pack")
+            }
+            guard !layout.manifest.layers.isEmpty else {
                 throw .modelConfigurationInvalid(
                     path: verifiedFile.path,
-                    reason: "cale: a live expert swap requires a single verified cartridge file with expert layers"
+                    reason: "cale: a live expert swap requires expert layers"
                 )
             }
             return layout
@@ -241,6 +246,12 @@ public extension Qwen4ExpModel {
         configuration: Qwen4ExpConfiguration? = nil
     ) throws(BasaltError) -> (model: Qwen4ExpModel, payload: CaleLoadedPayload, summary: CaleAttachmentSummary) {
         let layout = try CaleNativeLoader.inspectLayout(at: directory)
+        return try loadCale(from: directory, configuration: configuration, verified: layout)
+    }
+
+    internal static func loadCale(
+        from directory: URL, configuration: Qwen4ExpConfiguration?, verified layout: CaleLoadedLayout
+    ) throws(BasaltError) -> (model: Qwen4ExpModel, payload: CaleLoadedPayload, summary: CaleAttachmentSummary) {
         let resolvedConfig = try resolveCaleConfiguration(explicit: configuration, directory: directory, layout: layout)
         let raw = layout.format == .coldStandaloneRCMBF16v2 && layout.manifest.layers.isEmpty
         let payload = raw
