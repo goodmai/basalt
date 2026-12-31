@@ -72,6 +72,12 @@ public final class AldersonModel: Module, LLMModel, KVCacheDimensionProvider {
         MLXArray.zeros([batch, configuration.stateHeads, configuration.stateHeadDim], dtype: dtype)
     }
 
+    public static let derivedOptionalBufferKeys: Set<String> = [
+        "encoder.cos_cache",
+        "encoder.sin_cache",
+        "encoder.inv_freq",
+    ]
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let expected = Dictionary(parameters().flattened(), uniquingKeysWith: { first, _ in first })
         var out: [String: MLXArray] = [:]
@@ -80,6 +86,46 @@ public final class AldersonModel: Module, LLMModel, KVCacheDimensionProvider {
             let key = Self.canonicalParameterKey(rawKey)
             guard expected[key] != nil else { continue }
             out[key] = value
+        }
+        return out
+    }
+
+    package func sanitizeChecked(
+        weights: [String: MLXArray],
+        path: String = "alderson"
+    ) throws(BasaltError) -> [String: MLXArray] {
+        let expected = Dictionary(parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        var out: [String: MLXArray] = [:]
+        var rawSourceByCanonical: [String: String] = [:]
+        out.reserveCapacity(expected.count)
+        for rawKey in weights.keys.sorted() {
+            guard let value = weights[rawKey] else { continue }
+            let key = Self.canonicalParameterKey(rawKey)
+            if let existing = rawSourceByCanonical[key] {
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "alderson canonical key collision for '\(key)' between '\(existing)' and '\(rawKey)'")
+            }
+            rawSourceByCanonical[key] = rawKey
+            guard let target = expected[key] else {
+                if Self.derivedOptionalBufferKeys.contains(key) { continue }
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "unexpected alderson tensor '\(rawKey)' (canonical '\(key)')")
+            }
+            guard target.shape == value.shape else {
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "alderson tensor '\(key)' shape \(value.shape) does not match expected \(target.shape)")
+            }
+            out[key] = value
+        }
+        let missing = expected.keys.filter { out[$0] == nil }.sorted()
+        guard missing.isEmpty else {
+            let preview = missing.prefix(8).joined(separator: ", ")
+            throw .weightsCorrupted(
+                path: path,
+                reason: "missing \(missing.count) required alderson tensor(s): \(preview)")
         }
         return out
     }

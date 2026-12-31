@@ -255,12 +255,14 @@ public extension AldersonConfiguration {
     func validated(path: String = "alderson") throws(BasaltError) -> AldersonConfiguration {
         try validateEncoderDims(path: path)
         try validateStateDims(path: path)
+        try validateEncoderExtents(path: path)
+        try validateStateExtents(path: path)
         return self
     }
 
     private func validateEncoderDims(path: String) throws(BasaltError) {
         let validShape = vocabSize > 0 && hiddenSize > 0 && intermediateSize > 0
-            && numAttentionHeads > 0 && headDim > 0
+            && Self.fitsMLX(numAttentionHeads, headDim)
             && hiddenSize == numAttentionHeads * headDim
             && headDim.isMultiple(of: 2)
         guard validShape else {
@@ -284,6 +286,44 @@ public extension AldersonConfiguration {
             && fuseHidden1 >= 1 && fuseHidden2 >= 1
         guard validState && validHidden else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid Alderson state-step dimensions")
+        }
+    }
+
+    private static func fitsMLX(_ dimensions: Int...) -> Bool {
+        var remaining = Int(Int32.max)
+        for dimension in dimensions {
+            guard dimension > 0, dimension <= remaining else { return false }
+            remaining /= dimension
+        }
+        return true
+    }
+
+    private func validateEncoderExtents(path: String) throws(BasaltError) {
+        guard Self.fitsMLX(vocabSize, hiddenSize),
+              Self.fitsMLX(numUpperLayers, 3, hiddenSize, hiddenSize),
+              Self.fitsMLX(numUpperLayers, 2, intermediateSize, hiddenSize),
+              Self.fitsMLX(hiddenSize, max(headDeltaDim, attnPoolDim)),
+              Self.fitsMLX(maxLength) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Alderson encoder exceeds MLX index limits")
+        }
+        let padded = ((maxLength - 1) / spanStride + 1) * spanStride
+        guard Self.fitsMLX(numAttentionHeads, padded, padded),
+              Self.fitsMLX(padded, 3, hiddenSize),
+              Self.fitsMLX(padded, 2, intermediateSize) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Alderson padded sequence exceeds MLX index limits")
+        }
+    }
+
+    private func validateStateExtents(path: String) throws(BasaltError) {
+        guard Self.fitsMLX(stateHeads, assocKeyDim, assocValueDim),
+              Self.fitsMLX(stateHeads, registerSlots, registerSlots),
+              Self.fitsMLX(stateHeads, stateHeadDim),
+              Self.fitsMLX(stepInputDim, stateHeads, max(assocKeyDim, assocValueDim, registerSlots)),
+              Self.fitsMLX(stepInputDim, preEventHiddenSize),
+              Self.fitsMLX(max(2 * hiddenSize, ctxDim), filmHiddenSize),
+              Self.fitsMLX(fuseInputDim, fuseHidden1),
+              Self.fitsMLX(max(fuseHidden1, numStages), fuseHidden2) else {
+            throw .modelConfigurationInvalid(path: path, reason: "Alderson state exceeds MLX index limits")
         }
     }
 

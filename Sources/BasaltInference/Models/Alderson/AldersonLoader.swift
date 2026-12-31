@@ -58,7 +58,7 @@ package enum AldersonLoader {
             throw .weightsCorrupted(path: directory.path, reason: "no .safetensors shards found for alderson")
         }
         let model = AldersonModel(config)
-        let quantized = try installQuantizationIfPresent(in: directory, model: model, shards: shards)
+        _ = try installQuantizationIfPresent(in: directory, model: model, shards: shards)
         var merged: [String: MLXArray] = [:]
         for shard in shards {
             let arrays: [String: MLXArray]
@@ -67,11 +67,19 @@ package enum AldersonLoader {
             } catch {
                 throw .weightsCorrupted(path: shard.path, reason: error.localizedDescription)
             }
-            for (key, value) in arrays { merged[key] = value }
+            for key in arrays.keys.sorted() {
+                guard let value = arrays[key] else { continue }
+                if merged[key] != nil {
+                    throw .weightsCorrupted(
+                        path: shard.path,
+                        reason: "duplicate alderson tensor key '\(key)' across safetensors shards")
+                }
+                merged[key] = value
+            }
         }
-        let sanitized = model.sanitize(weights: merged)
+        let sanitized = try model.sanitizeChecked(weights: merged, path: directory.path)
         do {
-            try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: quantized ? .noUnusedKeys : .all)
+            try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
         } catch {
             throw .weightsCorrupted(path: directory.path, reason: "alderson weight verification failed: \(error.localizedDescription)")
         }
@@ -217,22 +225,29 @@ public actor AldersonSessionActor {
         meta: AldersonEventMetadata = AldersonEventMetadata(),
         allowPrefilterBypass: Bool = false
     ) throws(BasaltError) -> AldersonScoreResult {
+        let validMeta = try AldersonGuardrailInputCore.validateMetadata(meta)
         let capped = Array(tokenIds.prefix(model.configuration.maxLength))
         guard !capped.isEmpty else {
             throw .invalidRequestStructure(details: "alderson: empty token sequence")
         }
+        let vocabSize = model.configuration.vocabSize
+        for id in capped where id < 0 || Int(id) >= vocabSize {
+            throw .invalidRequestStructure(
+                details: "alderson: token id \(id) is out of bounds for vocab_size \(vocabSize)")
+        }
         let pfScore = prefilter?.score(textForContext)
-        let surface = AldersonEntityFeaturesCore.detectSurface(textForContext, hint: meta.surface)
+        let surface = AldersonEntityFeaturesCore.detectSurface(textForContext, hint: validMeta.surface)
         if allowPrefilterBypass, let pf = prefilter, let s = pfScore, pf.isSafeBypass(s) {
             return AldersonScoreResult(
-                entityId: meta.entityId,
+                entityId: validMeta.entityId,
                 surface: surface,
                 tier: .allow,
                 logits: AldersonScoreLogits(prefilterScore: s, baseLogit: s, eventLogit: s, entityLogit: s),
                 diagnostics: AldersonScoreDiagnostics(
                     stageProbabilities: [:], surpriseNorm: [], activeStages: [], bypassedByPrefilter: true))
         }
-        return evaluateNeuralStep(tokenIds: capped, textForContext: textForContext, meta: meta, prefilterScore: pfScore)
+        return try evaluateNeuralStep(
+            tokenIds: capped, textForContext: textForContext, meta: validMeta, prefilterScore: pfScore)
     }
 
     public func scoreText(
@@ -240,11 +255,12 @@ public actor AldersonSessionActor {
         meta: AldersonEventMetadata = AldersonEventMetadata(),
         allowPrefilterBypass: Bool = false
     ) throws(BasaltError) -> AldersonScoreResult {
+        let validMeta = try AldersonGuardrailInputCore.validateMetadata(meta)
         guard let tokenizer else {
             throw .invalidRequestStructure(details: "alderson: tokenizer not loaded; supply token IDs or include tokenizer.json")
         }
         let ids = tokenizer.encode(text: text, addSpecialTokens: true).map(Int32.init)
-        return try scoreTokens(ids, textForContext: text, meta: meta, allowPrefilterBypass: allowPrefilterBypass)
+        return try scoreTokens(ids, textForContext: text, meta: validMeta, allowPrefilterBypass: allowPrefilterBypass)
     }
 
     private func evaluateNeuralStep(
@@ -252,12 +268,15 @@ public actor AldersonSessionActor {
         textForContext: String,
         meta: AldersonEventMetadata,
         prefilterScore: Float?
-    ) -> AldersonScoreResult {
+    ) throws(BasaltError) -> AldersonScoreResult {
         let ids = MLXArray(tokenIds, [1, tokenIds.count])
         let mask = MLXArray.ones([1, tokenIds.count], dtype: .float32)
         let (emb, baseArr) = model.encode(inputIds: ids, attentionMask: mask)
         let prev = entities[meta.entityId]
         let dt = prev.map { Float(max(0.0, meta.timestamp - $0.lastTimestamp)) } ?? 0.0
+        guard dt.isFinite else {
+            throw .invalidRequestStructure(details: "alderson: timestamp delta overflows Float32")
+        }
         let ctx = AldersonEntityFeaturesCore.extractContextVector(
             text: textForContext, meta: meta, dtSeconds: dt,
             priorError: prev?.lastWasError ?? false, entitySeenCount: prev?.seenCount ?? 0)
@@ -269,15 +288,24 @@ public actor AldersonSessionActor {
             statePrev: statePrev,
             baseLogit: baseArr)
         let nextFP16 = step.nextState.asType(.float16)
-        eval(baseArr, step.eventLogit, step.entityLogit, step.stageLogits, step.surpriseNorm, nextFP16)
+        let nextFinite = MLX.all(MLX.isFinite(nextFP16))
+        eval(baseArr, step.eventLogit, step.entityLogit, step.stageLogits, step.surpriseNorm, nextFP16, nextFinite)
+        let stageValues = step.stageLogits.asArray(Float.self)
+        let surpriseValues = step.surpriseNorm.asArray(Float.self)
+        guard let baseL = baseArr.asArray(Float.self).first,
+              let eventL = step.eventLogit.asArray(Float.self).first,
+              let entityL = step.entityLogit.asArray(Float.self).first,
+              baseL.isFinite, eventL.isFinite, entityL.isFinite,
+              stageValues.allSatisfy({ $0.isFinite }),
+              surpriseValues.allSatisfy({ $0.isFinite }),
+              nextFinite.item(Bool.self) else {
+            throw .nonFiniteLogits
+        }
         storeEntity(id: meta.entityId, entry: EntityEntry(
             stateFP16: nextFP16, lastTimestamp: meta.timestamp,
             lastWasError: ctx.isError, seenCount: (prev?.seenCount ?? 0) + 1))
-        let baseL = baseArr.asArray(Float.self).first ?? 0.0
-        let eventL = step.eventLogit.asArray(Float.self).first ?? 0.0
-        let entityL = step.entityLogit.asArray(Float.self).first ?? 0.0
         let stages = AldersonEntityFeaturesCore.stageBreakdown(
-            stageLogits: step.stageLogits.asArray(Float.self),
+            stageLogits: stageValues,
             threshold: model.configuration.stageProbThreshold)
         let tier = AldersonEntityFeaturesCore.classifyTier(
             baseLogit: baseL, eventLogit: eventL, entityLogit: entityL,
@@ -290,7 +318,7 @@ public actor AldersonSessionActor {
                 prefilterScore: prefilterScore, baseLogit: baseL, eventLogit: eventL, entityLogit: entityL),
             diagnostics: AldersonScoreDiagnostics(
                 stageProbabilities: stages.probabilities,
-                surpriseNorm: step.surpriseNorm.asArray(Float.self),
+                surpriseNorm: surpriseValues,
                 activeStages: stages.active,
                 bypassedByPrefilter: false))
     }

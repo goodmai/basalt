@@ -74,18 +74,31 @@ public enum AldersonGuardrailInputCore: Sendable {
                 details: "alderson event text exceeds maximum \(maxTextBytes) UTF-8 bytes"
             )
         }
-        let meta = AldersonEventMetadata(
-            entityId: try validateEntityId(raw.entityId),
-            surface: try validateSurface(raw.surface),
-            timestamp: try validateTimestamp(raw.timestamp),
-            httpStatus: try validateHTTPStatus(raw.httpStatus),
-            assetCriticality: try validateCriticality(raw.assetCriticality),
+        let meta = try validateMetadata(AldersonEventMetadata(
+            entityId: raw.entityId ?? "anon",
+            surface: raw.surface ?? "auto",
+            timestamp: raw.timestamp ?? 0.0,
+            httpStatus: raw.httpStatus,
+            assetCriticality: raw.assetCriticality ?? 0.5,
             routeExpectedProse: raw.routeExpectedProse ?? false
-        )
+        ))
         return AldersonValidatedEvent(
             text: raw.text,
             meta: meta,
             allowPrefilterBypass: raw.allowPrefilterBypass ?? defaultAllowPrefilterBypass
+        )
+    }
+
+    public static func validateMetadata(
+        _ meta: AldersonEventMetadata
+    ) throws(BasaltError) -> AldersonEventMetadata {
+        AldersonEventMetadata(
+            entityId: try validateEntityId(meta.entityId),
+            surface: try validateSurface(meta.surface),
+            timestamp: try validateTimestamp(meta.timestamp),
+            httpStatus: try validateHTTPStatus(meta.httpStatus),
+            assetCriticality: try validateCriticality(meta.assetCriticality),
+            routeExpectedProse: meta.routeExpectedProse
         )
     }
 
