@@ -6,12 +6,16 @@ public enum SecretRedactor {
     private static let credentialName =
         #"(?:\w+_)?(?:api[-_]?key|x-api-key|client[-_]?secret|password|"#
         + #"(?:access|refresh|id|auth|oauth|session|subscription|hf|api|hub|bearer|github|gitlab|gitea|playstrategy)[-_]?token|"#
-        + #"session[-_]?(?:key|cookie)|(?:auth|subscription)[-_]?session|(?:__Secure-)?(?:next-auth|authjs)\.session-token(?:\.\d+)?)"#
+        + #"session[-_]?(?:key|cookie)|(?:auth|subscription)[._-]?session(?:[-_]?(?:id|key|token|cookie|data))?|"#
+        + #"(?:__Secure-)?(?:next-auth|authjs)\.session-token(?:\.\d+)?)"#
+
+    private static let credentialValue = #""(?:[^"\\\r\n]|\\[^\r\n])*+"?|'(?:[^'\\\r\n]|\\[^\r\n])*+'?|[^&;\s,]+"#
 
     static let patterns = compile([
         ("auth_field", #"(?i)("(?:\#(credentialName)|(?:set-)?cookie|(?:proxy-)?authorization)"\s*:\s*")(?:[^"\\]|\\.)++"#),
         ("cookie", #"(?i)\b(?:set-)?cookie\h*[:=][^\r\n]+"#),
-        ("auth_parameter", #"(?i)\b\#(credentialName)\h*[:=]\h*[^&;\s,]+"#),
+        ("api_key_header", #"(?i)\bx-api-key\h*:[^\r\n]+"#),
+        ("auth_parameter", #"(?i)\b\#(credentialName)\h*[:=]\h*(?:\#(credentialValue))"#),
         ("basic_auth", #"(?i)\bauthorization\h*:\h*basic\h+[A-Za-z0-9+/=]+"#),
         ("basalt_key", #"\bbasalt_[0-9a-fA-F]{64}\b"#),
         ("huggingface_token", #"\bhf_[A-Za-z0-9]{20,}\b"#),

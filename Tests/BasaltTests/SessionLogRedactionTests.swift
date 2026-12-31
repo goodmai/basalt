@@ -209,6 +209,26 @@ extension SessionLogRedactionTests {
         #expect(SecretRedactor.redact(metadata) == metadata)
     }
 
+    @Test("Quoted credentials and subscription session IDs leave no visible suffix")
+    func quotedCredentials() {
+        let value = UUID().uuidString
+        let samples = [
+            "authSession=\"signed \\\"value\\\" \(value)\"",
+            "refresh_token='signed \\'value\\' \(value)'",
+            "subscription.session=\(value)",
+            "subscription_session_id=\(value)",
+            "subscriptionSessionID: \(value)",
+            "auth.session=\(value)",
+            "api_key: \"signed \(value)",
+            "X-API-Key: custom \(value)",
+        ]
+        for sample in samples {
+            let result = SecretRedactor.redact("\(sample)\nstatus=ok")
+            #expect(!result.contains(value))
+            #expect(result.hasSuffix("\nstatus=ok"))
+        }
+    }
+
     @Test("Session headers, cookies and key material are scrubbed before writing JSONL")
     func subscriptionLog() async throws {
         let dir = SessionLogTests.tempDirectory()
