@@ -30,11 +30,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Style
-        run: brew style Formula/basalt.rb
-
-      - name: Audit
+      - name: Register the checked-out tap
         run: |
           brew tap goodmai/basalt "$GITHUB_WORKSPACE"
           brew trust --tap goodmai/basalt
-          brew audit --strict --formula goodmai/basalt/basalt
+
+      - name: Style
+        run: brew style --formula goodmai/basalt/basalt
+
+      - name: Audit
+        run: brew audit --strict --formula goodmai/basalt/basalt
