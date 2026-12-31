@@ -105,8 +105,9 @@ def diagnostics(base, head, tmp):
     if report["errors"]:
         print("Swift parser diagnostics:", len(report["errors"]),
               "Review these blobs manually. Text rules still apply.")
-        for error in report["errors"][:20]:
-            print("Limited Swift coverage in blob", location(Path(error["path"]).stem))
+        partials = {location(Path(error["path"]).stem) for error in report["errors"]}
+        for blob in sorted(partials):
+            print("Limited Swift coverage in blob", blob)
     findings = report["results"]
     if not isinstance(findings, list):
         raise ValueError("incomplete OpenGrep results")
