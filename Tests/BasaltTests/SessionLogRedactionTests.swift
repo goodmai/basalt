@@ -177,7 +177,7 @@ extension SessionLogRedactionTests {
     @Test("API and subscription fields retain JSON structure without retaining credential values")
     func protectedFields() throws {
         let marker = UUID().uuidString
-        let fields = ["access_token", "refreshToken", "api_key", "sessionKey", "Cookie", "X-API-Key",
+        let fields = ["access_token", "refreshToken", "api_key", "sessionKey", "Cookie", "X-API-Key", "x-goog-api-key",
                       "Authorization", "subscriptionSession", "subscription_token", "auth_session",
                       "client_secret", "password", "bearerToken", "apiToken", "authjs.session-token",
                       "__Secure-next-auth.session-token.0", "CLAUDE_CODE_OAUTH_TOKEN"]
@@ -221,6 +221,7 @@ extension SessionLogRedactionTests {
             "auth.session=\(value)",
             "api_key: \"signed \(value)",
             "X-API-Key: custom \(value)",
+            "X-Goog-Api-Key: custom \(value)",
         ]
         for sample in samples {
             let result = SecretRedactor.redact("\(sample)\nstatus=ok")
