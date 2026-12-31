@@ -173,7 +173,8 @@ extension CalePackTokenizer {
     private static func effort(in context: [String: any Sendable]?) throws -> String {
         let enabled = context?["enable_thinking"] as? Bool
         let defaultLevel = enabled == false ? "off" : "high"
-        let effort = context?["reasoning_effort"] as? String ?? defaultLevel
+        let requested = context?["reasoning_effort"] as? String ?? defaultLevel
+        let effort = ["medium": "high", "none": "off"][requested] ?? requested
         guard ["off", "low", "high", "xhigh"].contains(effort), enabled == nil || enabled == (effort != "off") else {
             throw BasaltError.inferenceError("Invalid Qwen4 reasoning settings")
         }
