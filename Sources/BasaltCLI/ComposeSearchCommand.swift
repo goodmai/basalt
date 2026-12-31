@@ -70,7 +70,7 @@ extension ComposeCommand {
                       ["http", "https"].contains(scheme),
                       let host = url.host,
                       !host.isEmpty else {
-                    throw ValidationError("--endpoint must be an http/https URL with a host, got '\(endpoint)'")
+                    throw ValidationError("Expected an HTTP(S) URL with a host for --endpoint")
                 }
             }
         }

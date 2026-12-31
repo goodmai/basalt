@@ -104,6 +104,22 @@ class GuardTests(unittest.TestCase):
             oid = self.git("rev-parse", f"HEAD:private-marker-{n}.swift")
             self.assertIn(f"OpenGrep match in blob {oid[:12]} line", output)
 
+    def test_http_diagnostics(self):
+        self.expect_blocked_samples([
+            r'throw Failure("failed at \(request.url?.absoluteString ?? endpoint.absoluteString)")',
+            'throw BenchmarkError.httpFailure(\n status: code,\n path: route,\n'
+            ' body: String(decoding: data.prefix(200), as: UTF8.self))',
+            r'throw .forbidden(String(decoding: errData.prefix(256), as: UTF8.self))',
+            r'throw ValidationError("Invalid --endpoint \(rawBase)")',
+            r'throw ValidationError("bad endpoint \(endpoint)")',
+            r'throw Failure("failed at \(endpoint.absoluteString)")',
+            r'throw .inferenceError("HTTP \(status) \(String(decoding: http.body, as: UTF8.self))")',
+            r'print("HTTP \(status) \(String(decoding: response.body, as: UTF8.self))")',
+            r'throw BenchmarkError.httpFailure(status: code, path: path, body: String(decoding: reply.body, as: UTF8.self))',
+            r'let snippet = String(decoding: data.prefix(256), as: UTF8.self)' + "\n"
+            r'throw Failure("HTTP \(status) \(snippet)")',
+        ])
+
     def test_removed_value_and_ignore_overrides(self):
         marker = "ghp_" + "0123456789abcdefXY" * 2
         (self.repo / ".gitleaks.toml").write_text('[allowlist]\npaths = [".*"]\n')
@@ -179,6 +195,9 @@ func metadata() async throws {
     if let value = subscription.activeSession { debugPrint(value.isEmpty) }
     func request(_ client: URLSession) { print(client.configuration.timeoutIntervalForRequest) }
     print("headers \(request.allHTTPHeaderFields?.count ?? 0)")
+    print("HTTP \(response.statusCode) \(response.body.count) bytes")
+    print("validated \(endpoint.host)")
+    throw Failure("HTTP \(status) from service")
     let catalog = ModelScopeHubClient(token: BasaltEnvironment.live.msToken)
     let models = try await catalog.searchModels(filter: query)
     print(models)

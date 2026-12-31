@@ -101,7 +101,7 @@ public struct GitHubFrontierMathTransport: FrontierMathFeedTransport {
             snapshot.superhumanSubdirs = superhuman.sorted()
             return snapshot
         } catch {
-            let message = (error as? BenchmarkError)?.description ?? error.localizedDescription
+            let message = (error as? BenchmarkError)?.description ?? "GitHub request failed"
             return FrontierMathRepoSnapshot(
                 id: entry.id,
                 lab: entry.lab,
@@ -137,16 +137,12 @@ public struct GitHubFrontierMathTransport: FrontierMathFeedTransport {
             throw BenchmarkError.invalidResponse("non-HTTP response from GitHub API")
         }
         if http.statusCode == 403 || http.statusCode == 429 {
-            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining") ?? "?"
-            let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset") ?? "?"
+            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(UInt.init).map(String.init) ?? "?"
+            let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(UInt.init).map(String.init) ?? "?"
             throw BenchmarkError.invalidResponse("GitHub rate limited (HTTP \(http.statusCode), remaining=\(remaining), reset=\(reset))")
         }
         guard (200 ... 299).contains(http.statusCode) else {
-            throw BenchmarkError.httpFailure(
-                status: http.statusCode,
-                path: req.url?.path ?? "",
-                body: String(decoding: data.prefix(200), as: UTF8.self)
-            )
+            throw BenchmarkError.httpFailure(status: http.statusCode, path: "", body: "")
         }
         guard data.count <= 4 * 1024 * 1024 else {
             throw BenchmarkError.invalidResponse("GitHub response exceeded 4 MiB bound")

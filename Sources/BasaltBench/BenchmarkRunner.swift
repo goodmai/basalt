@@ -161,7 +161,7 @@ public struct BenchmarkRunner: Sendable {
         var manifest = BenchmarkManifest(
             runID: request.runID, composeName: request.spec.name, suite: request.suiteName,
             seed: defaults.seed ?? 42, temperature: defaults.temperature ?? 0.0,
-            endpoint: request.endpoint.baseURL.absoluteString
+            endpoint: DistillationEndpointRedactor.redact(request.endpoint.baseURL.absoluteString)
         )
         manifest.adapters = suite.tasks.map(\.adapter)
         manifest.targets = suite.tasks.map(\.target)

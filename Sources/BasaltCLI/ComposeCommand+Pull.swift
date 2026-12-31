@@ -89,7 +89,7 @@ extension ComposeCommand {
             let request = ComposeApply(yaml: text, base: context.base?.path, variables: context.variables, profiles: context.profiles)
             let (status, body) = try await ComposeCommand.call(running, "/v1/compose/diff", body: try JSONEncoder().encode(request))
             guard status == 200, let diff = try? JSONDecoder().decode(ComposeDiff.self, from: body) else {
-                ComposeCommand.log("\(red("[error]")) \(spec.name) could not compute the difference: \(ComposeCommand.message(body))")
+                ComposeCommand.log("\(red("[error]")) \(spec.name) could not compute the difference (HTTP \(status))")
                 throw ExitCode.failure
             }
             print("compose \(spec.name): compose up would change the running system (pid \(running.pid)) like this")

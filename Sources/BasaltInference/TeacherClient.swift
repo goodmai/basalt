@@ -116,7 +116,7 @@ struct TeacherClient: Sendable {
             if status == 200, let reply = decode(data) { return reply }
             attempt += 1
             guard status == 429 || status >= 500 || status == 0, attempt <= Self.retries else {
-                throw .inferenceError("the teacher at \(request.url?.absoluteString ?? endpoint.absoluteString) returned HTTP \(status) without a valid \(provider.rawValue) reply after \(attempt) attempts")
+                throw .inferenceError("the teacher returned HTTP \(status) without a valid \(provider.rawValue) reply after \(attempt) attempts")
             }
             do {
                 try await Task.sleep(for: .seconds(Self.delay(attempt: attempt, advised: wait)))

@@ -109,7 +109,7 @@ struct ComposeCommand: AsyncParsableCommand {
             for record in records {
                 let (status, body) = try await ComposeCommand.call(record, "/v1/compose")
                 guard status == 200, let state = try? ComposeCommand.decoder.decode(ComposeStatus.self, from: body) else {
-                    print("\(record.name): pid \(record.pid), port \(record.port), no status (\(ComposeCommand.message(body)))")
+                    print("\(record.name): pid \(record.pid), port \(record.port), no status (HTTP \(status))")
                     continue
                 }
                 for line in ComposeCommand.table(state, record: record) { print(line) }
@@ -148,11 +148,6 @@ struct ComposeCommand: AsyncParsableCommand {
         if let key = ProcessInfo.processInfo.environment["BASALT_API_KEY"] { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
-    }
-
-    static func message(_ body: Data) -> String {
-        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
-        return ((json?["error"] as? [String: Any])?["message"] as? String) ?? String(decoding: body.prefix(300), as: UTF8.self)
     }
 
     static func table(_ state: ComposeStatus, record: ComposeRecord) -> [String] {

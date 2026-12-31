@@ -317,7 +317,10 @@ struct SubmissionFormatterAllTargetsTests {
     func exportsAllTenTargets(target: SubmissionTarget) throws {
         #expect(SubmissionTarget.allCases.count == 12)
         let artifact = SubmissionTestFixture.makeArtifact()
-        let submitSpec = BenchmarkSubmitSpec(target: target, apiKeyEnv: "BENCH_API_KEY", subset: "verified", split: "validation")
+        let destination = "https://example.test/opaque-route?grant=opaque-query"
+        let submitSpec = BenchmarkSubmitSpec(
+            target: target, apiKeyEnv: "BENCH_API_KEY", endpoint: destination, subset: "verified", split: "validation"
+        )
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("submit-\(target.rawValue)-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -336,7 +339,13 @@ struct SubmissionFormatterAllTargetsTests {
             #expect(!onDisk.isEmpty && onDisk == file.data)
         }
         let summaryURL = tempDir.appendingPathComponent("submission_plan.json")
-        #expect(FileManager.default.fileExists(atPath: summaryURL.path))
+        let summary = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: summaryURL)) as? [String: Any])
+        if target == .arcPrize {
+            #expect(plan.httpEndpoint == destination)
+            #expect(summary["http_endpoint"] as? String == "https://example.test")
+        }
+        let storedEndpoint = try #require(summary["http_endpoint"] as? String)
+        #expect(!storedEndpoint.contains("opaque-"))
     }
 }
 

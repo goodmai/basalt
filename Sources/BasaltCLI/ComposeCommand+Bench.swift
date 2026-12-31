@@ -76,8 +76,9 @@ extension ComposeCommand {
 
         func resolveBaseURL(spec: ComposeSpec) throws -> URL {
             if let endpoint {
-                guard let url = URL(string: endpoint) else {
-                    throw ValidationError("invalid --endpoint URL: \(endpoint)")
+                guard let url = URL(string: endpoint), let scheme = url.scheme?.lowercased(),
+                      ["http", "https"].contains(scheme), let host = url.host, !host.isEmpty else {
+                    throw ValidationError("Expected an HTTP(S) URL with a host for --endpoint")
                 }
                 return url
             }
@@ -125,7 +126,7 @@ extension ComposeCommand {
                 print("submission [dry-run] \(target.rawValue) -> \(bundleDir.path)")
                 for file in plan.files { print("  file: \(file.relativePath) (\(file.data.count) bytes)") }
                 if let cli = plan.cliCommand { print("  cli: \(cli.joined(separator: " "))") }
-                if let http = plan.httpEndpoint { print("  endpoint: \(http)") }
+                if let http = plan.httpEndpoint { print("  endpoint: \(DistillationEndpointRedactor.redact(http))") }
             }
         }
 
