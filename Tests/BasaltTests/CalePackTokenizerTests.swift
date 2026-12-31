@@ -69,6 +69,46 @@ struct CalePackTokenizerTests {
         }
     }
 
+    @Test("Qwen4 uses donor effort labels and a separate system turn for user instructions")
+    func profileEffort() throws {
+        let tokenizer = try makeTokenizer()
+        let profile = ModelProfileRegistry.profile(forModelType: "qwen4_moe")
+        let messages: [[String: any Sendable]] = [
+            ["role": "system", "content": "Answer briefly."],
+            ["role": "user", "content": "Hello"]
+        ]
+        let cases = [
+            ("default", "high"), ("none", "off"), ("minimal", "low"), ("low", "low"),
+            ("medium", "high"), ("high", "xhigh"), ("xhigh", "xhigh")
+        ]
+        for (request, level) in cases {
+            let policy = try #require(ReasoningPolicy(rawValue: request))
+            let context = profile.templateContext(for: policy)
+            let ids = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: context)
+            let expected = "<|im_start|>system\nReasoning effort is set to \(level).<|im_end|>\n"
+                + "<|im_start|>system\nAnswer briefly.<|im_end|>\n"
+                + "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+                + (level == "off" ? "</think>" : "")
+            #expect(tokenizer.decode(tokenIds: ids, skipSpecialTokens: false) == expected)
+        }
+    }
+
+    @Test("Explicit template settings respect disabled thinking and reject contradictions")
+    func explicitEffort() throws {
+        let tokenizer = try makeTokenizer()
+        let messages: [[String: any Sendable]] = [["role": "user", "content": "Hello"]]
+        func render(_ settings: [String: any Sendable]) throws -> [Int] {
+            try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: settings)
+        }
+        let disabled = try render(["enable_thinking": false])
+        let high = try render(["reasoning_effort": "high"])
+        #expect(try render(["reasoning_effort": "none"]) == disabled)
+        #expect(try render(["reasoning_effort": "medium"]) == high)
+        #expect(throws: BasaltError.self) { try render(["enable_thinking": true, "reasoning_effort": "none"]) }
+        #expect(throws: BasaltError.self) { try render(["enable_thinking": false, "reasoning_effort": "medium"]) }
+        #expect(throws: BasaltError.self) { try render(["reasoning_effort": "extreme"]) }
+    }
+
     @Test("Reject duplicate byte ranks, incomplete coverage, untrusted patterns and remapped controls")
     func invalidTables() throws {
         let data = vocabulary()
