@@ -182,8 +182,8 @@ public actor CaleCartridgeManager {
         outputDirectory: URL, allowedRoots: [URL], options: CaleCartridgeComposeOptions = CaleCartridgeComposeOptions()
     ) async throws(BasaltError) -> CaleCartridgeComposeReceipt {
         try CaleCartridgeCatalog.validateAlias(lhsAlias); try CaleCartridgeCatalog.validateAlias(rhsAlias); try options.validate()
-        guard let lhsEntry = reducer.catalog.entry(forAlias: lhsAlias) else { throw .modelNotFound(identifier: lhsAlias) }
-        guard let rhsEntry = reducer.catalog.entry(forAlias: rhsAlias) else { throw .modelNotFound(identifier: rhsAlias) }
+        let lhsEntry = try reducer.catalog.compositionEntry(lhsAlias)
+        let rhsEntry = try reducer.catalog.compositionEntry(rhsAlias)
         let safeOutDir = try Self.resolveValidatedOutputDirectory(outputDirectory, allowedRoots: allowedRoots)
         let composed = try CaleCartridgeAlgebraCore.composeTensors(
             lhs: try await loadTensors(for: lhsEntry), rhs: try await loadTensors(for: rhsEntry), operation: operation, options: options
@@ -302,8 +302,9 @@ extension CaleCartridgeManager {
         if let dirPath = try? VerifyPathPolicy.validateCheckpointDirectory(rawPath, allowedRoots: allowedRoots) {
             let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true), manifestURL = dirURL.appending(component: CaleCartridgeCatalog.manifestFileName)
             let data = try HubPathContainment.readContainedFile(manifestURL, under: dirURL, maxBytes: CaleCartridgeCatalog.maxManifestBytes)
-            let catalog = try CaleCartridgeCatalog.parse(manifestData: data, path: manifestURL.path)
+            let catalog = try CaleCartridgeCatalog.load(manifestData: data, under: dirURL)
             let alias = catalog.defaultAlias ?? catalog.cartridges[0].alias
+            _ = try catalog.compositionEntry(alias)
             return (try catalog.verifyCartridgeFile(forAlias: alias, under: dirURL), alias, catalog)
         }
         let url = URL(fileURLWithPath: try VerifyPathPolicy.validateRegularFilePath(rawPath, allowedRoots: allowedRoots, maxBytes: CaleSafetensorsIO.maxShardBytes))

@@ -142,6 +142,7 @@ extension ServeCommand {
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
         configuration.vectorCodebookKernel = experimental.vectorCodebookKernel
         configuration.pleOnDisk = experimental.pleOnDisk
+        configuration.initialCaleCartridge = wave9.cale.cartridgeDir == nil ? wave9.cale.cartridge : nil
         configuration.determinismMode = wave9.determinismMode
         configuration.batchMTP = wave9.batchMTPConfig
         configuration.splitServe = wave9.splitServeConfig

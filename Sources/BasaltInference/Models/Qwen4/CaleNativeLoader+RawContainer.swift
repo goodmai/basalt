@@ -7,7 +7,7 @@ import MLXNN
 
 extension CaleNativeLoader {
     public static func isCaleCheckpointDirectory(_ directory: URL) -> Bool {
-        recognizedManifest(in: directory) != nil
+        recognizedManifest(in: directory) != nil || (try? cartridgePack(at: directory)) != nil
     }
 
     static func rawCoreType(at directory: URL) throws(BasaltError) -> String? {
@@ -23,14 +23,16 @@ extension CaleNativeLoader {
     }
 
     @discardableResult
-    static func checkDonorFiles(in directory: URL, vocabularySize: Int? = nil) throws(BasaltError) -> Set<Int> {
+    static func checkDonorFiles(in directory: URL, vocabularySize: Int? = nil, pack: CalePackIndex? = nil) throws(BasaltError) -> Set<Int> {
         var added: Set<Int> = []
         let optional = ["chat_template.jinja", "chat_template.json", "special_tokens_map.json", "added_tokens.json"]
         for name in ["tokenizer.json", "tokenizer_config.json"] + optional {
             let url = directory.appending(component: name)
             if optional.contains(name), !FileManager.default.fileExists(atPath: url.path) { continue }
             let limit = name == "tokenizer.json" ? 128 << 20 : 8 << 20
-            let data = try HubPathContainment.readContainedFile(url, under: directory, maxBytes: limit)
+            let data: Data
+            if let pack { data = try pack.read(name, limit: limit) }
+            else { data = try HubPathContainment.readContainedFile(url, under: directory, maxBytes: limit) }
             guard !data.isEmpty else {
                 throw .modelConfigurationInvalid(path: url.path, reason: "Cale needs the matching Qwen4 donor tokenizer")
             }
@@ -54,7 +56,11 @@ extension CaleNativeLoader {
         return layout
     }
 
-    static func loadCheckpointContainer(from directory: URL) async throws -> ModelContainer? {
+    static func loadCheckpointContainer(from directory: URL, initialAlias: String? = nil) async throws -> ModelContainer? {
+        if let pack = try cartridgePack(at: directory) {
+            let selection = try inspectPack(pack, initialAlias: initialAlias)
+            return try await loadPackedContainer(from: pack.root, layout: selection.layout, selection: selection)
+        }
         if let layout = try packedLayout(at: directory) {
             return try await loadPackedContainer(from: directory, layout: layout)
         }
@@ -71,16 +77,18 @@ extension CaleNativeLoader {
         return try await makeContainer(model: model, tokenizer: tokenizer, tokens: tokens, directory: directory)
     }
 
-    private static func loadPackedContainer(from directory: URL, layout: CaleLoadedLayout) async throws -> ModelContainer {
-        let config = try Qwen4ExpModel.resolveCaleConfiguration(explicit: nil, directory: directory, layout: layout)
+    private static func loadPackedContainer(
+        from directory: URL, layout: CaleLoadedLayout, selection: PackLayout? = nil
+    ) async throws -> ModelContainer {
+        let config = try Qwen4ExpModel.resolveCaleConfiguration(explicit: selection?.config, directory: directory, layout: layout)
         guard Qwen4ExpModel.supportedModelTypes.contains(config.base.modelType),
               (1 ... CaleRawManifest.maxVocabularySize).contains(config.base.vocabSize) else {
             throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "Expected a Qwen4 text backbone")
         }
-        try checkDonorFiles(in: directory, vocabularySize: config.base.vocabSize)
-        let donor = try await DefaultTokenizerLoader().load(from: directory)
+        let donor = try await packedTokenizer(in: directory, pack: selection?.index, vocabularySize: config.base.vocabSize)
         let tokens = try controlIDs(donor, ids: nil, config: config, directory: directory)
-        let loaded = try Qwen4ExpModel.loadCale(from: directory, configuration: config)
+        let current = try selection?.layout ?? inspectSingleLayout(at: directory)
+        let loaded = try Qwen4ExpModel.loadCale(from: directory, configuration: config, verified: current)
         let configuration: ModelConfiguration
         let processor: any UserInputProcessor
         do {

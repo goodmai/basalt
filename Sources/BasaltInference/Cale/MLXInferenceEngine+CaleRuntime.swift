@@ -239,7 +239,7 @@ private extension MLXInferenceEngine {
         on model: any LanguageModel
     ) throws(BasaltError) -> CartridgeInstallOutcome {
         if let qwen4 = model as? Qwen4ExpModel,
-           let layout = try CaleNativeLoader.cartridgeLayout(for: ctx.fileURL, under: ctx.checkpointRoot) {
+           let layout = try CaleNativeLoader.cartridgeLayout(for: ctx.fileURL, under: ctx.checkpointRoot, entry: ctx.entry) {
             return try installBucketedCartridge(qwen4: qwen4, layout: layout, ctx: ctx)
         }
         guard ctx.entry.manifestSHA256 == nil else {

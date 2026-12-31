@@ -318,7 +318,7 @@ extension CaleCartridgesCommand {
             let directoryURL = try resolveRepoDirectory(repo)
             let manifestURL = directoryURL.appending(component: CaleCartridgeCatalog.manifestFileName)
             let data = try HubPathContainment.readContainedFile(manifestURL, under: directoryURL, maxBytes: CaleCartridgeCatalog.maxManifestBytes)
-            let catalog = try CaleCartridgeCatalog.parse(manifestData: data, path: manifestURL.path)
+            let catalog = try CaleCartridgeCatalog.load(manifestData: data, under: directoryURL)
             let epochs = CaleCartridgeEpochMetadata(
                 generationID: 0, swapEpoch: 0, promptCacheEpoch: 0,
                 kvCacheFenceKey: "\(catalog.defaultAlias ?? "backbone"):0"

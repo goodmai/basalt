@@ -34,9 +34,10 @@ public struct CaleCartridgeEntry: Sendable, Codable, Equatable, Hashable {
     public let sizeBytes: Int64
     public let description: String?
     public var manifestSHA256: String?
+    package var packedShards: [CalePackFile]?
     enum CodingKeys: String, CodingKey {
         case alias, kind, sha256, description, relativePath = "relative_path", sizeBytes = "size_bytes"
-        case manifestSHA256 = "manifest_sha256"
+        case manifestSHA256 = "manifest_sha256", packedShards = "packed_shards"
     }
     public init(
         alias: String, kind: CaleCartridgeKind, relativePath: String, sha256: String, sizeBytes: Int64, description: String? = nil
@@ -52,6 +53,7 @@ public struct CaleCartridgeEntry: Sendable, Codable, Equatable, Hashable {
         if let manifestSHA256 {
             try CaleCartridgeCatalog.validateSHA256Hex(manifestSHA256, path: relativePath)
         }
+        try validatePackFiles()
         guard sizeBytes > 0, sizeBytes <= CaleCartridgeCatalog.maxCartridgeBytes else {
             throw .modelConfigurationInvalid(path: relativePath, reason: "cartridge '\(alias)' size_bytes \(sizeBytes) out of bounds")
         }
@@ -233,6 +235,18 @@ extension CaleCartridgeCatalog {
               let canonicalRoot = HubPathContainment.canonicalPath(rootDirectory.path) else {
             throw .modelConfigurationInvalid(path: rootDirectory.path, reason: "cale: cartridge root must be a real directory")
         }
+        try entry.validate()
+        let files = entry.packedShards ?? [CalePackFile(relativePath: entry.relativePath, sha256: entry.sha256, sizeBytes: entry.sizeBytes)]
+        var first: URL?
+        for file in files {
+            let url = try Self.verifyShard(file, canonicalRoot: canonicalRoot)
+            if first == nil { first = url }
+        }
+        guard let first else { throw CalePackIndex.invalid(alias) }
+        return first
+    }
+
+    static func verifyShard(_ entry: CalePackFile, canonicalRoot: String) throws(BasaltError) -> URL {
         let fd = try Self.openContainedFileDescriptor(relativePath: entry.relativePath, canonicalRoot: canonicalRoot)
         let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
         guard let canonicalFile = HubPathContainment.canonicalPath(prefix + entry.relativePath), canonicalFile.hasPrefix(prefix) else {
@@ -240,12 +254,12 @@ extension CaleCartridgeCatalog {
         }
         let digest = try Self.sha256PinnedFile(fd, expectedBytes: entry.sizeBytes, path: canonicalFile)
         guard digest == entry.sha256.lowercased() else {
-            throw .weightsCorrupted(path: canonicalFile, reason: "cale: SHA-256 mismatch for '\(alias)'")
+            throw .weightsCorrupted(path: canonicalFile, reason: "cale: SHA-256 mismatch for '\(entry.relativePath)'")
         }
         return URL(fileURLWithPath: canonicalFile)
     }
 
-    private static func openContainedFileDescriptor(relativePath: String, canonicalRoot: String) throws(BasaltError) -> PosixFileDescriptor {
+    static func openContainedFileDescriptor(relativePath: String, canonicalRoot: String) throws(BasaltError) -> PosixFileDescriptor {
         let components = relativePath.split(separator: "/").map(String.init)
         guard let leaf = components.last else { throw .modelConfigurationInvalid(path: relativePath, reason: "cale: missing leaf") }
         var dirFD = try PosixIO.openDirectory(path: canonicalRoot, allowSymlinks: false)

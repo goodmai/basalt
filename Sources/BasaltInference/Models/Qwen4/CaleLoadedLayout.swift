@@ -28,13 +28,25 @@ public struct CaleLoadedLayout: Sendable, Equatable {
     private(set) var manifestSHA256: String?
 
     func withManifestDigest(_ data: Data) -> Self {
-        guard manifest.microJev != nil else { return self }
+        guard manifest.format == .cartridgeMLXv1 || manifest.microJev != nil else { return self }
         var layout = self
         layout.manifestSHA256 = CanonicalManifestDigest.sha256Hex(of: data)
         return layout
     }
 
     func verifyReadout(for entry: CaleCartridgeEntry) throws(BasaltError) {
+        if let shards = entry.packedShards {
+            let prefix = "cartridges/\(entry.alias)/"
+            guard format == .cartridgeMLXv1, manifestURL.lastPathComponent == "cartridge_meta.json",
+                  manifestURL.deletingLastPathComponent().lastPathComponent == entry.alias,
+                  (entry.kind == .microJev) == (manifest.microJev != nil),
+                  let digest = manifestSHA256, entry.manifestSHA256 == digest,
+                  manifest.weightFiles.map({ prefix + $0 }) == shards.map(\.relativePath),
+                  weightFileURLs.map(\.lastPathComponent) == manifest.weightFiles else {
+                throw .modelConfigurationInvalid(path: entry.relativePath, reason: "cale: packed cartridge metadata mismatch")
+            }
+            return
+        }
         guard manifest.microJev != nil || entry.manifestSHA256 != nil else { return }
         guard entry.kind == .microJev, manifest.microJev != nil,
               let expected = entry.manifestSHA256, expected.lowercased() == manifestSHA256 else {

@@ -66,7 +66,7 @@ public actor CaleLiveCartridgeSession {
             )
         }
         let data = try HubPathContainment.readContainedFile(manifestURL, under: rootURL, maxBytes: CaleCartridgeCatalog.maxManifestBytes)
-        let catalog = try CaleCartridgeCatalog.parse(manifestData: data, path: manifestURL.path)
+        let catalog = try CaleCartridgeCatalog.load(manifestData: data, under: rootURL)
         let session = try CaleLiveCartridgeSession(
             catalog: catalog, checkpointRoot: rootURL, engine: engine, orchestrator: orchestrator, initialAlias: nil
         )

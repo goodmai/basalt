@@ -47,6 +47,7 @@ public struct EngineConfiguration: Sendable {
     public var learnedLevelsKernel = false
     public var vectorCodebookKernel = false
     public var pleOnDisk = false
+    package var initialCaleCartridge: String?
     public var kvSharedRow = false
     public var kvUnrotatedKey = false
     public var pagedKV = false
