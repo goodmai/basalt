@@ -71,7 +71,7 @@ extension GuardrailCommand {
                 allowPrefilterBypass: allowPrefilterBypass
             )
             let directory = try GuardrailCLISupport.resolveModelDirectory(model)
-            let session = try await AldersonSessionActor.load(from: directory)
+            let session = try await AldersonSessionActor.load(from: directory, requireTokenizer: true)
             let lines = try await Self.runScore(session: session, events: events, format: outputFormat)
             for line in lines {
                 print(line)
@@ -211,20 +211,27 @@ extension GuardrailCommand {
             let expanded = (modelSpec as NSString).expandingTildeInPath
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue {
+                let resolved = PosixIO.realpath(expanded) ?? expanded
                 return try AldersonStage1PrefilterCore.load(
-                    from: URL(fileURLWithPath: expanded),
+                    from: URL(fileURLWithPath: resolved),
                     overrideSafeThreshold: safeThresholdOverride
                 )
             }
             let directory = try GuardrailCLISupport.resolveModelDirectory(modelSpec)
-            guard let prefilterURL = AldersonLoader.resolvePrefilterURL(in: directory) else {
+            guard let prefilterURL = try AldersonLoader.verifiedPrefilterURL(in: directory) else {
                 throw .modelConfigurationInvalid(
                     path: directory.path,
                     reason: "missing stage1_prefilter.bin in Alderson model directory"
                 )
             }
-            let thresholdOverride = safeThresholdOverride
-                ?? (try? AldersonConfiguration.load(from: directory))?.prefilterSafeThreshold
+            let thresholdOverride: Float?
+            if let safeThresholdOverride {
+                thresholdOverride = safeThresholdOverride
+            } else if AldersonConfiguration.hasMetadataFile(in: directory) {
+                thresholdOverride = try AldersonConfiguration.load(from: directory).prefilterSafeThreshold
+            } else {
+                thresholdOverride = nil
+            }
             return try AldersonStage1PrefilterCore.load(
                 from: prefilterURL,
                 overrideSafeThreshold: thresholdOverride
@@ -239,6 +246,9 @@ extension GuardrailCommand {
             lines.reserveCapacity(events.count)
             for event in events {
                 let score = prefilter.score(event.text)
+                guard score.isFinite, prefilter.safeThreshold.isFinite else {
+                    throw .nonFiniteLogits
+                }
                 let detectedSurface = AldersonEntityFeaturesCore.detectSurface(event.text, hint: event.meta.surface)
                 let output = PrefilterOutput(
                     entityId: event.meta.entityId,

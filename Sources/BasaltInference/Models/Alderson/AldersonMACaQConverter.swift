@@ -288,10 +288,17 @@ private extension AldersonMACaQConverter {
         } else {
             defaultCalibrationSamples
         }
-        if let tokenizer = await AldersonLoader.loadTokenizer(from: source, tokenizerLoader: tokenizerLoader) {
+        if let tokenizer = try await AldersonLoader.loadVerifiedTokenizer(from: source, tokenizerLoader: tokenizerLoader) {
             var batches: [(MLXArray, MLXArray)] = []
             for text in texts {
-                let raw = tokenizer.encode(text: text, addSpecialTokens: true).prefix(config.maxLength).map(Int32.init)
+                var raw: [Int32] = []
+                for tokenId in tokenizer.encode(text: text, addSpecialTokens: true).prefix(config.maxLength) {
+                    guard let id = Int32(exactly: tokenId), id >= 0, Int(id) < config.vocabSize else {
+                        throw BasaltError.invalidRequestStructure(
+                            details: "alderson calibration: token id \(tokenId) out of bounds for vocab_size \(config.vocabSize)")
+                    }
+                    raw.append(id)
+                }
                 guard !raw.isEmpty else { continue }
                 batches.append((MLXArray(raw, [1, raw.count]), MLXArray.ones([1, raw.count], dtype: .float32)))
             }
@@ -356,15 +363,25 @@ private extension AldersonMACaQConverter {
 
     static func copySidecars(from source: URL, to output: URL) throws {
         let fm = FileManager.default
-        if let tokDir = AldersonLoader.resolveTokenizerDirectory(in: source) {
-            let srcTok = tokDir.appending(component: "tokenizer.json").resolvingSymlinksInPath()
+        if let tokDir = try AldersonLoader.verifiedTokenizerDirectory(in: source) {
+            let tokCandidate = tokDir.appending(component: "tokenizer.json")
+            guard let srcTok = AldersonConfiguration.verifiedInputURL(tokCandidate, under: source) else {
+                throw BasaltError.modelConfigurationInvalid(
+                    path: tokCandidate.path,
+                    reason: "alderson tokenizer.json escapes model directory")
+            }
             let dstTok = output.appending(component: "tokenizer.json")
             if !fm.fileExists(atPath: dstTok.path) { try fm.copyItem(at: srcTok, to: dstTok) }
             let dstTokCfg = output.appending(component: "tokenizer_config.json")
             if !fm.fileExists(atPath: dstTokCfg.path) {
                 let srcTokCfg = tokDir.appending(component: "tokenizer_config.json")
-                if fm.fileExists(atPath: srcTokCfg.path) {
-                    try fm.copyItem(at: srcTokCfg.resolvingSymlinksInPath(), to: dstTokCfg)
+                if PosixIO.lstat(path: srcTokCfg.path) != nil {
+                    guard let verifiedCfg = AldersonConfiguration.verifiedInputURL(srcTokCfg, under: source) else {
+                        throw BasaltError.modelConfigurationInvalid(
+                            path: srcTokCfg.path,
+                            reason: "alderson tokenizer_config.json escapes model directory")
+                    }
+                    try fm.copyItem(at: verifiedCfg, to: dstTokCfg)
                 } else {
                     let defaultTokCfg: [String: Any] = [
                         "tokenizer_class": "PreTrainedTokenizer",
@@ -380,13 +397,13 @@ private extension AldersonMACaQConverter {
                 }
             }
         }
-        if let pfURL = AldersonLoader.resolvePrefilterURL(in: source) {
+        if let pfURL = try AldersonLoader.verifiedPrefilterURL(in: source) {
             let dstPF = output.appending(component: "stage1_prefilter.bin")
-            if !fm.fileExists(atPath: dstPF.path) { try fm.copyItem(at: pfURL.resolvingSymlinksInPath(), to: dstPF) }
+            if !fm.fileExists(atPath: dstPF.path) { try fm.copyItem(at: pfURL, to: dstPF) }
         }
-        if let manURL = AldersonConfiguration.resolveManifestURL(in: source) {
+        if let manURL = try AldersonConfiguration.verifiedManifestURL(in: source) {
             let dstMan = output.appending(component: "manifest.json")
-            if !fm.fileExists(atPath: dstMan.path) { try fm.copyItem(at: manURL.resolvingSymlinksInPath(), to: dstMan) }
+            if !fm.fileExists(atPath: dstMan.path) { try fm.copyItem(at: manURL, to: dstMan) }
         }
     }
 }

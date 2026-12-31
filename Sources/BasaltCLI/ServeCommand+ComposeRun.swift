@@ -49,6 +49,7 @@ extension ServeCommand {
         }
         let explicitImage = try await loadImageSynthesizer(gate: boot.orchestrator.gate)
         let explicitVideo = try await loadVideoSynthesizer()
+        let explicitAlderson = try await loadAldersonGuardrail()
         let slot = ComposeSlot(spec: spec, cloudGate: cloudGate(spec)) { [self] model in ProcessInfo.processInfo.environment[model?.apiKeyEnv ?? decision.keyEnvironment] ?? "" }
         let caleSlot = makeDeferredCaleSlot(for: boot.chatPath)
         let bootWithCale = ComposeBoot(
@@ -72,6 +73,7 @@ extension ServeCommand {
             toolFilter: filter,
             postizBaseURL: mcpOptions.resolvedPostizBaseURL())
         if let caleSlot { launch.caleCartridges = caleSlot.makeControl() }
+        launch.aldersonGuardrail = explicitAlderson
         duplexTransferred = true
         return launch
     }

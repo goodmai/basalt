@@ -241,10 +241,11 @@ public extension AldersonConfiguration {
     }
 
     static func isUpstreamDirectory(_ directory: URL) -> Bool {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: directory.appending(component: "alderson-v3.safetensors").path) { return true }
+        if verifiedInputURL(directory.appending(component: "alderson-v3.safetensors"), under: directory) != nil {
+            return true
+        }
         guard let manifestURL = resolveManifestURL(in: directory),
-              let data = try? Data(contentsOf: manifestURL),
+              let data = try? HubPathContainment.readContainedFile(manifestURL, under: directory),
               let manifest = try? JSONDecoder().decode(AldersonManifest.self, from: data),
               let schema = manifest.schemaVersion?.lowercased() else {
             return false
@@ -327,11 +328,47 @@ public extension AldersonConfiguration {
         }
     }
 
+}
+
+public extension AldersonConfiguration {
+    static func verifiedInputURL(_ fileURL: URL, under directory: URL) -> URL? {
+        guard let resolvedPath = HubPathContainment.containedPath(fileURL, under: directory),
+              PosixIO.isRegularFile(path: resolvedPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: resolvedPath)
+    }
+
+    static func hasMetadataFile(in directory: URL) -> Bool {
+        let candidates = [
+            directory.appending(component: "config.json"),
+            directory.appending(component: "manifest.json"),
+            directory.appending(path: "onnx/manifest.json"),
+        ]
+        return candidates.contains { PosixIO.lstat(path: $0.path) != nil }
+    }
+
+    static func verifiedManifestURL(in directory: URL) throws(BasaltError) -> URL? {
+        let candidates = [
+            directory.appending(component: "manifest.json"),
+            directory.appending(path: "onnx/manifest.json"),
+        ]
+        for candidate in candidates where PosixIO.lstat(path: candidate.path) != nil {
+            guard let verified = verifiedInputURL(candidate, under: directory) else {
+                throw .modelConfigurationInvalid(
+                    path: candidate.path,
+                    reason: "Alderson manifest escapes model directory or is not a regular file")
+            }
+            return verified
+        }
+        return nil
+    }
+
     static func load(from directory: URL) throws(BasaltError) -> AldersonConfiguration {
         let configURL = directory.appending(component: "config.json")
-        if FileManager.default.fileExists(atPath: configURL.path) {
+        if PosixIO.lstat(path: configURL.path) != nil {
             do {
-                let data = try Data(contentsOf: configURL)
+                let data = try HubPathContainment.readContainedFile(configURL, under: directory)
                 let decoded = try JSONDecoder().decode(AldersonConfiguration.self, from: data)
                 return try decoded.validated(path: configURL.path)
             } catch let err as BasaltError {
@@ -345,27 +382,38 @@ public extension AldersonConfiguration {
 
     private static func loadFromUpstreamManifest(in directory: URL) throws(BasaltError) -> AldersonConfiguration {
         var config = AldersonConfiguration()
-        if let manifestURL = resolveManifestURL(in: directory) {
+        if let manifestURL = try verifiedManifestURL(in: directory) {
             do {
-                let data = try Data(contentsOf: manifestURL)
+                let data = try PosixIO.readRegularFile(path: manifestURL.path, maxBytes: 16_777_216)
                 let manifest = try JSONDecoder().decode(AldersonManifest.self, from: data)
                 config.apply(manifest)
+            } catch let err as BasaltError {
+                throw err
             } catch {
                 throw .modelConfigurationInvalid(path: manifestURL.path, reason: error.localizedDescription)
             }
-        } else if !FileManager.default.fileExists(atPath: directory.appending(component: "alderson-v3.safetensors").path) {
-            throw .modelConfigurationInvalid(
-                path: directory.path,
-                reason: "missing Alderson config.json, manifest.json, or alderson-v3.safetensors")
+        } else {
+            let upstreamShard = directory.appending(component: "alderson-v3.safetensors")
+            if PosixIO.lstat(path: upstreamShard.path) != nil {
+                guard verifiedInputURL(upstreamShard, under: directory) != nil else {
+                    throw .modelConfigurationInvalid(
+                        path: upstreamShard.path,
+                        reason: "alderson-v3.safetensors escapes model directory or is not a regular file")
+                }
+            } else {
+                throw .modelConfigurationInvalid(
+                    path: directory.path,
+                    reason: "missing Alderson config.json, manifest.json, or alderson-v3.safetensors")
+            }
         }
         return try config.validated(path: directory.path)
     }
 
     static func resolveManifestURL(in directory: URL) -> URL? {
         let root = directory.appending(component: "manifest.json")
-        if FileManager.default.fileExists(atPath: root.path) { return root }
+        if verifiedInputURL(root, under: directory) != nil { return root }
         let nested = directory.appending(path: "onnx/manifest.json")
-        return FileManager.default.fileExists(atPath: nested.path) ? nested : nil
+        return verifiedInputURL(nested, under: directory) != nil ? nested : nil
     }
 
     private mutating func apply(_ manifest: AldersonManifest) {

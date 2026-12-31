@@ -22,56 +22,102 @@ package enum AldersonLoader {
     }
 
     package static func safetensorsFiles(in directory: URL) -> [URL] {
+        (try? verifiedSafetensorsFiles(in: directory)) ?? []
+    }
+
+    package static func verifiedSafetensorsFiles(in directory: URL) throws(BasaltError) -> [URL] {
+        try rootFilesVerified(in: directory).map(\.logical)
+    }
+}
+
+extension AldersonLoader {
+    private static func rootFilesVerified(in directory: URL) throws(BasaltError) -> [(logical: URL, canonical: URL)] {
         let fm = FileManager.default
         let names = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        let rootFiles = names
-            .filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") }
-            .sorted()
-            .map { directory.appending(component: $0) }
-        return rootFiles
+        var verified: [(logical: URL, canonical: URL)] = []
+        for name in names.sorted() where name.hasSuffix(".safetensors") && !name.hasPrefix(".") {
+            let candidate = directory.appending(component: name)
+            guard let resolved = AldersonConfiguration.verifiedInputURL(candidate, under: directory) else {
+                throw .weightsCorrupted(
+                    path: candidate.path,
+                    reason: "alderson safetensors shard escapes model directory or is not a regular file")
+            }
+            verified.append((logical: candidate, canonical: resolved))
+        }
+        return verified
     }
 
     package static func resolveTokenizerDirectory(in directory: URL) -> URL? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: directory.appending(component: "tokenizer.json").path) {
-            return directory
-        }
-        let onnxDir = directory.appending(component: "onnx")
-        if fm.fileExists(atPath: onnxDir.appending(component: "tokenizer.json").path) {
-            return onnxDir
+        try? verifiedTokenizerDirectory(in: directory)
+    }
+
+    package static func verifiedTokenizerDirectory(in directory: URL) throws(BasaltError) -> URL? {
+        let candidates = [directory, directory.appending(component: "onnx")]
+        for candidateDir in candidates {
+            let tokFile = candidateDir.appending(component: "tokenizer.json")
+            guard PosixIO.lstat(path: tokFile.path) != nil else { continue }
+            guard AldersonConfiguration.verifiedInputURL(tokFile, under: directory) != nil else {
+                throw .modelConfigurationInvalid(
+                    path: tokFile.path,
+                    reason: "alderson tokenizer.json escapes model directory or is not a regular file")
+            }
+            for sidecar in ["tokenizer_config.json", "special_tokens_map.json"] {
+                let sidecarURL = candidateDir.appending(component: sidecar)
+                if PosixIO.lstat(path: sidecarURL.path) != nil,
+                   AldersonConfiguration.verifiedInputURL(sidecarURL, under: directory) == nil {
+                    throw .modelConfigurationInvalid(
+                        path: sidecarURL.path,
+                        reason: "alderson \(sidecar) escapes model directory or is not a regular file")
+                }
+            }
+            return candidateDir
         }
         return nil
     }
 
     package static func resolvePrefilterURL(in directory: URL) -> URL? {
-        let fm = FileManager.default
-        let root = directory.appending(component: "stage1_prefilter.bin")
-        if fm.fileExists(atPath: root.path) { return root }
-        let nested = directory.appending(path: "onnx/stage1_prefilter.bin")
-        return fm.fileExists(atPath: nested.path) ? nested : nil
+        try? verifiedPrefilterURL(in: directory)
     }
 
+    package static func verifiedPrefilterURL(in directory: URL) throws(BasaltError) -> URL? {
+        let candidates = [
+            directory.appending(component: "stage1_prefilter.bin"),
+            directory.appending(path: "onnx/stage1_prefilter.bin"),
+        ]
+        for candidate in candidates where PosixIO.lstat(path: candidate.path) != nil {
+            guard let verified = AldersonConfiguration.verifiedInputURL(candidate, under: directory) else {
+                throw .modelConfigurationInvalid(
+                    path: candidate.path,
+                    reason: "alderson stage1_prefilter.bin escapes model directory or is not a regular file")
+            }
+            return verified
+        }
+        return nil
+    }
+}
+
+extension AldersonLoader {
     package static func loadModel(from directory: URL) throws(BasaltError) -> AldersonModel {
         let config = try AldersonConfiguration.load(from: directory)
-        let shards = safetensorsFiles(in: directory)
+        let shards = try rootFilesVerified(in: directory)
         guard !shards.isEmpty else {
             throw .weightsCorrupted(path: directory.path, reason: "no .safetensors shards found for alderson")
         }
         let model = AldersonModel(config)
-        _ = try installQuantizationIfPresent(in: directory, model: model, shards: shards)
+        _ = try installQuantizationIfPresent(in: directory, model: model, shards: shards.map(\.canonical))
         var merged: [String: MLXArray] = [:]
         for shard in shards {
             let arrays: [String: MLXArray]
             do {
-                arrays = try MLX.loadArrays(url: shard)
+                arrays = try MLX.loadArrays(url: shard.logical)
             } catch {
-                throw .weightsCorrupted(path: shard.path, reason: error.localizedDescription)
+                throw .weightsCorrupted(path: shard.logical.path, reason: error.localizedDescription)
             }
             for key in arrays.keys.sorted() {
                 guard let value = arrays[key] else { continue }
                 if merged[key] != nil {
                     throw .weightsCorrupted(
-                        path: shard.path,
+                        path: shard.logical.path,
                         reason: "duplicate alderson tensor key '\(key)' across safetensors shards")
                 }
                 merged[key] = value
@@ -91,7 +137,14 @@ package enum AldersonLoader {
         from directory: URL,
         tokenizerLoader: any TokenizerLoader = DefaultTokenizerLoader()
     ) async -> (any MLXLMCommon.Tokenizer)? {
-        guard let tokDir = resolveTokenizerDirectory(in: directory) else { return nil }
+        try? await loadVerifiedTokenizer(from: directory, tokenizerLoader: tokenizerLoader)
+    }
+
+    package static func loadVerifiedTokenizer(
+        from directory: URL,
+        tokenizerLoader: any TokenizerLoader = DefaultTokenizerLoader()
+    ) async throws(BasaltError) -> (any MLXLMCommon.Tokenizer)? {
+        guard let tokDir = try verifiedTokenizerDirectory(in: directory) else { return nil }
         if let loaded = try? await tokenizerLoader.load(from: tokDir) {
             return loaded
         }
@@ -120,7 +173,7 @@ package enum AldersonLoader {
     ) async throws -> ModelContainer? {
         guard isAldersonDirectory(directory) else { return nil }
         let model = try loadModel(from: directory)
-        let tokenizer = await loadTokenizer(from: directory, tokenizerLoader: tokenizerLoader)
+        let tokenizer = try await loadVerifiedTokenizer(from: directory, tokenizerLoader: tokenizerLoader)
             ?? UniversalBrainDummyTokenizer()
         let context = ModelContext(
             configuration: ModelConfiguration(directory: directory),
@@ -141,8 +194,9 @@ package enum AldersonLoader {
             didQuantize = true
         }
         let cfgURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: cfgURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard PosixIO.lstat(path: cfgURL.path) != nil else { return didQuantize }
+        let data = try HubPathContainment.readContainedFile(cfgURL, under: directory)
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               json["quantization"] != nil || json["quantization_config"] != nil,
               let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: data),
               let perLayer = base.perLayerQuantization else {
@@ -159,9 +213,8 @@ package enum AldersonLoader {
     private static func collectScaleKeys(in shards: [URL]) -> Set<String> {
         var scaleKeys: Set<String> = []
         for shard in shards {
-            let resolved = shard.resolvingSymlinksInPath()
-            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
-            if case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) {
+            let size = (try? FileManager.default.attributesOfItem(atPath: shard.path)[.size] as? Int64) ?? 0
+            if case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: size) {
                 scaleKeys.formUnion(header.tensors.keys.filter { $0.hasSuffix(".scales") })
             }
         }
@@ -199,12 +252,18 @@ public actor AldersonSessionActor {
     public static func load(
         from directory: URL,
         tokenizerLoader: (any TokenizerLoader)? = nil,
-        maxEntities: Int = 10_000
+        maxEntities: Int = 10_000,
+        requireTokenizer: Bool = false
     ) async throws -> AldersonSessionActor {
         let model = try AldersonLoader.loadModel(from: directory)
-        let tokenizer = await AldersonLoader.loadTokenizer(
+        let tokenizer = try await AldersonLoader.loadVerifiedTokenizer(
             from: directory, tokenizerLoader: tokenizerLoader ?? DefaultTokenizerLoader())
-        let prefilter = try AldersonLoader.resolvePrefilterURL(in: directory).map {
+        if requireTokenizer, tokenizer == nil {
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path,
+                reason: "alderson requires tokenizer.json for text scoring")
+        }
+        let prefilter = try AldersonLoader.verifiedPrefilterURL(in: directory).map {
             try AldersonStage1PrefilterCore.load(from: $0, overrideSafeThreshold: model.configuration.prefilterSafeThreshold)
         }
         return AldersonSessionActor(model: model, tokenizer: tokenizer, prefilter: prefilter, maxEntities: maxEntities)
@@ -236,6 +295,9 @@ public actor AldersonSessionActor {
                 details: "alderson: token id \(id) is out of bounds for vocab_size \(vocabSize)")
         }
         let pfScore = prefilter?.score(textForContext)
+        if let pfScore, !pfScore.isFinite {
+            throw .nonFiniteLogits
+        }
         let surface = AldersonEntityFeaturesCore.detectSurface(textForContext, hint: validMeta.surface)
         if allowPrefilterBypass, let pf = prefilter, let s = pfScore, pf.isSafeBypass(s) {
             return AldersonScoreResult(
@@ -259,7 +321,15 @@ public actor AldersonSessionActor {
         guard let tokenizer else {
             throw .invalidRequestStructure(details: "alderson: tokenizer not loaded; supply token IDs or include tokenizer.json")
         }
-        let ids = tokenizer.encode(text: text, addSpecialTokens: true).map(Int32.init)
+        let encodedIds = tokenizer.encode(text: text, addSpecialTokens: true)
+        var ids: [Int32] = []
+        ids.reserveCapacity(encodedIds.count)
+        for rawId in encodedIds {
+            guard let id = Int32(exactly: rawId) else {
+                throw .invalidRequestStructure(details: "alderson: token id \(rawId) overflows Int32")
+            }
+            ids.append(id)
+        }
         return try scoreTokens(ids, textForContext: text, meta: validMeta, allowPrefilterBypass: allowPrefilterBypass)
     }
 

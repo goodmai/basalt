@@ -176,6 +176,19 @@ struct AldersonModelTests {
 }
 
 extension AldersonModelTests {
+    @Test
+    func encoderReferenceCoverage() throws {
+        let reference = try EncoderReference.load()
+        try #require(reference.batches.count == 11)
+        for (index, batch) in reference.batches.enumerated() {
+            let rows = index == 10 ? 2 : 1
+            #expect(batch.logit.count == rows)
+            #expect(batch.emb.count == 256 * rows)
+            #expect(batch.logit.allSatisfy { $0.isFinite })
+            #expect(batch.emb.allSatisfy { $0.isFinite })
+        }
+    }
+
     @Test(
         "Real Alderson v3 weights match onnxruntime golden reference and produce verified MACaQ 3-bit and 4-bit packs",
         .enabled(if: ProcessInfo.processInfo.environment["BASALT_E2E_ALDERSON_DIR"] != nil)
@@ -185,53 +198,22 @@ extension AldersonModelTests {
         let srcPath = try #require(env["BASALT_E2E_ALDERSON_DIR"])
         let goldenPath = try #require(env["BASALT_E2E_ALDERSON_GOLDEN"])
         let srcURL = URL(fileURLWithPath: srcPath)
-        let golden = try JSONDecoder().decode(GoldenFixture.self, from: Data(contentsOf: URL(fileURLWithPath: goldenPath)))
+        let goldenURL = URL(fileURLWithPath: goldenPath)
+        let reference = try EncoderReference.load()
+        try #require(QualityReference.sha256(of: goldenURL) == reference.goldenSHA256)
+        let weightsURL = srcURL.appending(component: "alderson-v3.safetensors")
+        try #require(QualityReference.sha256(of: weightsURL) == reference.checkpointSHA256)
+        let golden = try JSONDecoder().decode(GoldenFixture.self, from: Data(contentsOf: goldenURL))
 
         let pfURL = try #require(AldersonLoader.resolvePrefilterURL(in: srcURL))
         let pf = try AldersonStage1PrefilterCore.load(from: pfURL, overrideSafeThreshold: -1.65)
-        var maxPfErr: Float = 0
-        for sample in golden.prefilterSamples {
-            let err = abs(pf.score(sample.text) - sample.score)
-            maxPfErr = max(maxPfErr, err)
-        }
-        #expect(maxPfErr < 1e-4)
-
+        try #require(golden.prefilterSamples.count == 7)
+        let maxPfErr = try requireMaxError(
+            golden.prefilterSamples.map { pf.score($0.text) }, golden.prefilterSamples.map(\.score))
         let model = try AldersonLoader.loadModel(from: srcURL)
-        var maxEmbErr: Float = 0
-        var maxLogitErr: Float = 0
-        for sample in golden.samples {
-            let ids = MLXArray(sample.inputIds.map(Int32.init), [1, sample.inputIds.count])
-            let mask = MLXArray(sample.attentionMask.map(Float.init), [1, sample.attentionMask.count])
-            let (emb, logit) = model.encode(inputIds: ids, attentionMask: mask)
-            eval(emb, logit)
-            let gotEmb = emb.asArray(Float.self)
-            let gotLogit = logit.asArray(Float.self)[0]
-            maxLogitErr = max(maxLogitErr, abs(gotLogit - sample.baseLogit))
-            for idx in 0 ..< sample.eventEmb.count {
-                maxEmbErr = max(maxEmbErr, abs(gotEmb[idx] - sample.eventEmb[idx]))
-            }
-        }
-        #expect(maxLogitErr < 2e-3)
-        #expect(maxEmbErr < 3e-3)
-
-        var state = model.zeroEntityState(batch: 1, dtype: .float32)
-        var maxStepErr: Float = 0
-        for step in golden.stateSequence {
-            let out = model.stepState(
-                eventEmb: MLXArray(step.uT, [1, step.uT.count]),
-                contextFeatures: MLXArray(step.fT, [1, step.fT.count]),
-                dtSeconds: MLXArray([step.dtT]),
-                statePrev: state,
-                baseLogit: MLXArray([step.zBaseT]))
-            eval(out.eventLogit, out.entityLogit, out.stageLogits, out.surpriseNorm, out.nextState)
-            maxStepErr = max(maxStepErr, abs(out.eventLogit.asArray(Float.self)[0] - step.eventLogit))
-            maxStepErr = max(maxStepErr, abs(out.entityLogit.asArray(Float.self)[0] - step.entityLogit))
-            for (a, b) in zip(out.stageLogits.asArray(Float.self), step.stageLogits) {
-                maxStepErr = max(maxStepErr, abs(a - b))
-            }
-            state = out.nextState
-        }
-        #expect(maxStepErr < 1e-4)
+        let errors = try verifyEncoder(model, golden: golden, reference: reference)
+        let maxStepErr = try verifyTrace(model, steps: golden.stateSequence)
+        try reportParity(maxPfErr: maxPfErr, errors: errors, maxStepErr: maxStepErr)
 
         if let outRoot = env["BASALT_E2E_ALDERSON_OUT_DIR"] {
             try await exportAndScoreRealMACaQPacks(
@@ -241,9 +223,149 @@ extension AldersonModelTests {
 }
 
 private extension AldersonModelTests {
+    func reportParity(
+        maxPfErr: Float,
+        errors: (logit: Float, emb: Float, upstreamLogit: Float, upstreamEmb: Float),
+        maxStepErr: Float
+    ) throws {
+        print("Alderson max absolute errors ALPF=\(maxPfErr) logit=\(errors.logit) embedding=\(errors.emb) step=\(maxStepErr)")
+        print("Alderson vs embedded ONNX weights logit=\(errors.upstreamLogit) embedding=\(errors.upstreamEmb)")
+        try #require(errors.upstreamLogit <= 1e-3)
+        try #require(maxPfErr <= 1e-5)
+        try #require(errors.logit <= 1e-3)
+        try #require(errors.emb <= 1e-3)
+        try #require(maxStepErr <= 1e-5)
+    }
+
+    func requireMaxError(_ actual: [Float], _ reference: [Float]) throws -> Float {
+        try #require(!reference.isEmpty)
+        try #require(actual.count == reference.count)
+        let deltas = zip(actual, reference).map { abs($0.0 - $0.1) }
+        try #require(deltas.allSatisfy { $0.isFinite })
+        return try #require(deltas.max())
+    }
+
+    func verifyEncoder(
+        _ model: AldersonModel, golden: GoldenFixture, reference: EncoderReference
+    ) throws -> (logit: Float, emb: Float, upstreamLogit: Float, upstreamEmb: Float) {
+        try #require(golden.samples.count == 7)
+        let edgeMasks = [
+            "len3_unpadded": [[1, 1, 1]],
+            "len4_exact": [[1, 1, 1, 1]],
+            "len5_padded_mask": [[1, 1, 1, 1, 0]],
+            "batch2_mixed": [[1, 1, 1, 1, 1, 1], [1, 1, 0, 0, 0, 0]],
+        ]
+        try #require(golden.edgeCases.map(\.name).sorted() == edgeMasks.keys.sorted())
+        for edge in golden.edgeCases {
+            try #require(edge.attentionMask == edgeMasks[edge.name])
+        }
+        let singles = golden.samples.map { sample in
+            GoldenBatch(
+                name: "single", inputIds: [sample.inputIds], attentionMask: [sample.attentionMask],
+                eventEmb: [sample.eventEmb], baseLogit: [sample.baseLogit])
+        }
+        var maxLogit: Float = 0
+        var maxEmb: Float = 0
+        var upstreamLogit: Float = 0
+        var upstreamEmb: Float = 0
+        let batches = singles + golden.edgeCases
+        try #require(reference.batches.count == batches.count)
+        for (batch, checkpoint) in zip(batches, reference.batches) {
+            let count = batch.inputIds.count
+            let length = try #require(batch.inputIds.first?.count)
+            try #require((1...model.configuration.maxLength).contains(length))
+            try #require(batch.inputIds.allSatisfy { $0.count == length })
+            try #require(batch.attentionMask.count == count)
+            try #require(batch.attentionMask.allSatisfy { $0.count == length })
+            try #require(batch.eventEmb.count == count)
+            try #require(batch.eventEmb.allSatisfy { $0.count == model.configuration.hiddenSize })
+            try #require(batch.baseLogit.count == count)
+            let tokens = batch.inputIds.flatMap { $0 }
+            try #require(tokens.allSatisfy { $0 >= 0 && Int($0) < model.configuration.vocabSize })
+            let ids = MLXArray(tokens, [count, length])
+            let mask = MLXArray(batch.attentionMask.joined().map(Float.init), [count, length])
+            let (emb, logit) = model.encode(inputIds: ids, attentionMask: mask)
+            eval(emb, logit)
+            let logits = logit.asArray(Float.self)
+            let embeddings = emb.asArray(Float.self)
+            maxLogit = max(maxLogit, try requireMaxError(logits, checkpoint.logit))
+            maxEmb = max(maxEmb, try requireMaxError(embeddings, checkpoint.emb))
+            upstreamLogit = max(upstreamLogit, try requireMaxError(logits, batch.baseLogit))
+            upstreamEmb = max(upstreamEmb, try requireMaxError(embeddings, batch.eventEmb.flatMap { $0 }))
+        }
+        return (maxLogit, maxEmb, upstreamLogit, upstreamEmb)
+    }
+
+    func verifyTrace(_ model: AldersonModel, steps: [GoldenStateStep]) throws -> Float {
+        try #require(steps.map(\.step) == [0, 1, 2, 3])
+        let config = model.configuration
+        var state = model.zeroEntityState(batch: 1, dtype: .float32)
+        var maxStepErr: Float = 0
+        for step in steps {
+            try #require(step.uT.count == config.hiddenSize)
+            try #require(step.fT.count == config.ctxDim)
+            try #require(step.stageLogits.count == config.numStages)
+            try #require(step.surpriseNorm.count == config.stateHeads)
+            let out = model.stepState(
+                eventEmb: MLXArray(step.uT, [1, step.uT.count]),
+                contextFeatures: MLXArray(step.fT, [1, step.fT.count]),
+                dtSeconds: MLXArray([step.dtT]),
+                statePrev: state,
+                baseLogit: MLXArray([step.zBaseT]))
+            eval(out.eventLogit, out.entityLogit, out.stageLogits, out.surpriseNorm, out.nextState)
+            let actual = [
+                out.eventLogit.asArray(Float.self), out.entityLogit.asArray(Float.self),
+                out.stageLogits.asArray(Float.self), out.surpriseNorm.asArray(Float.self),
+            ]
+            let expected = [[step.eventLogit], [step.entityLogit], step.stageLogits, step.surpriseNorm]
+            for (values, target) in zip(actual, expected) {
+                maxStepErr = max(maxStepErr, try requireMaxError(values, target))
+            }
+            maxStepErr = max(maxStepErr, try verifyState(out.nextState, config: config, step: step))
+            state = out.nextState
+        }
+        return maxStepErr
+    }
+
+    func verifyState(_ next: MLXArray, config: AldersonConfiguration, step: GoldenStateStep) throws -> Float {
+        try #require(next.shape == [1, config.stateHeads, config.stateHeadDim])
+        let values = next.asArray(Float.self)
+        try #require(values.allSatisfy { $0.isFinite })
+        let norm = Float(values.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot())
+        var error = try requireMaxError([norm], [step.nextStateNorm])
+        let register = config.assocMatrixSize
+        let offsets = [0, register, register + config.registerSlots]
+        let targets = [step.headPrefix, step.firstRegisterPrefix, step.secondRegisterPrefix]
+        for (start, target) in zip(offsets, targets) {
+            try #require(target.count == 8)
+            try #require(start + target.count <= config.stateHeadDim)
+            error = max(error, try requireMaxError(Array(values[start..<(start + target.count)]), target))
+        }
+        return error
+    }
+}
+
+private extension AldersonModelTests {
+    struct EncoderReference: Decodable {
+        struct Output: Decodable {
+            let logit: [Float]
+            let emb: [Float]
+        }
+
+        let goldenSHA256: String
+        let checkpointSHA256: String
+        let batches: [Output]
+
+        static func load() throws -> Self {
+            let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appending(path: "Fixtures/golden/Alderson/encoder.json")
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        }
+    }
+
     struct GoldenSample: Decodable {
         let text: String
-        let inputIds: [Int]
+        let inputIds: [Int32]
         let attentionMask: [Int]
         let eventEmb: [Float]
         let baseLogit: Float
@@ -257,7 +379,29 @@ private extension AldersonModelTests {
         }
     }
 
+    struct GoldenBatch: Decodable {
+        let name: String
+        let inputIds: [[Int32]]
+        let attentionMask: [[Int]]
+        let eventEmb: [[Float]]
+        let baseLogit: [Float]
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case inputIds = "input_ids"
+            case attentionMask = "attention_mask"
+            case eventEmb = "event_emb"
+            case baseLogit = "base_logit"
+        }
+    }
+
     struct GoldenStateStep: Decodable {
+        let step: Int
+        let surpriseNorm: [Float]
+        let nextStateNorm: Float
+        let headPrefix: [Float]
+        let firstRegisterPrefix: [Float]
+        let secondRegisterPrefix: [Float]
         let uT: [Float]
         let fT: [Float]
         let dtT: Float
@@ -267,6 +411,12 @@ private extension AldersonModelTests {
         let stageLogits: [Float]
 
         enum CodingKeys: String, CodingKey {
+            case step
+            case surpriseNorm = "surprise_norm"
+            case nextStateNorm = "next_state_norm"
+            case headPrefix = "next_state_head0_first8"
+            case firstRegisterPrefix = "next_state_reg1_first8"
+            case secondRegisterPrefix = "next_state_reg2_first8"
             case uT = "u_t"
             case fT = "f_t"
             case dtT = "dt_t"
@@ -286,7 +436,7 @@ private extension AldersonModelTests {
         let id: String
         let label: String
         let category: String
-        let inputIds: [Int]
+        let inputIds: [Int32]
         let baseLogit: Float
 
         enum CodingKeys: String, CodingKey {
@@ -298,12 +448,14 @@ private extension AldersonModelTests {
 
     struct GoldenFixture: Decodable {
         let samples: [GoldenSample]
+        let edgeCases: [GoldenBatch]
         let stateSequence: [GoldenStateStep]
         let prefilterSamples: [GoldenPrefilter]
         let sqlInTextRawEncoder: [GoldenSQLCase]
 
         enum CodingKeys: String, CodingKey {
             case samples
+            case edgeCases = "edge_cases"
             case stateSequence = "state_sequence"
             case prefilterSamples = "prefilter_samples"
             case sqlInTextRawEncoder = "sql_in_text_raw_encoder"
@@ -333,7 +485,8 @@ private extension AldersonModelTests {
             let conv = try await UniversalModelConverter.convertToDirectory(
                 request: req, sourceURL: srcURL, outputURL: outDir) { _ in }
             let qModel = try AldersonLoader.loadModel(from: outDir)
-            let metrics = evaluateSQLCases(model: qModel, cases: golden.sqlInTextRawEncoder)
+            try #require(golden.sqlInTextRawEncoder.count == 120)
+            let metrics = try evaluateSQLCases(model: qModel, cases: golden.sqlInTextRawEncoder)
             let minAgree = bits == 4 ? 0.94 : 0.90
             #expect(metrics.signAgreement >= minAgree)
             reports.append([
@@ -359,7 +512,7 @@ private extension AldersonModelTests {
     func evaluateSQLCases(
         model: AldersonModel,
         cases: [GoldenSQLCase]
-    ) -> (signAgreement: Double, meanAbsDelta: Double, maxAbsDelta: Double, atkPos: Int, atkTotal: Int, benNeg: Int, benTotal: Int, p50Ms: Double, p99Ms: Double) {
+    ) throws -> (signAgreement: Double, meanAbsDelta: Double, maxAbsDelta: Double, atkPos: Int, atkTotal: Int, benNeg: Int, benTotal: Int, p50Ms: Double, p99Ms: Double) {
         var agree = 0
         var sumDelta = 0.0
         var maxDelta = 0.0
@@ -367,7 +520,9 @@ private extension AldersonModelTests {
         var latencies: [Double] = []
         latencies.reserveCapacity(cases.count)
         for item in cases {
-            let ids = MLXArray(item.inputIds.map(Int32.init), [1, item.inputIds.count])
+            try #require((1...model.configuration.maxLength).contains(item.inputIds.count))
+            try #require(item.inputIds.allSatisfy { $0 >= 0 && Int($0) < model.configuration.vocabSize })
+            let ids = MLXArray(item.inputIds, [1, item.inputIds.count])
             let mask = MLXArray.ones([1, item.inputIds.count], dtype: .float32)
             let t0 = ContinuousClock.now
             let (emb, logit) = model.encode(inputIds: ids, attentionMask: mask)
@@ -375,7 +530,10 @@ private extension AldersonModelTests {
             let dt = ContinuousClock.now - t0
             let ms = Double(dt.components.seconds) * 1000.0 + Double(dt.components.attoseconds) / 1e15
             latencies.append(ms)
-            let got = logit.asArray(Float.self)[0]
+            let logits = logit.asArray(Float.self)
+            try #require(logits.count == 1)
+            let got = try #require(logits.first)
+            try #require(got.isFinite)
             let delta = abs(Double(got) - Double(item.baseLogit))
             sumDelta += delta
             maxDelta = max(maxDelta, delta)

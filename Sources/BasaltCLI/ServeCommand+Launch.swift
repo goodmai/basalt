@@ -29,6 +29,7 @@ struct ServerLaunch: Sendable {
     var postizBaseURL: String? = nil
     var caleCartridges: CaleCartridgesControl? = nil
     var microJev: MicroJevGuardrailControl? = nil
+    var aldersonGuardrail: AldersonGuardrailControl? = nil
 }
 
 extension ServerLaunch {
@@ -52,6 +53,7 @@ extension ServeCommand {
         }
         try sessionLog.validateRetention()
         try wave9.cale.validate()
+        try wave9.alderson.validate()
         if network.announceReady, mcp { throw ValidationError("--announce-ready writes to stdout, which --mcp uses for JSON-RPC; use one or the other") }
         let adapterSpecs = try Self.adapterSources(adapters)
         try validateHarnessRouting(registeredAdapters: Set(adapterSpecs.keys))
@@ -229,6 +231,7 @@ extension ServeCommand {
             .withModelHub(.live(converter: UniversalModelConverter(), composer: UniversalAdapterComposer()))
             .withCaleCartridges(launch.caleCartridges)
             .withMicroJev(launch.microJev)
+            .withAldersonGuardrail(launch.aldersonGuardrail)
             .withWave21Services(wave21)
             .withResearchTools(launch.researchTools, filter: launch.toolFilter)
             .withReadyHandler(launch.readyHandler)

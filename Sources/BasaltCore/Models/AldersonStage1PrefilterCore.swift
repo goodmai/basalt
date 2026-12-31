@@ -19,10 +19,15 @@ public struct AldersonStage1PrefilterCore: Sendable, Equatable {
                 path: "stage1_prefilter",
                 reason: "invalid ALPF dim=\(dim); expected power of two <= \(Self.maxDim)")
         }
-        guard weights.count == dim, bias.isFinite, safeThreshold.isFinite else {
+        guard weights.count == dim else {
             throw .modelConfigurationInvalid(
                 path: "stage1_prefilter",
                 reason: "ALPF weight count \(weights.count) does not match dim \(dim)")
+        }
+        guard bias.isFinite, safeThreshold.isFinite, weights.allSatisfy(\.isFinite) else {
+            throw .modelConfigurationInvalid(
+                path: "stage1_prefilter",
+                reason: "ALPF bias, threshold and weights must be finite")
         }
         self.dim = dim
         self.bias = bias
@@ -34,9 +39,14 @@ public struct AldersonStage1PrefilterCore: Sendable, Equatable {
         from url: URL,
         overrideSafeThreshold: Float? = nil
     ) throws(BasaltError) -> AldersonStage1PrefilterCore {
+        guard url.isFileURL else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "ALPF requires a local file")
+        }
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            data = try PosixIO.readRegularFile(
+                path: url.resolvingSymlinksInPath().path,
+                maxBytes: headerBytes + maxDim * 2)
         } catch {
             throw .modelConfigurationInvalid(path: url.path, reason: error.localizedDescription)
         }
@@ -48,11 +58,10 @@ public struct AldersonStage1PrefilterCore: Sendable, Equatable {
         path: String = "stage1_prefilter.bin",
         overrideSafeThreshold: Float? = nil
     ) throws(BasaltError) -> AldersonStage1PrefilterCore {
-        guard data.count >= headerBytes,
-              data[0] == magic[0], data[1] == magic[1], data[2] == magic[2], data[3] == magic[3] else {
+        guard data.count >= headerBytes, data.starts(with: magic) else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid ALPF prefilter header")
         }
-        let dim = Int(readUInt32LE(data, offset: 4))
+        let dim = Int(readUInt32LE(data, offset: data.startIndex + 4))
         guard dim > 0, (dim & (dim - 1)) == 0, dim <= maxDim else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid ALPF dim=\(dim)")
         }
@@ -62,12 +71,15 @@ public struct AldersonStage1PrefilterCore: Sendable, Equatable {
                 path: path,
                 reason: "ALPF byte length \(data.count) does not match expected \(expectedBytes)")
         }
-        let bias = Float(bitPattern: readUInt32LE(data, offset: 8))
-        let fileThreshold = Float(bitPattern: readUInt32LE(data, offset: 12))
+        let bias = Float(bitPattern: readUInt32LE(data, offset: data.startIndex + 8))
+        let fileThreshold = Float(bitPattern: readUInt32LE(data, offset: data.startIndex + 12))
+        guard fileThreshold.isFinite else {
+            throw .modelConfigurationInvalid(path: path, reason: "ALPF file threshold must be finite")
+        }
         let resolvedThreshold = overrideSafeThreshold ?? fileThreshold
         var weights = [Float]()
         weights.reserveCapacity(dim)
-        var offset = headerBytes
+        var offset = data.startIndex + headerBytes
         for _ in 0 ..< dim {
             let bits = UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
             weights.append(Float(Float16(bitPattern: bits)))
@@ -101,7 +113,7 @@ public struct AldersonStage1PrefilterCore: Sendable, Equatable {
     }
 
     public func isSafeBypass(_ score: Float) -> Bool {
-        score <= safeThreshold
+        score.isFinite && score <= safeThreshold
     }
 }
 
