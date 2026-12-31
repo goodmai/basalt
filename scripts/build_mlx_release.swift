@@ -436,7 +436,7 @@ private func validatedBinDirectory(_ rawOutput: String, root: URL) throws -> URL
 }
 
 private func buildOptimizedBinary(root: URL, headerURL: URL) throws -> URL {
-    writeStderr("Experimental Release: defines NDEBUG target-wide for Cmlx C++ (disables assertions and Metal graph validation).")
+    writeStderr("Experimental Release: forces NDEBUG target-wide via -include mlx_release.h (Cmlx Release already defines NDEBUG via mlx-swift #537).")
     let baseArgs = [
         "build",
         "--scratch-path", ".build/mlx-release",

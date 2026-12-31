@@ -93,11 +93,17 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 "$BIN" serve --model mlx-community/gemma-4-e4b-it-4bit --mcp
 ```
 
-### 实验性 MLX Release 构建（Apple Silicon）
+### MLX 验证与 Release 构建（Apple Silicon）
 
-完成上面的源码构建和 Metal 步骤后，在仓库根目录运行 `./scripts/build_mlx_release.swift`。输出的最后一行会显示优化后的 CLI 路径。请直接运行该二进制文件。如果匹配的 Metal 库位于其他位置，请将其路径作为唯一参数传给脚本。
+常规 Release 构建会为 MLX 的 C++ 目标（`Cmlx`）定义 `NDEBUG`，从而禁用断言、缓冲区生命周期检查和输出数据检查。排查输出错误或内存错误时，请构建启用这些检查的 Debug 版 CLI：
 
-此构建需要手动启用。它为 MLX 的 Metal C++ 目标定义 `NDEBUG`，以减少每次操作的验证开销。这会禁用 MLX 断言、缓冲区生命周期检查和输出数据检查。排查输出错误或内存错误时，请使用标准构建。脚本使用 `.build/mlx-release` 目录，不会更改常规的 Debug 和 Release 构建。性能取决于模型和硬件。
+```sh
+swift build -c debug --product Basalt
+./scripts/build_metal.swift
+BIN="$(swift build -c debug --show-bin-path)/Basalt"
+```
+
+如需单独构建 Release 版、检查符号并生成二进制文件和 Metal 库的清单，请在完成 Metal 步骤后运行 `./scripts/build_mlx_release.swift`。脚本使用 `.build/mlx-release` 目录，最后一行会显示 CLI 路径。如果匹配的 Metal 库位于其他位置，请将其路径作为唯一参数传给脚本。
 
 ### 一键启动器：`./basalt-claude`
 

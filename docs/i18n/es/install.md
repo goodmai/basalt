@@ -102,11 +102,17 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 "$BIN" serve --model mlx-community/gemma-4-e4b-it-4bit --mcp
 ```
 
-### Compilación experimental de MLX en modo Release (Apple Silicon)
+### Comprobaciones de MLX y compilaciones Release (Apple Silicon)
 
-Tras compilar desde el código fuente y completar el paso de Metal descrito arriba, ejecuta `./scripts/build_mlx_release.swift` desde la raíz del repositorio. La última línea de la salida indica la ruta de la CLI optimizada. Ejecuta ese binario directamente. Si la biblioteca de Metal correspondiente está en otra ubicación, pasa su ruta al script como único argumento.
+La compilación Release habitual define `NDEBUG` para el objetivo de C++ de MLX (`Cmlx`). Esto desactiva las aserciones y las comprobaciones de la vida útil de los búferes y de los datos de salida. Para investigar resultados incorrectos o errores de memoria, compila la CLI en modo Debug con estas comprobaciones activadas:
 
-Esta compilación opcional define `NDEBUG` para el objetivo de C++ de Metal de MLX a fin de reducir el coste de la validación en cada operación. Desactiva las aserciones de MLX y las comprobaciones del tiempo de vida de los búferes y de los datos de salida. Usa la compilación estándar para depurar resultados incorrectos o errores de memoria. El script usa `.build/mlx-release` y deja intactas las compilaciones habituales de Debug y Release. El rendimiento depende del modelo y del hardware.
+```sh
+swift build -c debug --product Basalt
+./scripts/build_metal.swift
+BIN="$(swift build -c debug --show-bin-path)/Basalt"
+```
+
+Para crear una compilación Release independiente que compruebe los símbolos y genere un manifiesto del binario y la biblioteca de Metal, ejecuta `./scripts/build_mlx_release.swift` después del paso de Metal. El script usa `.build/mlx-release` e imprime la ruta de la CLI en la última línea. Si la biblioteca de Metal correspondiente está en otra ubicación, pasa su ruta como único argumento.
 
 ### Lanzador con un solo comando: `./basalt-claude`
 
