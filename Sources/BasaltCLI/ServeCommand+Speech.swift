@@ -123,7 +123,7 @@ extension ServeCommand {
         var duplexTransferred = false
         defer { if !duplexTransferred { await withTaskCancellationShield { await activeDuplex?.unload() } } }
         var activeImage = try await loadImageSynthesizer(gate: boot.orchestrator.gate)
-        let activeVideo = try await loadVideoSynthesizer()
+        let (activeVideo, activeAlderson) = (try await loadVideoSynthesizer(), try await loadAldersonGuardrail())
         if let host, let system = await host.registry.system(ComposeSpec.defaultPipeline) {
             (stages, decisions) = (system.stages, system.decisions)
             if activeSpeech == nil { activeSpeech = system.speech }
@@ -137,7 +137,7 @@ extension ServeCommand {
         if startMCP  { log("MCP → JSON-RPC 2.0 on stdin/stdout") }
         let runtime = DirectServeRuntimeBundle(
             embeddings: embeddings, decisions: decisions, stages: stages,
-            pipelines: host?.registry, compose: host.map(\.control), caleCartridges: cale.cartridges
+            pipelines: host?.registry, compose: host.map(\.control), caleCartridges: cale.cartridges, aldersonGuardrail: activeAlderson
         )
         let media = DirectServeMediaBundle(speech: activeSpeech, duplex: activeDuplex, image: activeImage, video: activeVideo)
         let launch = try buildDirectLaunch(boot: boot, startREST: startREST, startMCP: startMCP, runtime: runtime, media: media)

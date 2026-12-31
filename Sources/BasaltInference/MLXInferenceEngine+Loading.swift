@@ -101,6 +101,7 @@ extension MLXInferenceEngine {
         await SAM3VideoModel.registerAliases()
         await SAM3DBodyDINOv3Model.registerAliases()
         await UniversalBrainBaseModel.registerAliases()
+        await AldersonModel.registerAliases()
         await LTX25AVDiTModel.registerAliases()
         await Ideogram46Model.registerAliases()
         await Flux3KleinModel.registerAliases()
@@ -530,6 +531,7 @@ extension MLXInferenceEngine {
         if KandinskyImageSR2Loader.isKandinskySR2Directory(directory) { return (true, KandinskyImageSR2Configuration.modelType) }
         if Flux3KleinLoader.isRealFlux3Directory(directory) { return (true, Flux3KleinConfiguration.modelType) }
         if Ideogram46Loader.isIdeogram46Directory(directory) { return (true, Ideogram46Configuration.modelType) }
+        if AldersonLoader.isAldersonDirectory(directory) { return (true, AldersonConfiguration.modelType) }
         if let type = try? CaleNativeLoader.rawCoreType(at: directory) { return (true, type) }
         return (false, nil)
     }
@@ -575,11 +577,8 @@ extension MLXInferenceEngine {
             throw error.asBasaltError
         }
         let observed = ObservedStartupPlan(
-            manifestSHA256: manifestSHA,
-            availableUMABytes: SystemProfiler.availableSystemMemory(),
-            activeKernels: activeKernels,
-            perLayerBitwidth: perLayerBits,
-            tieredKVTier: kvTier
+            manifestSHA256: manifestSHA, availableUMABytes: SystemProfiler.availableSystemMemory(),
+            activeKernels: activeKernels, perLayerBitwidth: perLayerBits, tieredKVTier: kvTier
         )
         _ = try LockfileVerifier.resolveLockfileHook(modelDirectory: directory, lockfilePath: nil, observed: observed)
     }

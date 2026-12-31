@@ -46,6 +46,7 @@ struct DirectServeRuntimeBundle: Sendable {
     let pipelines: PipelineRegistry?
     let compose: ComposeControl?
     let caleCartridges: CaleCartridgesControl?
+    var aldersonGuardrail: AldersonGuardrailControl? = nil
 }
 
 struct DirectServeMediaBundle: Sendable {
@@ -134,6 +135,7 @@ extension ServeCommand {
             postizBaseURL: mcpOptions.resolvedPostizBaseURL()
         )
         launch.caleCartridges = runtime.caleCartridges
+        launch.aldersonGuardrail = runtime.aldersonGuardrail
         return launch
     }
 }

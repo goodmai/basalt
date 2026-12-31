@@ -206,6 +206,10 @@ extension MLXInferenceEngine {
             logger.info("Universal Brain Base encoder: \(directory.lastPathComponent) loaded for EEG/MEG/iEEG/fMRI/fNIRS encoding")
             return brain
         }
+        if let alderson = try await AldersonLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("Alderson security telemetry classifier: \(directory.lastPathComponent) loaded resident")
+            return alderson
+        }
         if let audio = try await GigaChatAudioLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio

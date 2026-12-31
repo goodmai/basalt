@@ -541,6 +541,12 @@ extension UniversalSourceReader {
             return (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any]
                 ?? ["model_type": MagentaRealtime3Configuration.modelType]
         }
+        if AldersonLoader.isAldersonDirectory(directory) {
+            let cfg = try AldersonConfiguration.load(from: directory)
+            let encoded = try JSONEncoder().encode(cfg)
+            return (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any]
+                ?? ["model_type": AldersonConfiguration.modelType]
+        }
         throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "missing config.json")
     }
 
@@ -563,6 +569,9 @@ extension UniversalSourceReader {
             }
             if let magentaDet = detectMagentaUpstreamCheckpoint(at: directory) {
                 return ([:], magentaDet)
+            }
+            if AldersonConfiguration.isUpstreamDirectory(directory) {
+                return ([:], DetectedSourceCheckpoint(format: "dense:f16", effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false))
             }
             if MLXInferenceEngine.detectRawHNetConversionDirectory(at: directory) {
                 let ptBytes = hnetCheckpointBytes(in: directory)
