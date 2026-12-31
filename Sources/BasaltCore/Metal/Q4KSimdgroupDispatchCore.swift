@@ -21,7 +21,7 @@ public enum Q4KActivationPrecision: String, Sendable, Codable, Equatable, CaseIt
     }
 }
 
-public enum Q4KDispatchFallbackReason: String, Sendable, Codable, Equatable, CaseIterable {
+public enum Q4KDispatchFallbackReason: String, Error, Sendable, Codable, Equatable, CaseIterable {
     case nonGPUDevice = "non_gpu_device"
     case invalidDimensions = "invalid_dimensions"
     case invalidExpertCount = "invalid_expert_count"
@@ -64,7 +64,8 @@ public struct Q4KByteStrides: Sendable, Codable, Equatable {
     public func checkedExpertByteOffset(expertIndex: Int) -> UInt64? {
         guard expertIndex >= 0, expertIndex < expertCount else { return nil }
         let (offset, overflow) = UInt64(expertIndex).multipliedReportingOverflow(by: matrixByteStride)
-        guard !overflow, offset < totalWeightBytes || matrixByteStride == 0 else { return nil }
+        guard !overflow, matrixByteStride > 0, matrixByteStride <= totalWeightBytes,
+              offset <= totalWeightBytes - matrixByteStride else { return nil }
         return offset
     }
 
@@ -75,7 +76,9 @@ public struct Q4KByteStrides: Sendable, Codable, Equatable {
         else { return nil }
         let (rowOffset, ov1) = UInt64(outputRow).multipliedReportingOverflow(by: rowByteStride)
         let (blkOffset, ov2) = UInt64(blockIndex).multipliedReportingOverflow(by: UInt64(Q4KDispatchPolicy.blockBytes))
-        guard !ov1, !ov2 else { return nil }
+        let bytes = UInt64(Q4KDispatchPolicy.blockBytes)
+        guard !ov1, !ov2, bytes <= rowByteStride, blkOffset <= rowByteStride - bytes,
+              rowByteStride <= matrixByteStride, rowOffset <= matrixByteStride - rowByteStride else { return nil }
         let (inMatrix, ov3) = rowOffset.addingReportingOverflow(blkOffset)
         guard !ov3, inMatrix < matrixByteStride else { return nil }
         let (total, ov4) = expertBase.addingReportingOverflow(inMatrix)
@@ -92,11 +95,16 @@ public struct Q4KDispatchGrid: Sendable, Codable, Equatable {
     public let rowTile: Int
 
     public var threadgroupSize: Int {
-        threadgroupX * threadgroupY
+        Self.checkedProduct(threadgroupX, threadgroupY)
     }
 
     public var threadgroupMemoryBytes: Int {
-        rowTile > 1 ? rowTile * Q4KDispatchPolicy.stagedRowStrideFloats * 4 : 0
+        rowTile == 1 ? 0 : Self.checkedProduct(rowTile, Q4KDispatchPolicy.stagedRowStrideFloats * 4)
+    }
+
+    private static func checkedProduct(_ a: Int, _ b: Int) -> Int {
+        let (size, overflow) = a.multipliedReportingOverflow(by: b)
+        return a > 0 && b > 0 && !overflow ? size : .max
     }
 
     public init(
@@ -444,7 +452,7 @@ public enum GlimmerCPUEmbedOffloadPolicy: Sendable {
     public static func checkedRowByteOffset(tokenId: Int, vocabSize: Int, rowBytes: UInt64) -> UInt64? {
         guard vocabSize > 0, tokenId >= 0, tokenId < vocabSize, rowBytes > 0 else { return nil }
         let (offset, overflow) = UInt64(tokenId).multipliedReportingOverflow(by: rowBytes)
-        return overflow ? nil : offset
+        return !overflow && offset <= UInt64.max - rowBytes ? offset : nil
     }
 
     public static func validateRowGather(
@@ -486,7 +494,7 @@ public enum Q4KCPUReference: Sendable {
         block: [UInt8],
         offset: Int = 0
     ) -> (scale: UInt8, min: UInt8)? {
-        guard (0 ..< 8).contains(subBlock), offset >= 0, offset + blockBytes <= block.count else {
+        guard (0 ..< 8).contains(subBlock), offset >= 0, offset <= block.count - blockBytes else {
             return nil
         }
         let sBase = offset + 4
@@ -500,7 +508,7 @@ public enum Q4KCPUReference: Sendable {
     }
 
     public static func dequantizeBlock(_ bytes: [UInt8], offset: Int = 0) -> [Float]? {
-        guard offset >= 0, offset + blockBytes <= bytes.count else { return nil }
+        guard offset >= 0, offset <= bytes.count - blockBytes else { return nil }
         let dBits = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
         let dminBits = UInt16(bytes[offset + 2]) | (UInt16(bytes[offset + 3]) << 8)
         let d = Float(Float16(bitPattern: dBits))

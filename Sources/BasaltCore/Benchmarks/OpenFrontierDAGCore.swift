@@ -334,7 +334,7 @@ extension OpenFrontierDAGGenerator {
                 output.append("\nDEF \(node.id) KEY \(node.key) \(kind) \(node.localOffset) DEPS \(depList)")
             }
         }
-        output.append("\nQUERY RESOLVE ALL NODES AND SINK \(nodes.last?.id ?? "of_d\(config.depth)_sink")")
+        output.append("\nQUERY RESOLVE ALL VERTICES AND SINK \(nodes.last?.id ?? "of_d\(config.depth)_sink")")
         return output
     }
 }

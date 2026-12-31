@@ -246,12 +246,10 @@ public enum Q4KMatrixRowsQMMKernel: Sendable {
         guard let precision = activationPrecision(for: x.dtype) else {
             return .fallback(.unsupportedPrecision)
         }
-        guard x.ndim >= 1, packedWeights.ndim == 2, packedWeights.dtype == .uint8 else {
-            return .fallback(.invalidDimensions)
-        }
+        if let reason = inputError(x, packedWeights) { return .fallback(reason) }
         let columns = x.dim(-1)
         let outputs = packedWeights.dim(0)
-        let rows = columns > 0 ? x.size / columns : 0
+        let rows = x.size / columns
         let request = Q4KDispatchRequest(
             rows: rows,
             outputs: outputs,
@@ -259,11 +257,7 @@ public enum Q4KMatrixRowsQMMKernel: Sendable {
             precision: precision,
             gpuFamily: gpuFamily ?? detectedGPUFamily
         ).withGPUAvailable(Device.defaultDevice() == .gpu)
-        let decision = Q4KDispatchPolicy.select(request)
-        if let plan = decision.plan, UInt64(packedWeights.dim(1)) != plan.strides.rowByteStride {
-            return .fallback(.packedByteLengthMismatch)
-        }
-        return decision
+        return Q4KDispatchPolicy.select(request)
     }
 
     public static func matmul(
@@ -271,16 +265,17 @@ public enum Q4KMatrixRowsQMMKernel: Sendable {
         packedWeights: MLXArray,
         gpuFamily: AppleGPUFamily? = nil,
         registry: NativeKernelStatusRegistry? = nil
-    ) -> (output: MLXArray, decision: Q4KDispatchDecision) {
+    ) throws -> (output: MLXArray, decision: Q4KDispatchDecision) {
         let outputs = packedWeights.ndim > 0 ? packedWeights.dim(0) : 0
         let leading = x.ndim > 0 ? Array(x.shape.dropLast()) : []
         let outShape = leading + [outputs]
         let decision = plan(for: x, packedWeights: packedWeights, gpuFamily: gpuFamily)
         guard let plan = decision.plan else {
-            if let registry, let reason = decision.fallbackReason {
-                registry.recordKernelFallback(matrixRowsQMMKernelName, category: kernelCategory, reason: reason.rawValue)
+            let output = try fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape)
+            if let reason = decision.fallbackReason {
+                (registry ?? .shared).recordKernelFallback(matrixRowsQMMKernelName, category: kernelCategory, reason: reason.rawValue)
             }
-            return (fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape), decision)
+            return (output, decision)
         }
         let x2d = contiguous(x.reshaped(plan.rows, plan.columns))
         let w2d = contiguous(packedWeights.reshaped(plan.outputs, Int(plan.strides.rowByteStride)))
@@ -293,7 +288,7 @@ public enum Q4KMatrixRowsQMMKernel: Sendable {
             rawOut = runMatrixRowsQMM(x2d, packed: w2d, plan: plan)
             (registry ?? .shared).recordKernelHit(matrixRowsQMMKernelName, category: kernelCategory, uses64BitOffsets: true)
         case .fallbackDequantMatmul:
-            return (fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape), decision)
+            return (try fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape), decision)
         }
         return (rawOut.reshaped(outShape), decision)
     }
@@ -302,15 +297,15 @@ public enum Q4KMatrixRowsQMMKernel: Sendable {
         _ x: MLXArray,
         packedWeights: MLXArray,
         gpuFamily: AppleGPUFamily? = nil
-    ) -> MLXArray {
-        matmul(x, packedWeights: packedWeights, gpuFamily: gpuFamily).output
+    ) throws -> MLXArray {
+        try matmul(x, packedWeights: packedWeights, gpuFamily: gpuFamily).output
     }
 
-    public static func referenceMatmul(_ x: MLXArray, packedWeights: MLXArray) -> MLXArray {
+    public static func referenceMatmul(_ x: MLXArray, packedWeights: MLXArray) throws -> MLXArray {
         let outputs = packedWeights.ndim > 0 ? packedWeights.dim(0) : 0
         let leading = x.ndim > 0 ? Array(x.shape.dropLast()) : []
         let outShape = leading + [outputs]
-        return fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape)
+        return try fallbackMatmul(x, packedWeights: packedWeights, outShape: outShape)
     }
 }
 
@@ -346,15 +341,23 @@ extension Q4KMatrixRowsQMMKernel {
         )[0]
     }
 
-    private static func fallbackMatmul(_ x: MLXArray, packedWeights: MLXArray, outShape: [Int]) -> MLXArray {
-        guard x.ndim >= 1, packedWeights.ndim == 2, packedWeights.dtype == .uint8 else {
-            return MLXArray.zeros(outShape, dtype: x.dtype)
-        }
+    private static func inputError(_ x: MLXArray, _ weights: MLXArray) -> Q4KDispatchFallbackReason? {
+        guard x.ndim > 0, weights.ndim == 2, weights.dtype == .uint8,
+              x.dim(-1) > 0, weights.dim(0) > 0 else { return .invalidDimensions }
+        let columns = x.dim(-1)
+        guard columns.isMultiple(of: Q4KDispatchPolicy.blockElements) else { return .unalignedK }
+        let rowBytes = columns / Q4KDispatchPolicy.blockElements * Q4KDispatchPolicy.blockBytes
+        guard weights.dim(1) == rowBytes else { return .packedByteLengthMismatch }
+        guard x.size / columns <= Int(Int32.max) else { return .gridOverflow }
+        return nil
+    }
+
+    private static func fallbackMatmul(_ x: MLXArray, packedWeights: MLXArray, outShape: [Int]) throws -> MLXArray {
+        guard activationPrecision(for: x.dtype) != nil else { throw Q4KDispatchFallbackReason.unsupportedPrecision }
+        if let reason = inputError(x, packedWeights) { throw reason }
+        if x.size == 0 { return MLXArray.zeros(outShape, dtype: x.dtype) }
         let columns = x.dim(-1)
         let outputs = packedWeights.dim(0)
-        guard columns > 0, outputs > 0, x.size > 0, columns.isMultiple(of: Q4KDispatchPolicy.blockElements) else {
-            return MLXArray.zeros(outShape, dtype: x.dtype)
-        }
         let rows = x.size / columns
         let rawBytes = contiguous(packedWeights).asArray(UInt8.self)
         guard let dense = Q4KCPUReference.dequantizeMatrix(
@@ -362,7 +365,7 @@ extension Q4KMatrixRowsQMMKernel {
             outputs: outputs,
             columns: columns
         ) else {
-            return MLXArray.zeros(outShape, dtype: x.dtype)
+            throw Q4KDispatchFallbackReason.packedByteLengthMismatch
         }
         let wDense = MLXArray(dense, [outputs, columns])
         let x2d = x.reshaped(rows, columns).asType(.float32)

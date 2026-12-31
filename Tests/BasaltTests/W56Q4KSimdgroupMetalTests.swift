@@ -246,7 +246,7 @@ extension W56Q4KSimdgroupMetalTests {
             )
 
             let registry = NativeKernelStatusRegistry()
-            let (actual, decision) = Q4KMatrixRowsQMMKernel.matmul(
+            let (actual, decision) = try Q4KMatrixRowsQMMKernel.matmul(
                 x,
                 packedWeights: packed,
                 gpuFamily: .apple9,
@@ -284,20 +284,20 @@ extension W56Q4KSimdgroupMetalTests {
         let packed = MLXArray(packedBytes, [outputs, 144])
 
         let emptyX = MLXArray.zeros([0, columns], dtype: .bfloat16)
-        let (emptyOut, emptyDec) = Q4KMatrixRowsQMMKernel.matmul(emptyX, packedWeights: packed)
+        let (emptyOut, emptyDec) = try Q4KMatrixRowsQMMKernel.matmul(emptyX, packedWeights: packed)
         #expect(emptyOut.shape == [0, outputs] && emptyDec.fallbackReason == .invalidDimensions)
 
         let x64 = Self.makeActivations(rows: 64, columns: columns, dtype: .float32, seed: 64)
-        let (out64, dec64) = Q4KMatrixRowsQMMKernel.matmul(x64, packedWeights: packed)
-        let ref64 = Q4KMatrixRowsQMMKernel.referenceMatmul(x64, packedWeights: packed)
+        let (out64, dec64) = try Q4KMatrixRowsQMMKernel.matmul(x64, packedWeights: packed)
+        let ref64 = try Q4KMatrixRowsQMMKernel.referenceMatmul(x64, packedWeights: packed)
         eval(out64, ref64)
         #expect(dec64.variant == .fallbackDequantMatmul && dec64.fallbackReason == .rowsAboveQMMCeiling)
         #expect(out64.shape == [64, outputs] && MLX.all(MLX.isFinite(out64)).item(Bool.self))
         #expect(abs(out64 - ref64).max().item(Float.self) < 1e-4)
 
         let x4 = Self.makeActivations(rows: 4, columns: columns, dtype: .bfloat16, seed: 4)
-        let (cpuOut, cpuDec) = Device.withDefaultDevice(.cpu) {
-            Q4KMatrixRowsQMMKernel.matmul(x4, packedWeights: packed)
+        let (cpuOut, cpuDec) = try Device.withDefaultDevice(.cpu) {
+            try Q4KMatrixRowsQMMKernel.matmul(x4, packedWeights: packed)
         }
         eval(cpuOut)
         #expect(cpuDec.variant == .fallbackDequantMatmul && cpuDec.fallbackReason == .nonGPUDevice)
@@ -336,6 +336,7 @@ extension W56Q4KSimdgroupMetalTests {
 
         try #require(batchLogits.shape == [1, tokenIds.count, model.configuration.vocabularySize])
         try #require(seqLogits.shape == batchLogits.shape)
+        try Self.checkQ4KProjection(batchLogits)
         #expect(MLX.all(MLX.isFinite(batchLogits)).item(Bool.self))
         #expect(MLX.all(MLX.isFinite(seqLogits)).item(Bool.self))
         let maxDiff = abs(batchLogits.asType(.float32) - seqLogits.asType(.float32)).max().item(Float.self)
@@ -345,6 +346,81 @@ extension W56Q4KSimdgroupMetalTests {
 }
 
 extension W56Q4KSimdgroupMetalTests {
+    @Test
+    func q4kDecodedSizesAndOffsetsRejectIncompleteRanges() throws {
+        let block = [UInt8](repeating: 0, count: 145)
+        for offset in [-1, 2, Int.max - 1, Int.max] {
+            #expect(Q4KCPUReference.unpackScaleMin(subBlock: 0, block: block, offset: offset) == nil)
+            #expect(Q4KCPUReference.dequantizeBlock(block, offset: offset) == nil)
+        }
+        let decoded = try #require(Q4KCPUReference.dequantizeBlock(block, offset: 1))
+        #expect(decoded == [Float](repeating: 0, count: 256))
+        let truncated = Q4KByteStrides(
+            blocksPerRow: 1, rowByteStride: 144, matrixByteStride: 144, totalWeightBytes: 143, outputs: 1, expertCount: 1
+        )
+        #expect(truncated.checkedExpertByteOffset(expertIndex: 0) == nil)
+        #expect(truncated.checkedBlockByteOffset(expertIndex: 0, outputRow: 0, blockIndex: 0) == nil)
+        let shortRow = Q4KByteStrides(
+            blocksPerRow: 2, rowByteStride: 145, matrixByteStride: 288, totalWeightBytes: 288, outputs: 1, expertCount: 1
+        )
+        #expect(shortRow.checkedBlockByteOffset(expertIndex: 0, outputRow: 0, blockIndex: 1) == nil)
+        #expect(GlimmerCPUEmbedOffloadPolicy.checkedRowByteOffset(
+            tokenId: 1, vocabSize: 2, rowBytes: UInt64.max
+        ) == nil)
+        let grid = Q4KDispatchGrid(gridX: 32, gridY: 4, gridZ: 1, threadgroupX: Int.max, threadgroupY: 4, rowTile: Int.max)
+        #expect(grid.threadgroupSize > Q4KDispatchPolicy.maxThreadgroupThreads)
+        #expect(grid.threadgroupMemoryBytes > Q4KDispatchPolicy.maxThreadgroupMemoryBytes)
+    }
+
+    @Test
+    func malformedPacksAndActivationsNeverProduceSyntheticZeros() throws {
+        let x = MLXArray.ones([1, 256])
+        let valid = MLXArray.zeros([3, 144], dtype: .uint8)
+        let short = MLXArray.zeros([3, 143], dtype: .uint8)
+        let registry = NativeKernelStatusRegistry()
+        #expect(throws: Q4KDispatchFallbackReason.packedByteLengthMismatch) {
+            _ = try Q4KMatrixRowsQMMKernel.linear(x, packedWeights: short)
+        }
+        #expect(throws: Q4KDispatchFallbackReason.invalidDimensions) {
+            _ = try Q4KMatrixRowsQMMKernel.referenceMatmul(x, packedWeights: valid.reshaped(-1))
+        }
+        #expect(throws: Q4KDispatchFallbackReason.unsupportedPrecision) {
+            _ = try Q4KMatrixRowsQMMKernel.linear(x.asType(.int32), packedWeights: valid)
+        }
+        #expect(throws: Q4KDispatchFallbackReason.unalignedK) {
+            _ = try Q4KMatrixRowsQMMKernel.linear(MLXArray.ones([1, 257]), packedWeights: valid)
+        }
+        try Device.withDefaultDevice(.cpu) {
+            #expect(throws: Q4KDispatchFallbackReason.packedByteLengthMismatch) {
+                _ = try Q4KMatrixRowsQMMKernel.matmul(x, packedWeights: short, registry: registry)
+            }
+            #expect(registry.snapshot().customKernelFallbacks == 0)
+            let (output, decision) = try Q4KMatrixRowsQMMKernel.matmul(x, packedWeights: valid, registry: registry)
+            #expect(decision.fallbackReason == .nonGPUDevice)
+            #expect(output.asArray(Float.self) == [0, 0, 0])
+            #expect(registry.snapshot().customKernelFallbacks == 1)
+        }
+    }
+
+    private static func checkQ4KProjection(_ logits: MLXArray) throws {
+        let inputs = logits.asType(.float32)
+        try #require(inputs.dim(-1) == 256)
+        let bytes = makeQ4KBlocks(outputs: 17, columns: 256, seed: 1790)
+        let packed = MLXArray(bytes, [17, 144])
+        let dense = MLXArray(GGUFDequant.floats(Data(bytes), type: .q4K, count: 17 * 256), [17, 256])
+        let expected = MLX.matmul(inputs, dense.T)
+        let registry = NativeKernelStatusRegistry()
+        let (actual, plan) = try Q4KMatrixRowsQMMKernel.matmul(inputs, packedWeights: packed, registry: registry)
+        eval(expected, actual)
+        try #require(actual.shape == expected.shape)
+        #expect(abs(actual - expected).max().item(Float.self) < 2e-3)
+        #expect((actual.argMax(axis: -1) .== expected.argMax(axis: -1)).all().item(Bool.self))
+        if Device.defaultDevice() == .gpu {
+            #expect(plan.variant == .batchedMatrixRowsQMM)
+            #expect(registry.snapshot().customKernelHits == 1)
+        }
+    }
+
     private static func makeActivations(rows: Int, columns: Int, dtype: DType, seed: Int) -> MLXArray {
         let values = (0 ..< rows * columns).map { idx -> Float in
             let mixed = ((idx &* 19 &+ seed &* 37 &+ idx / 7) % 31) - 15
