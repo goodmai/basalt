@@ -264,6 +264,14 @@ extension ExternalUCIChessEngineTests {
         #expect(discovered.first?.family == .stockfish)
     }
 
+    @Test("UCI exit errors keep subprocess diagnostics out of formatted messages")
+    func privateProcessExitDiagnostics() {
+        let error = UCIChessError.processExited(17, stderr: "private engine output\nsecond line")
+        let expected = "UCI engine exited with status 17"
+        #expect(String(describing: error) == expected)
+        #expect(String(reflecting: error) == expected)
+    }
+
     @Test("Real subprocess stdio transport executes mock UCI script with scrubbed environment")
     func realSubprocessTransportStdioAndScrubbedEnv() async throws {
         let dir = try makeTempDir(prefix: "uci-proc")

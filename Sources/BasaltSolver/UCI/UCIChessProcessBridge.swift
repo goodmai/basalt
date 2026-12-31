@@ -24,10 +24,8 @@ public enum UCIChessError: Error, Sendable, Equatable, CustomStringConvertible {
             "UCI path '\(path)' is not an executable regular file"
         case .launchFailed(let reason):
             "Failed to launch UCI engine: \(reason)"
-        case .processExited(let code, let stderr):
-            stderr.isEmpty
-                ? "UCI engine exited with status \(code)"
-                : "UCI engine exited with status \(code): \(stderr)"
+        case .processExited(let code, _):
+            "UCI engine exited with status \(code)"
         case .protocolViolation(let detail):
             "UCI protocol violation: \(detail)"
         case .timeout(let operation, let timeoutMs):
