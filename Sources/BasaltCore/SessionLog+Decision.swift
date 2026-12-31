@@ -40,18 +40,30 @@ extension SessionLogRecord {
 extension SessionLogWriter {
     public func logDecision(origin: RequestOrigin, sessionId: String?, request: SystemOneRequest, response: SystemOneResponse, latencyMs: Double) {
         guard isEnabled else { return }
-        let stamped = stamp(Self.sanitized(sessionId) ?? defaultSession)
+        let stamped = stamp(Self.sanitized(sessionId, redacts: redacts) ?? defaultSession)
         let questions = response.answers.reduce(into: [String: SessionLogRecord.DecisionAnswer]()) { result, entry in
             let answer = entry.value
-            result[entry.key] = .init(
-                type: request.questions[entry.key]?.type.rawValue ?? "", choice: answer.choice, noul: answer.noul, score: answer.score,
+            result[format.identifier(entry.key)] = SessionLogRecord.DecisionAnswer(
+                type: request.questions[entry.key]?.type.rawValue ?? "", choice: answer.choice.map(format.scrub),
+                noul: answer.noul, score: answer.score,
                 confidence: answer.confidence ?? answer.noul.map { max($0, 1 - $0) }, margin: answer.margin, abstain: answer.abstain ?? false)
         }
         append(SessionLogRecord.Decision(
             v: SessionLogRecord.schemaVersion, type: "decision", ts: stamped.ts, session: stamped.session,
-            source: origin.source, endpoint: origin.endpoint, model: response.model, state: .init(request.state),
-            stateText: mode == .full ? (redacts ? SecretRedactor.redact(request.state) : request.state) : nil, questions: questions, escalate: response.escalate,
+            source: format.scrub(origin.source), endpoint: format.scrub(origin.endpoint),
+            model: format.scrub(response.model), state: .init(request.state),
+            stateText: mode == .full ? format.scrub(request.state) : nil, questions: questions, escalate: response.escalate,
             calibrated: response.calibrated, prefixTokens: response.usage.prefixTokens, branches: response.usage.candidateBranches,
-            latencyMs: latencyMs, cost: response.usage.cost, stages: response.usage.stages), session: stamped.session)
+            latencyMs: latencyMs, cost: response.usage.cost, stages: response.usage.stages?.map(format.stage)), session: stamped.session)
+    }
+}
+
+extension SessionLogFormat {
+    func stage(_ stage: SystemOneStage) -> SystemOneStage {
+        var copy = stage
+        copy.model = scrub(stage.model)
+        copy.questions = stage.questions.map(identifier)
+        copy.fallback = stage.fallback.map(scrub)
+        return copy
     }
 }

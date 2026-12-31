@@ -8,13 +8,13 @@ struct SessionLogOptions: ParsableArguments {
 
     @Option(
         name: .customLong("session-log"),
-        help: "JSONL session log of requests and replies: full (default; prompts and replies are stored on this machine) | meta (metrics, sizes and hashes only) | off"
+        help: "Local JSONL session log. Choose full (default, includes prompts and replies), meta (metadata and diagnostics) or off"
     )
     var mode: SessionLogMode = .full
 
     @Option(
         name: .customLong("session-log-redact"),
-        help: "Replace private keys and API tokens (sk-, ghp_, AKIA, xox, Bearer) in full-mode records with [REDACTED:*]: on (default) | off; best effort, not a guarantee"
+        help: "Mask recognized credentials in full and meta logs, including diagnostic text and session IDs. Choose on (default, best effort) or off"
     )
     var redact: Toggle = .on
 

@@ -241,7 +241,7 @@ public actor SessionLogWriter {
         self.redacts = redacts
         self.directory = directory
         self.bufferLimit = bufferLimit
-        self.defaultSession = defaultSession
+        self.defaultSession = Self.sanitized(defaultSession, redacts: redacts) ?? Self.processSession()
         self.clock = idle.clock
     }
 
@@ -265,9 +265,10 @@ extension SessionLogWriter {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".basalt/sessions")
     }
 
-    static func sanitized(_ id: String?) -> String? {
+    static func sanitized(_ id: String?, redacts: Bool = true) -> String? {
         guard let id, !id.isEmpty else { return nil }
-        let safe = String(id.unicodeScalars.prefix(128).map { scalar in
+        let value = redacts ? SecretRedactor.identifier(id) : id
+        let safe = String(value.unicodeScalars.prefix(128).map { scalar in
             let ascii = scalar.isASCII && (
                 (scalar.value >= 0x30 && scalar.value <= 0x39)
                 || (scalar.value >= 0x41 && scalar.value <= 0x5A)
@@ -323,24 +324,25 @@ extension SessionLogWriter {
 
     public func logRejection(origin: RequestOrigin, sessionId: String?, code: Int, message: String, bodyBytes: Int) {
         guard isEnabled else { return }
-        let stamped = stamp(Self.sanitized(sessionId) ?? defaultSession)
+        let stamped = stamp(Self.sanitized(sessionId, redacts: redacts) ?? defaultSession)
         let record = SessionLogRecord.Rejection(
             v: SessionLogRecord.schemaVersion, type: "error", ts: stamped.ts, session: stamped.session,
-            source: origin.source, endpoint: origin.endpoint, code: code, message: message, bodyBytes: bodyBytes)
+            source: format.scrub(origin.source), endpoint: format.scrub(origin.endpoint),
+            code: code, message: format.scrub(message), bodyBytes: bodyBytes)
         append(record, session: stamped.session)
     }
 
     public func logModelSwitch(from: String, to: String, duration: Duration) {
         guard isEnabled else { return }
         appendEvent("model_switch", session: defaultSession) {
-            $0.from = from
-            $0.to = to
+            $0.from = format.scrub(from)
+            $0.to = format.scrub(to)
             $0.durationMs = SessionLogFormat.milliseconds(duration)
         }
     }
 
     func session(for request: GenerationRequest) -> String {
-        if let explicit = Self.sanitized(request.sessionId) { return explicit }
+        if let explicit = Self.sanitized(request.sessionId, redacts: redacts) { return explicit }
         guard let messages = request.messages, !messages.isEmpty else { return defaultSession }
         let hasAssistant = messages.contains { $0.role == .assistant }
         return state.conversations.session(continuing: SessionConversations.digests(messages), hasAssistantTurn: hasAssistant)

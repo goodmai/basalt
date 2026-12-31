@@ -120,6 +120,24 @@ class GuardTests(unittest.TestCase):
             r'throw Failure("HTTP \(status) \(snippet)")',
         ])
 
+    def test_session_records(self):
+        self.expect_blocked_samples([
+            'let event = SessionLogRecord.Rejection(code: code, message: message, bodyBytes: size)',
+            'return SessionLogRecord.Response(\n status: status, error: error)',
+            'let fields = SessionLogRecord.RequestContent(messages: chat, prompt: nil, tools: request.tools)',
+            'return .init(messages: nil, prompt: scrub(request.prompt), tools: request.tools)',
+        ])
+        self.base = self.git("rev-parse", "HEAD")
+        (self.repo / "safe.swift").write_text("""
+func response() {
+    let a = SessionLogRecord.Rejection(code: code, message: format.scrub(message), bodyBytes: size)
+    let b = SessionLogRecord.Response(status: status, error: error.map(scrub))
+    let tools = redacts ? request.tools?.map(SecretRedactor.redact) : request.tools
+    return SessionLogRecord.RequestContent(messages: chat, prompt: nil, tools: tools)
+}
+""")
+        self.assertIn("Matches: 0", self.check(0))
+
     def test_removed_value_and_ignore_overrides(self):
         marker = "ghp_" + "0123456789abcdefXY" * 2
         (self.repo / ".gitleaks.toml").write_text('[allowlist]\npaths = [".*"]\n')
