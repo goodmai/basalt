@@ -47,7 +47,7 @@ public enum ModelCapabilitiesAuditCore {
         "deepseek_v3", "deepseek-v3", "kimi_k2", "kimi-k2", "deepseek_v32", "deepseek-v3.2",
         "glm5", "glm_5", "glm-5", "kimi_k3", "kimi-k3", "hy4", "tencent_hy4", "tencent-hy4",
         "bailing_hybrid", "raon1_nano", "raon1_mini",
-        "paddleocr_vl", "deepseekocr", "deepseekocr_2", "whisper", "parakeet_tdt", "cohere_asr_v2",
+        "paddleocr_vl", "deepseekocr", "deepseekocr_2", "whisper", "parakeet_tdt", "cohere_asr_v2", "qwen3_asr", "qwen_audio_jev", "qwen-audio-jev", "qwen_audio_3_1_jev", "qwen_audio_4_asr", "qwen-audio-4-asr", "qwen4_asr", "qwen4-asr", "qwen_audio_4_live", "qwen-audio-4-live", "qwen4_live", "qwen4-live", "qwen_audio_4_tts", "qwen-audio-4-tts", "qwen4_tts", "qwen4-tts",
         "llada", "nemotron_labs_diffusion", "flung", "flung_8b", "flung-8b", "photon",
         "alice_ai", "alice-ai", "rwkv7", "xlstm",
         "retnet", "ttt", "titans", "titans_mac", "titans_mag", "titans_mal",
@@ -63,7 +63,7 @@ public enum ModelCapabilitiesAuditCore {
         "ideogram_4_6", "ideogram-4.6", "ideogram_4_6_dev", "ideogram46", "ideogram46pipeline", "ideogram46transformer2dmodel",
         "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein",
         "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel",
-        "magenta_realtime_3", "magenta-realtime-3",
+        "magenta_realtime_3", "magenta-realtime-3", "dory2",
     ]
 
     public static let vlmNoBatchModelTypes: Set<String> = [

@@ -61,7 +61,7 @@ public struct CloudCommand: AsyncParsableCommand {
         do {
             return try JSONDecoder().decode(CloudConfig.self, from: data)
         } catch {
-            fputs("[cloud] \(configURL().path) is unreadable (\(error.localizedDescription)); cloud fallback stays off until it is fixed or rewritten with `basalt cloud configure`\n", stderr)
+            fputs("[cloud] Cannot read cloud configuration (\(type(of: error))). To enable cloud fallback, fix the file or run `basalt cloud configure`\n", stderr)
             return nil
         }
     }
@@ -109,11 +109,12 @@ public struct CloudCommand: AsyncParsableCommand {
             encoder.outputFormatting = .prettyPrinted
             let data = try encoder.encode(config)
             
+            let location = "~/\(dir.lastPathComponent)/\(url.lastPathComponent)"
             guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: NSNumber(value: 0o600)]) else {
-                print("Failed to write cloud configuration to \(url.path)")
+                print("Failed to write cloud configuration to \(location)")
                 throw ExitCode.failure
             }
-            print("Cloud configuration saved to \(url.path)")
+            print("Cloud configuration saved to \(location)")
         }
     }
     
@@ -145,7 +146,7 @@ public struct CloudCommand: AsyncParsableCommand {
                 let response = try await client.chat(request: request)
                 if let content = response.choices.first?.message.content {
                     print("✅ Connection successful!")
-                    print("Response: \(content)")
+                    print("Response: \(SecretRedactor.redact(content))")
                 } else {
                     print("❌ No response content")
                     throw ExitCode.failure
@@ -153,7 +154,7 @@ public struct CloudCommand: AsyncParsableCommand {
             } catch let code as ExitCode {
                 throw code
             } catch {
-                print("❌ Connection failed: \(error)")
+                print("❌ Connection failed (\(type(of: error)))")
                 throw ExitCode.failure
             }
         }
@@ -181,13 +182,13 @@ public struct CloudCommand: AsyncParsableCommand {
                 let models = try await client.getModels()
                 print("✅ Found \(models.count) models.")
                 for model in models.prefix(20) {
-                    print("- \(model.id) (\(model.name))")
+                    print(SecretRedactor.redact("- \(model.id) (\(model.name))"))
                 }
                 if models.count > 20 {
                     print("... and \(models.count - 20) more.")
                 }
             } catch {
-                print("❌ Failed to fetch models: \(error)")
+                print("❌ Failed to fetch models (\(type(of: error)))")
                 throw ExitCode.failure
             }
         }

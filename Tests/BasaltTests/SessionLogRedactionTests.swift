@@ -15,10 +15,17 @@ struct SessionLogRedactionTests {
         privateKeyLine("RSA", "END"),
     ].joined(separator: "\n")
     static let openAIKey = "sk-" + String(repeating: "a1B2", count: 10)
+    static let googleKey = "AIza" + String(repeating: "Ab0_-", count: 7)
+    static let jwt = "ey" + String(repeating: "A", count: 17) + ".ey" + String(repeating: "Z", count: 17)
+        + "." + String(repeating: "S4_-", count: 11)
 
     @Test("Each secret class is replaced by its label", arguments: [
         ("key: \(pem) done", "[REDACTED:private_key]", "MIIEpAIBAAK"),
         ("use \(openAIKey) now", "[REDACTED:openai_key]", "a1B2a1B2"),
+        ("value \(googleKey), ok", "[REDACTED:google_api_key]", "Ab0_-"),
+        ("value \(jwt)!", "[REDACTED:jwt]", "S4_-"),
+        ("ey" + String(repeating: "B", count: 18) + ".eyJ0IjoxfQ.", "[REDACTED:jwt]", "eyJ0IjoxfQ"),
+        ("Authorization: Bearer \(jwt)", "[REDACTED:bearer]", "S4_-"),
         ("shortest sk-" + String(repeating: "q", count: 20), "[REDACTED:openai_key]", "qqqqqqqqqq"),
         ("sk-ant-api03-" + String(repeating: "x", count: 30), "[REDACTED:anthropic_key]", "api03"),
         ("token ghp_" + String(repeating: "Z9", count: 18), "[REDACTED:github_token]", "Z9Z9"),
@@ -38,6 +45,7 @@ struct SessionLogRedactionTests {
     @Test("Ordinary text, short sk- words and a public key block are left alone")
     func leavesOrdinaryTextAlone() {
         for text in ["skip-list and sk-short", "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----",
+                     "AIza-short", String(Self.googleKey.dropLast()), "eyJ.eyJ.placeholder",
                      "bearer of bad news", "AKIA is a prefix", "a - b -- c"] {
             #expect(SecretRedactor.redact(text) == text, "\(text)")
         }
@@ -58,7 +66,8 @@ struct SessionLogRedactionTests {
     @Test("A 1 MB adversarial prompt is redacted in linear time, under 2 s even on a loaded machine")
     func linearTime() {
         let chunks = [String(repeating: Self.privateKeyLine("RSA") + "\n", count: 8_000),
-                      String(repeating: "sk-ab ", count: 60_000), String(repeating: "Bearer x ", count: 40_000)]
+                      String(repeating: "sk-ab ", count: 60_000), String(repeating: "Bearer x ", count: 40_000),
+                      String(repeating: "ey-", count: 120_000)]
         for adversarial in chunks {
             let input = String(adversarial.prefix(1_000_000))
             let start = ContinuousClock.now
@@ -236,7 +245,7 @@ extension SessionLogRedactionTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let writer = SessionLogWriter(mode: .full, directory: dir, redacts: true, defaultSession: "test")
         let marker = String(repeating: "b2e3", count: 16)
-        let prompt = "Cookie: other=1; client=\(marker)\r\nkept\nX-API-Key: \(marker)\nrefresh_token=\(marker)\nAuthorization: Basic \(marker)"
+        let prompt = "\(Self.googleKey)\n\(Self.jwt)\nCookie: other=1; client=\(marker)\r\nkept\nX-API-Key: \(marker)\nrefresh_token=\(marker)\nAuthorization: Basic \(marker)"
         let request = GenerationRequest(prompt: prompt)
         await writer.logRequest(request, id: "r1", origin: .unspecified, modelRequested: nil)
         var result = SessionLogResult()
@@ -245,7 +254,9 @@ extension SessionLogRedactionTests {
         await writer.flush()
         let text = SessionLogTests.rawText(in: dir)
         #expect(text.contains("kept"))
-        for label in ["cookie", "auth_parameter", "huggingface_token", "basalt_key", "basic_auth"] {
+        #expect(!text.contains("Ab0_-"))
+        #expect(!text.contains("S4_-"))
+        for label in ["cookie", "auth_parameter", "huggingface_token", "basalt_key", "basic_auth", "google_api_key", "jwt"] {
             #expect(text.contains("[REDACTED:\(label)]"))
         }
         #expect(!text.contains(marker))

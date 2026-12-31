@@ -75,7 +75,7 @@ extension HFSupportedModalities {
 
     private static let modelTypeModalityMap: [String: HFSupportedModalities] = [
         "whisper": .automaticSpeechRecognition, "parakeet_tdt": .automaticSpeechRecognition,
-        "nemotron_transcribe": .automaticSpeechRecognition, "cohere_asr_v2": .automaticSpeechRecognition,
+        "nemotron_transcribe": .automaticSpeechRecognition, "cohere_asr_v2": .automaticSpeechRecognition, "qwen3_asr": .automaticSpeechRecognition, "qwen_audio_jev": .audioTextToText, "qwen-audio-jev": .audioTextToText, "qwen_audio_3_1_jev": .audioTextToText,
         "kokoro_82m": .textToSpeech, "zonos3_mini": .textToSpeech, "f5_tts": .textToSpeech,
         "cosyvoice3": .textToSpeech, "qwen3_tts": .textToSpeech, "chatterbox": .textToSpeech,
         "pocket_tts": .textToSpeech, "soprano_80m": .textToSpeech,
@@ -107,7 +107,7 @@ extension HFSupportedModalities {
     public static func inferFromModelType(_ modelType: String) -> HFSupportedModalities? {
         let lower = modelType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if HYV4FlashConfiguration.supportedModelTypes.contains(lower) { return .imageTextToText }
-        return lower.isEmpty ? nil : modelTypeModalityMap[lower]
+        return lower.isEmpty ? nil : (QwenAudio4Variant.inferredHFModality(for: lower) ?? modelTypeModalityMap[lower])
     }
 }
 
@@ -397,7 +397,7 @@ public struct HFIncrementalDiff: Sendable, Codable, Equatable {
 }
 
 public enum HFReadinessClassifier {
-    public static let knownGoTypes: Set<String> = HYV4FlashConfiguration.supportedModelTypes.union([
+    public static let knownGoTypes: Set<String> = HYV4FlashConfiguration.supportedModelTypes.union(QwenAudio4Variant.goModelTypes).union([
         "llama", "mistral", "mixtral", "mistral3", "phi", "phi3", "phimoe", "gemma", "gemma2", "gemma3", "gemma3_text",
         "gemma3n", "gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text", "gemma4_moe", "cellgemma", "cellgemma_e4b", "qwen2", "qwen2_vl", "qwen2_5_vl",
         "qwen3", "qwen3_moe", "qwen3_next", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen3_5_text",
@@ -423,11 +423,11 @@ public enum HFReadinessClassifier {
         "hunyuan_v1_dense", "hy_v3", "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral", "ttt",
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "modernbert", "dinov2", "dinov2_with_registers", "dinov3_vit", "dinov3", "siglip2", "siglip",
-        "siglip2_vision_model", "siglip_vision_model", "siglip2_text_model", "siglip_text_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
-        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base", "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein", "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel", "magenta_realtime_3", "magenta-realtime-3", "custom_recurrent_marin_akv254_reusekv",
+        "siglip2_vision_model", "siglip_vision_model", "siglip2_text_model", "siglip_text_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "qwen3_asr", "qwen_audio_jev", "qwen-audio-jev", "qwen_audio_3_1_jev", "kokoro_82m",
+        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base", "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein", "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel", "magenta_realtime_3", "magenta-realtime-3", "custom_recurrent_marin_akv254_reusekv", "dory2",
     ])
 
-    public static let experimentalFlagByModelType: [String: String] = [
+    public static let experimentalFlagByModelType: [String: String] = ([
         "llada": "--experimental-dllm", "nemotron_labs_diffusion": "--experimental-dllm",
         "video_dit": "--experimental-video-studio", "wan_video_dit": "--experimental-video-studio",
         "ltx2_video": "--experimental-video-studio", "ltx_2_5_av": "--experimental-video-studio", "ltx-2.5": "--experimental-video-studio", "ltx_2_5": "--experimental-video-studio", "ltx2.5": "--experimental-video-studio", "ltx-2.5-av": "--experimental-video-studio", "ltx_video": "--experimental-video-studio",
@@ -442,7 +442,7 @@ public enum HFReadinessClassifier {
         "chatterbox": "--experimental-tts-scaffold", "pocket_tts": "--experimental-tts-scaffold",
         "soprano_80m": "--experimental-tts-scaffold", "lfm25_audio": "--experimental-duplex-audio",
         "ace_step": "--experimental-music-dit", "ace_step_1_5": "--experimental-music-dit",
-    ]
+    ] as [String: String]).merging(QwenAudio4Variant.experimentalFlags) { current, _ in current }
 
     public static let brokenCheckpoints: [String: String] = [
         "mlx-community/gemma-4-26b-a4b-it-4bit": "broken community 4-bit quant produces gibberish output; use google/gemma-4-26B-A4B-it-qat-4bit",
@@ -451,10 +451,10 @@ public enum HFReadinessClassifier {
 
     private static let modalityIDMarkers: [HFSupportedModalities: [String]] = [
         .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image", "ideogram", "kandinsky-imagesr", "kandinsky_image_sr"],
-        .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "chatterbox", "pocket-tts", "soprano"],
-        .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe"],
+        .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "qwen-audio-4-tts", "chatterbox", "pocket-tts", "soprano"],
+        .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe", "qwen3-asr", "qwen3-forced-aligner", "qwen-audio-4-asr"],
         .featureExtraction: ["bge", "minilm", "nomic", "modernbert", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov2", "dinov3", "universal-brain"],
-        .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio", "magenta-realtime-3", "magenta-realtime", "mrt3"],
+        .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio", "qwen-audio-3.1-jev", "qwen-audio-4-live", "qwen4-35b-a3b-omni-input-mmproj", "qwen4-35b-a3b-audio-encoder", "magenta-realtime-3", "magenta-realtime", "mrt3"],
     ]
 
     public static func checkpointBlocker(for entry: HFRepoSnapshotEntry) -> String? {
@@ -517,7 +517,7 @@ public enum HFReadinessClassifier {
             let realTTS = ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3"].contains { lowerID.contains($0) }
             return realTTS ? .go : .experimental(flag: "--experimental-tts-scaffold")
         case .audioTextToText:
-            return lowerID.contains("lfm2.5-audio") ? .experimental(flag: "--experimental-duplex-audio") : .go
+            return (lowerID.contains("lfm2.5-audio") || lowerID.contains("qwen-audio-4-live")) ? .experimental(flag: "--experimental-duplex-audio") : .go
         case .automaticSpeechRecognition, .featureExtraction: return .go
         case .textGeneration, .imageTextToText, .textToVideo:
             return .blocked(reason: "missing model_type for \(modality.rawValue)")

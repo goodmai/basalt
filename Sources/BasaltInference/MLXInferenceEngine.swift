@@ -86,7 +86,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         guard let container else {
             throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first")
         }
-        var request = Self.withDefaultLogitProbe(request)
+        var request = prepareGenerationRequest(request)
         await noteResidencyKeepAliveActivity()
         try checkGenerationSelection(request)
         let guardState = GenerationGuard(
@@ -124,7 +124,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             options.promptTokens = prompt.tokens
             options.latentReasoning = request.latentReasoning
             options.prefillHeadAlias = configuration.prefillHeadAlias
-            options.loopRequest = configuration.mergedLoopRequest(request.loopRequest)
+            (options.loopRequest, options.marlinMemory) = (configuration.mergedLoopRequest(request.loopRequest), configuration.mergedMarlinMemory(request.marlinMemory))
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cuts = resolvedCuts(base: (claim.fork.map { [$0] } ?? []) + anchors, tokens: prompt.tokens, resume: claim.reuse?.reusedTokens ?? 0, boundary: boundary)

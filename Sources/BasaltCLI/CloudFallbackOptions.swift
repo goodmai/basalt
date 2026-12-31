@@ -78,6 +78,18 @@ extension ServeCommand {
                 : tiers.contains { OpenRouterClient.isOpenRouter($0.baseURL) }
         }
 
+        var diagnosticSummary: String {
+            if tiers.isEmpty {
+                let origin = DistillationEndpointRedactor.redact(baseURL.absoluteString)
+                return "Cloud fallback → \(bold(SecretRedactor.redact(model))) at \(origin)"
+            }
+            let chain = tiers.map { tier in
+                let origin = DistillationEndpointRedactor.redact(tier.baseURL.absoluteString)
+                return "\(SecretRedactor.redact(tier.model))@\(origin)\(tier.free ? " (free)" : "")"
+            }
+            return "Cloud fallback tiers → \(chain.joined(separator: " → "))"
+        }
+
         var paidModels: [String] {
             tiers.isEmpty ? [model] : tiers.filter { !$0.free }.map(\.model)
         }
@@ -139,7 +151,7 @@ extension ServeCommand {
 
         static func endpoint(_ raw: String) throws -> URL {
             guard let url = URL(string: raw), ["http", "https"].contains(url.scheme?.lowercased()), url.host != nil else {
-                throw ValidationError("cloud fallback base URL must be http(s)://host[:port]/path, got \(raw)")
+                throw ValidationError("cloud fallback base URL must be http(s)://host[:port]/path")
             }
             return url
         }
@@ -219,7 +231,7 @@ extension ServeCommand {
         do {
             scorer = try BradleyTerryRouter.load(from: params)
         } catch {
-            throw ValidationError("router_params \(params.path): \(error.localizedDescription)")
+            throw ValidationError("Cannot load router_params (\(type(of: error)))")
         }
         return ModelRouter.CostRouting(
             policy: StickyRoutingPolicy(
@@ -235,18 +247,13 @@ extension ServeCommand {
             do {
                 try await router.syncCloudModels()
             } catch {
-                log("\(yellow("[warn]")) Could not fetch OpenRouter prices: \(error.localizedDescription)")
+                log("\(yellow("[warn]")) Could not fetch OpenRouter prices (\(type(of: error)))")
             }
         }
         for paidModel in fallback.paidModels where await !router.knowsPrice(of: paidModel) {
-            log("\(yellow("[warn]")) No price known for \(paidModel): its cloud spend is counted as $0 and the budget does not limit it")
+            log("\(yellow("[warn]")) No price known for \(SecretRedactor.redact(paidModel)): its cloud spend is counted as $0 and the budget does not limit it")
         }
         await orchestrator.setCloudFallback(router, arbiter: HybridArbiter(localContextLimit: fallback.localContextLimit))
-        if fallback.tiers.isEmpty {
-            log("Cloud fallback → \(bold(fallback.model)) at \(fallback.baseURL.absoluteString)")
-        } else {
-            let chain = fallback.tiers.map { "\($0.model)@\($0.baseURL.host ?? $0.baseURL.absoluteString)\($0.free ? " (free)" : "")" }
-            log("Cloud fallback tiers → \(chain.joined(separator: " → "))")
-        }
+        log(fallback.diagnosticSummary)
     }
 }

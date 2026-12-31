@@ -172,7 +172,7 @@ public struct RoutingOutcomeBias: Sendable, Codable, Equatable {
         do {
             return try JSONDecoder().decode(RoutingOutcomeBias.self, from: data)
         } catch {
-            fputs("[RoutingOutcomeBias] \(url.path) is unreadable (\(error.localizedDescription)); starting without escalation bias\n", stderr)
+            fputs("[RoutingOutcomeBias] Cannot read bias file (\(type(of: error))). Starting without escalation bias.\n", stderr)
             return RoutingOutcomeBias()
         }
     }

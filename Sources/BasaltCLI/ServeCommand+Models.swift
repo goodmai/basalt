@@ -256,6 +256,6 @@ extension ServeCommand {
     }
 
     func log(_ msg: String) {
-        fputs("[serve] \(msg)\n", stderr)
+        fputs("[serve] \(SecretRedactor.redact(msg))\n", stderr)
     }
 }

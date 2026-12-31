@@ -27,6 +27,8 @@ public enum SecretRedactor {
         ("slack_token", #"xox[bpas]-[A-Za-z0-9\-]{10,}"#),
         ("bearer", #"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}"#),
         ("authorization", #"(?i)\b(?:proxy-)?authorization\h*[:=]\h*(?!\h*\[REDACTED:bearer\])[^\r\n]+"#),
+        ("google_api_key", #"\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"#),
+        ("jwt", #"(?<![A-Za-z0-9_-])ey[A-Za-z0-9_-]{17,}+\.ey[A-Za-z0-9_-]++\.[A-Za-z0-9_-]*+={0,2}"#),
     ])
 
     static func compile(_ patterns: [(String, String)]) -> [Pattern]? {

@@ -72,6 +72,7 @@ struct ChatPipeline: Sendable {
         var stopStrings: [String]? = nil
         var deterministic: Bool? = nil
         var loopRequest: LoopedRequestConfig? = nil
+        var marlinMemory: MarlinLoopedMemoryConfig? = nil
     }
 
     struct Prepared: Sendable {
@@ -214,7 +215,7 @@ extension ChatPipeline {
         built.stopStrings = input.stopStrings
         built.logitBias = input.sampling.logitBias
         built.deterministic = input.deterministic
-        built.loopRequest = input.loopRequest
+        (built.loopRequest, built.marlinMemory) = (input.loopRequest, input.marlinMemory)
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase
@@ -242,7 +243,7 @@ extension ChatPipeline {
 
 extension ChatPipeline {
     private func decodeFailure(_ error: any Error, _ failure: String, bodyBytes: Int) -> Rejection {
-        fputs("🔴 [\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)
+        fputs("🔴 [\(label)] decode error: \(type(of: error)) (body: \(bodyBytes) bytes)\n", stderr)
         return rejection(.badRequest, "\(failure): \(error.localizedDescription)")
     }
 }
@@ -297,5 +298,6 @@ extension ChatPipeline {
         } else if decision.defaultThinkingOff, input.reasoningEffort == nil, input.thinkingBudget == nil {
             request.enableThinking = false
         }
+        request = request.applyingMarlinThinkingBudget(input.marlinMemory, reservesThinking: input.reservesThinking)
     }
 }

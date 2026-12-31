@@ -79,7 +79,7 @@ public actor CostTracker: Sendable {
             } catch {
                 let aside = storageURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
                 try? FileManager.default.moveItem(at: storageURL, to: aside)
-                fputs("[CostTracker] usage file unreadable (\(error.localizedDescription)); moved to \(aside.lastPathComponent), counting spend from zero\n", stderr)
+                fputs("[CostTracker] Cannot read usage file (\(type(of: error))). Counting spend from zero.\n", stderr)
             }
         }
         
@@ -229,7 +229,7 @@ public actor CostTracker: Sendable {
         }
         
         if changed {
-            do { try save() } catch { log("cannot save usage: \(error.localizedDescription)") }
+            do { try save() } catch { log("Cannot save usage (\(type(of: error)))") }
         }
     }
     

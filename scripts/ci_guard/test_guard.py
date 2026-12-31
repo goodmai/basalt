@@ -79,6 +79,26 @@ class GuardTests(unittest.TestCase):
             'let key = network.virtualKeys[0].key\n logger.error(key)',
         ])
 
+    def test_rest_diagnostics(self):
+        self.expect_blocked_samples([
+            r'fputs("[Models] Load refused: \(dto.model)\n", stderr)',
+            r'fputs("[Models] Load: \(hfId)\n", stderr)',
+            r'fputs("[Models] Loaded: \(loadedId)\n", stderr)',
+            r'fputs("[REST] \(error.localizedDescription)\n", stderr)',
+            r'fputs("[REST] \(message)\n", stderr)',
+            r'fputs("[\(label)] decode error: \(error) (body: \(bodyBytes) bytes)\n", stderr)',
+        ])
+        self.base = self.git("rev-parse", "HEAD")
+        (self.repo / "safe.swift").write_text(r'''
+func report() {
+    fputs("[Models] Load: \(SecretRedactor.redact(hfId))\n", stderr)
+    fputs("[REST] \(SecretRedactor.redact(message))\n", stderr)
+    fputs("[REST] \(SecretRedactor.redact(error.localizedDescription))\n", stderr)
+    fputs("[\(label)] decode error: \(type(of: error)) (body: \(bodyBytes) bytes)\n", stderr)
+}
+''')
+        self.check(0)
+
     def test_subscription_sessions(self):
         self.expect_blocked_samples([
             'let item = try await subscription.currentSession()\n print(item)',
@@ -103,6 +123,46 @@ class GuardTests(unittest.TestCase):
         for n in range(len(samples)):
             oid = self.git("rev-parse", f"HEAD:private-marker-{n}.swift")
             self.assertIn(f"OpenGrep match in blob {oid[:12]} line", output)
+
+    def test_cli_stderr(self):
+        self.expect_blocked_samples([
+            r'fputs("[serve] \(msg)\n", stderr)',
+            r'fputs("[chat] \(msg)\n", stderr)',
+            r'fputs("[compose] \(message)\n", stderr)',
+            r'fputs("[serve] ModelOpt import: \($0)\n", stderr)',
+            r'fputs("[compose] could not write the run record for \(name): \(error.localizedDescription)\n", stderr)',
+            r'throw ValidationError("--decision-model cloud:\(cloudModel) needs --decision-escalate")',
+        ])
+        self.base = self.git("rev-parse", "HEAD")
+        (self.repo / "safe.swift").write_text(r"""
+func report() {
+    fputs("[serve] \(SecretRedactor.redact(msg))\n", stderr)
+    fputs("[chat] model count: \(models.count)\n", stderr)
+    throw ValidationError("--decision-model cloud:<model> needs --decision-escalate")
+}
+""")
+        self.check(0)
+
+    def test_cloud_diagnostics(self):
+        self.expect_blocked_samples([
+            r'log("Cloud fallback at \(fallback.baseURL.absoluteString)")',
+            r'throw ValidationError("cloud fallback base URL, got \(raw)")',
+            r'log("Cloud model \(model) failed: \(error)")',
+            r'log("Recording cloud cost for \(model) failed: \(error)")',
+            r'log("Saving the routing outcome bias to \(url.path) failed: \(error)")',
+            r'fputs("[RoutingOutcomeBias] \(url.path) is unreadable", stderr)',
+            r'fputs("[CostTracker] usage file unreadable (\(error.localizedDescription))", stderr)',
+            r'log("cannot save usage: \(error.localizedDescription)")',
+            r'print("Connection failed: \(error)")',
+        ])
+        self.base = self.git("rev-parse", "HEAD")
+        (self.repo / "safe.swift").write_text(r"""
+func report() {
+    log("Cloud fallback at \(DistillationEndpointRedactor.redact(fallback.baseURL.absoluteString))")
+    log("Cloud model \(SecretRedactor.redact(model)) failed with \(type(of: error))")
+}
+""")
+        self.check(0)
 
     def test_http_diagnostics(self):
         self.expect_blocked_samples([

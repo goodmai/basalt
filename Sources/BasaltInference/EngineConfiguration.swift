@@ -87,6 +87,7 @@ public struct EngineConfiguration: Sendable {
     public var mtpDraftMinP: Float = 0.0
     public var fwem: FWEMRuntimeOptions? = nil
     public var lastKVRetention = LastKVRetentionRuntimeOptions()
+    public var marlinMemory: MarlinLoopedMemoryConfig? = nil
 }
 
 public enum SpeculativePolicy: String, Sendable, CaseIterable, Codable {
@@ -103,7 +104,7 @@ extension EngineConfiguration {
     static let conversion = EngineConfiguration(promptCacheBytes: 0, disableExpertStreaming: true)
 
     var allowsAutoSpeculative: Bool {
-        speculativePolicy != .off && batchSlots <= 1 && !dllm && !pagedKV && ringShards == nil && fwem == nil && !lastKVRetention.isEnabled
+        speculativePolicy != .off && batchSlots <= 1 && !dllm && !pagedKV && ringShards == nil && fwem == nil && !lastKVRetention.isEnabled && marlinMemory?.isActive != true
     }
 
     var allowsAutoMTP: Bool {
@@ -151,6 +152,24 @@ extension EngineConfiguration {
         if let direct = request?.loopDirectT1 { req.loopDirectT1 = direct } else if loopDirectT1 { req.loopDirectT1 = true }
         if req.reasoningEffort == nil { req.reasoningEffort = request?.reasoningEffort ?? reasoningEffort }
         return req
+    }
+
+    func mergedMarlinMemory(_ request: MarlinLoopedMemoryConfig?) -> MarlinLoopedMemoryConfig? {
+        request ?? marlinMemory
+    }
+
+    func marlinExecutionModeState(requestSpeculativeLookup: Bool? = nil) -> MarlinExecutionModeState {
+        var state = MarlinExecutionModeState()
+        state.fwemEnabled = fwem != nil
+        state.explicitMTP = mtp || mtpModel != nil
+        state.explicitDFlash = dflash || dflashPackPath != nil
+        state.explicitBatchSlots = batchSlots
+        state.explicitSpeculativeLookup = speculativeLookup || requestSpeculativeLookup == true
+        state.dllmEnabled = dllm
+        state.ringShards = ringShards
+        state.pagedKVEnabled = pagedKV
+        state.lastKVRetentionEnabled = lastKVRetention.isEnabled
+        return state
     }
 
     func loopCacheTag(for request: LoopedRequestConfig?) -> String? {

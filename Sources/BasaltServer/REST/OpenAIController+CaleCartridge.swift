@@ -27,6 +27,7 @@ extension OpenAIController {
             try ControlTokenPolicy.parseREST(user: dto.controlTokensPolicy, system: dto.systemControlTokensPolicy)
         }
         let (sampling, loopRequest) = try pipeline.samplingAndLoop(from: dto, anti: anti, in: buffer)
+        let marlinMemory = try pipeline.parseMarlinMemory(in: buffer)
         let input = ChatPipeline.Input(
             chat: chat, maxTokens: dto.maxTokens, sampling: sampling,
             reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
@@ -35,7 +36,7 @@ extension OpenAIController {
             imageDetailBudget: detailBudget, templateVerification: dto.chatTemplateKwargs?.verification,
             assistantPrefix: dto.assistantPrefix, controlTokenPolicy: controlTokenPolicy,
             latentReasoning: dto.latentReasoning, maxToolCalls: controls.maxToolCalls,
-            stopStrings: controls.stopStrings, loopRequest: loopRequest
+            stopStrings: controls.stopStrings, loopRequest: loopRequest, marlinMemory: marlinMemory
         )
         return (input, anti)
     }

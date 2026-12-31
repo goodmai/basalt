@@ -7,5 +7,7 @@ extension RESTServer {
         CaleEpistemicController().add(to: oai)
         Monograph10ComposeController().add(to: oai)
         WorldAndCutsceneController().add(to: oai)
+        QwenAudioDecisionAndAlignController(alignmentControl: nil, decisionControl: nil).add(to: oai)
+        QwenAudio4LiveController(control: nil).add(to: oai)
     }
 }

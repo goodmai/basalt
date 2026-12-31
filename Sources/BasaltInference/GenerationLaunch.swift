@@ -138,6 +138,7 @@ struct LaunchOptions {
     var diffusion: BlockDiffusionConfig?
     var ringShards: Int?
     var loopRequest: LoopedRequestConfig? = nil
+    var marlinMemory: MarlinLoopedMemoryConfig? = nil
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
     var coDesignHints: CoDesignModelHints? = nil
     var servedAdapterWeights: (any ModelAdapter)? = nil

@@ -172,7 +172,7 @@ struct ModelsController: Sendable {
     static func publicMessage(for error: any Error) -> String {
         switch error as? BasaltError {
         case .modelNotFound?, .weightsCorrupted?, .modelNotCached?, .modelConfigurationInvalid?, .modelProbeFailed?:
-            fputs("🔴 [REST] \(error.localizedDescription)\n", stderr)
+            fputs("🔴 [REST] \(SecretRedactor.redact(error.localizedDescription))\n", stderr)
             return modelUnavailable
         case .outOfMemory?, .inferenceHardwareFailure?, .invalidRequestStructure?, .contextLengthExceeded?, .rateLimitExceeded?,
              .authenticationFailed?, .modelInferenceError?, .nonFiniteLogits?, .inferenceError?, .modelNotLoaded?,
@@ -233,10 +233,10 @@ extension ModelsController {
         }
 
         guard let hfId = Self.restModel(from: dto.model).repoId else {
-            fputs("🔴 [Models] Load refused, not a repo id: \(dto.model)\n", stderr)
+            fputs("🔴 [Models] Load refused: expected a model repository ID\n", stderr)
             return makeErrorResponse(status: .badRequest, message: Self.repoIdRequired)
         }
-        fputs("🔄 [Models] Load: \(dto.model) → \(hfId)\n", stderr)
+        fputs("🔄 [Models] Load: \(SecretRedactor.redact(hfId))\n", stderr)
 
         do {
             try await orchestrator.switchModel(to: hfId)
@@ -247,7 +247,7 @@ extension ModelsController {
 
         let loadedId = await orchestrator.currentModelId
         let rope     = await orchestrator.ropeStatus
-        fputs("✅ [Models] Loaded: \(loadedId)\n", stderr)
+        fputs("✅ [Models] Loaded: \(SecretRedactor.redact(loadedId))\n", stderr)
         var payload: [String: Any] = [
             "id":       Self.claudeLocalId(from: loadedId),
             "display_name": loadedId,

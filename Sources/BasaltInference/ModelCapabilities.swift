@@ -18,13 +18,13 @@ public enum ModelFamilyAliases {
         "bitnet", "bitnet_b1_58", "bitnet-b1.58",
         "falcon_h1", "falcon-h1",
         "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense",
-    ] + HYV4FlashModel.supportedModelTypes
+    ] + HYV4FlashModel.supportedModelTypes + Qwen3ASRModel.supportedModelTypes + QwenAudioJevModel.supportedModelTypes
 
     public static let vlmModelTypes: [String] = [
         "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "gigachat3_5_omni", "gigachat3_5",
         "granite_docling", "granite-docling", "granite_docling_v2",
         "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg", "llama4", "llama-4", "deepseek_v41", "deepseek-v4.1",
-    ] + HYV4FlashModel.supportedModelTypes
+    ] + HYV4FlashModel.supportedModelTypes + QwenAudioJevModel.supportedModelTypes
 
     public static func registerAll() async {
         let llm = LLMTypeRegistry.shared
@@ -53,6 +53,7 @@ public enum ModelFamilyAliases {
         await llm.registerModelType(NeutrinoModelDetectionCore.modelType) { try Inkling2Model(configurationData: $0) }
         await VLMTypeRegistry.shared.registerModelType(NeutrinoModelDetectionCore.modelType) { try Inkling2Model(configurationData: $0) }
         await registerFastWeightModels()
+        await QwenAudioJevModel.registerAliases()
     }
 
     private static let registerQwen3ProcessorResolver: Void = {
@@ -269,7 +270,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (GigaChat4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (FrontierSparseMoEConfiguration.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], prefixAndGrammar),
-            (HYV4FlashModel.supportedModelTypes, prefixAndGrammar),
+            (HYV4FlashModel.supportedModelTypes + Dory2Model.supportedModelTypes, prefixAndGrammar),
             (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4Model.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .kvQuantization, .grammarJumpForward])),
@@ -285,9 +286,10 @@ struct ModelCapabilities: Equatable, Sendable {
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
-            (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + AldersonModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType] + LTX25AVDiTModel.supportedModelTypes + Ideogram46Model.supportedModelTypes + Flux3KleinModel.supportedModelTypes + KandinskyImageSR2Model.supportedModelTypes + MagentaRealtime3Model.supportedModelTypes, ModelCapabilities(verified: [])),
+            (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + AldersonModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType] + LTX25AVDiTModel.supportedModelTypes + Ideogram46Model.supportedModelTypes + Flux3KleinModel.supportedModelTypes + KandinskyImageSR2Model.supportedModelTypes + MagentaRealtime3Model.supportedModelTypes + QwenAudioJevModel.supportedModelTypes + QwenAudio4Variant.liveModelTypes + QwenAudio4Variant.ttsModelTypes, ModelCapabilities(verified: [])),
             ([LastKVModel.modelType], ModelCapabilities(verified: [.promptCacheReuse, .kvQuantization])),
             (PHOTONModel.supportedModelTypes, prefixAndGrammar),
+            (Qwen3ASRModel.supportedModelTypes, prefixAndGrammar),
         ]
     }
 }

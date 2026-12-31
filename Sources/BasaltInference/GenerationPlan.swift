@@ -56,6 +56,7 @@ struct GenerationPlan: Equatable, Sendable {
         var ropeLabel: String? = nil
         var usesTucker3DKV = false
         var usesLastKVRetention = false
+        var usesMarlinLoopedMemory = false
         var lookupChain = false
         var loopCacheTag: String? = nil
     }
@@ -126,7 +127,7 @@ struct GenerationPlan: Equatable, Sendable {
         var plan = cache(precision: precision, settings)
         applySpeculative(to: &plan, request, precision: precision, settings, facts)
         applyCoDesign(to: &plan, tokensOnly: !facts.carriesMoreThanTokens, precision: precision, settings: settings, facts: facts)
-        plan.batchable = settings.capabilities.allows(.batchedDecode) && !settings.usesTucker3DKV && !settings.usesLastKVRetention && batchable(plan, request, precision: precision, facts)
+        plan.batchable = settings.capabilities.allows(.batchedDecode) && !settings.usesTucker3DKV && !settings.usesLastKVRetention && !settings.usesMarlinLoopedMemory && batchable(plan, request, precision: precision, facts)
         return plan
     }
 
@@ -161,7 +162,7 @@ struct GenerationPlan: Equatable, Sendable {
     }
 
     private static func isStandardTokenGeneration(settings: Settings, facts: Facts) -> Bool {
-        !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime && !facts.latentReasoning
+        !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime && !facts.latentReasoning && !settings.usesMarlinLoopedMemory
     }
 
     private static func autoLookupEligible(
@@ -232,7 +233,7 @@ extension GenerationPlan {
         reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
         guard sameEpoch, cacheEnabled, settings.cacheStorePolicy.allowStore,
-              !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention,
+              !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention, !settings.usesMarlinLoopedMemory,
               settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
         return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: true)
@@ -242,7 +243,7 @@ extension GenerationPlan {
         _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
         reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
-        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention,
+        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention, !settings.usesMarlinLoopedMemory,
               settings.capabilities.allows(.promptCacheReuse),
               ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
         return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)
