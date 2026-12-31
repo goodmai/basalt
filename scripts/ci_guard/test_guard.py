@@ -217,6 +217,18 @@ func response() {
         self.assertIn("OpenGrep match in blob", output)
         self.assertNotIn("private-marker", output)
 
+    def test_complete_manual_review_list(self):
+        expected = set()
+        for index in range(24):
+            name = f"private-marker-{index}.swift"
+            (self.repo / name).write_text(f'func incomplete{index}( {{\n print("ordinary")\n')
+            expected.add(self.git("hash-object", name)[:12])
+        output = self.check(0)
+        prefix = "Limited Swift coverage in blob "
+        reported = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+        self.assertCountEqual(reported, expected)
+        self.assertNotIn("private-marker", output)
+
     def test_workflow_credentials(self):
         source = self.repo / ".github/workflows/private-marker.yaml"
         source.parent.mkdir(parents=True)
