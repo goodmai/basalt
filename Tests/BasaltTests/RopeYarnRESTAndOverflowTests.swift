@@ -8,7 +8,20 @@ import Testing
 @testable import BasaltServer
 
 private actor RoPEStubEngine: InferenceEngine {
-    var isLoaded: Bool { loadedPath != nil }
+    enum Read: Sendable { case health, rope }
+    private var hooks: [Read: @Sendable () async -> Void] = [:]
+
+    func onNext(_ read: Read, perform: @escaping @Sendable () async -> Void) {
+        hooks[read] = perform
+    }
+
+    var isLoaded: Bool {
+        get async {
+            let ready = loadedPath != nil
+            await hooks.removeValue(forKey: .health)?()
+            return ready
+        }
+    }
     private var loadedPath: String?
     private var statusByPath: [String: ModelRoPEStatus]
 
@@ -17,8 +30,11 @@ private actor RoPEStubEngine: InferenceEngine {
     }
 
     var ropeStatus: ModelRoPEStatus {
-        guard let loadedPath else { return .empty }
-        return statusByPath[loadedPath] ?? .empty
+        get async {
+            let status = loadedPath.flatMap { statusByPath[$0] } ?? .empty
+            await hooks.removeValue(forKey: .rope)?()
+            return status
+        }
     }
 
     func load(modelPath: String) async throws(BasaltError) {
@@ -163,5 +179,66 @@ struct RopeYarnRESTAndOverflowTests {
                 #expect(loaded?["rope"] == nil)
             }
         }
+    }
+}
+
+extension RopeYarnRESTAndOverflowTests {
+    @Test("Current model retries a load during the health read and a same-id replacement during the RoPE read",
+          arguments: [RoPEStubEngine.Read.health, .rope])
+    private func currentModelRead(_ read: RoPEStubEngine.Read) async throws {
+        let initial = "/fixture/old"
+        let next = "/fixture/new"
+        let engine = RoPEStubEngine(statusByPath: [
+            initial: ModelRoPEStatus(factor: 2, effectiveContext: 1_024),
+            next: ModelRoPEStatus(factor: 4, effectiveContext: 4_096),
+        ])
+        let owner = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
+        if read == .rope { try await owner.loadModel(path: initial) }
+        await owner.setModelId(next)
+        await engine.onNext(read) {
+            do {
+                try await owner.loadModel(path: next)
+            } catch {
+                Issue.record(error)
+            }
+        }
+
+        try await currentApp(owner).test(.router) { client in
+            try await client.execute(uri: "/v1/models/current", method: .get) { res in
+                try #require(res.status == .ok)
+                let body = try Self.jsonObject(res.body)
+                #expect(body["display_name"] as? String == next)
+                #expect(body["is_ready"] as? Bool == true)
+                #expect(body["status"] as? String == "ok")
+                #expect(body["rope"] as? String == "yarn ×4")
+                #expect(body["effective_context"] as? Int == 4_096)
+            }
+        }
+    }
+
+    @Test("Current model returns a retryable error after consecutive model changes without exposing either path")
+    func currentModelChurn() async throws {
+        let engine = RoPEStubEngine(statusByPath: [:])
+        let owner = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
+        await engine.onNext(.health) { await owner.setModelId("/fixture/first") }
+        await engine.onNext(.rope) { await owner.setModelId("/fixture/second") }
+
+        try await currentApp(owner).test(.router) { client in
+            try await client.execute(uri: "/v1/models/current", method: .get) { res in
+                #expect(res.status == .serviceUnavailable)
+                let body = try Self.jsonObject(res.body)
+                let error = try #require(body["error"] as? [String: Any])
+                #expect(error["message"] as? String == "The active model changed. Retry the request.")
+            }
+        }
+    }
+
+    private func currentApp(
+        _ owner: ModelOrchestratorActor<RoPEStubEngine>
+    ) -> Application<RouterResponder<BasicRequestContext>> {
+        let controller = ModelsController(orchestrator: owner, defaultModelId: "fixture")
+        let router = Router(context: BasicRequestContext.self)
+        router.get("/v1/models/current") { try await controller.currentModel(request: $0, context: $1) }
+        return Application(router: router)
     }
 }
