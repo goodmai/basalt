@@ -102,11 +102,17 @@ BIN="$(swift build -c release --show-bin-path)/Basalt"
 "$BIN" serve --model mlx-community/gemma-4-e4b-it-4bit --mcp
 ```
 
-### Experimental MLX Release build (Apple Silicon)
+### MLX validation and Release builds (Apple Silicon)
 
-After the source build and Metal step above, run `./scripts/build_mlx_release.swift` from the repository root. Its last line gives the path to the optimized CLI. Run that binary directly. If the matching Metal library is elsewhere, pass its path as the only argument.
+The regular Release build defines `NDEBUG` for MLX's C++ target (`Cmlx`). This disables assertions, buffer lifetime checks and output-data checks. To investigate incorrect output or memory errors, build the Debug CLI with those checks enabled:
 
-This opt-in build defines `NDEBUG` for MLX's Metal C++ target to reduce per-operation validation overhead. It disables MLX assertions, buffer lifetime checks and output-data checks. Use the standard build when debugging incorrect output or memory errors. The script uses `.build/mlx-release` and leaves ordinary Debug and Release builds unchanged. Performance depends on the model and hardware.
+```sh
+swift build -c debug --product Basalt
+./scripts/build_metal.swift
+BIN="$(swift build -c debug --show-bin-path)/Basalt"
+```
+
+For a separate Release build with symbol checks and a manifest of the binary and Metal library, run `./scripts/build_mlx_release.swift` after the Metal step. The script uses `.build/mlx-release` and prints the CLI path on its last line. If the matching Metal library is elsewhere, pass its path as the only argument.
 
 ### One-command launcher: `./basalt-claude`
 
