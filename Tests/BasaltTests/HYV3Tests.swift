@@ -162,7 +162,11 @@ struct HYV3Tests {
             let container = cache == ByteCount(1 << 30) ? full : try await ExpertStreamingParityTests.streamed(directory, cache: cache)
             let streamed = try await ExpertStreamingParityTests.outputs(container)
             #expect(streamed.tokens == resident.tokens, "quantized \(quantized) cache \(cache)")
-            #expect(streamed.logits == resident.logits, "quantized \(quantized) cache \(cache)")
+            if streamed.logits != resident.logits {
+                let maxDiff = try BlockFP8TestFixtures.maxAbsDiff(streamed.logits, resident.logits)
+                let first = try #require(streamed.logits.indices.first { streamed.logits[$0] != resident.logits[$0] })
+                Issue.record("quantized \(quantized) cache \(cache) first logit mismatch at \(first), max absolute difference \(maxDiff)")
+            }
             let stats = try #require(await container.perform { ExpertStreamingLoader.store(in: $0.model)?.stats })
             #expect(stats.misses > 0)
             #expect(cache != ByteCount(1) || stats.hits == 0)
