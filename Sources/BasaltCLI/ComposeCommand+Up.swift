@@ -42,7 +42,7 @@ extension ComposeCommand {
             let (status, reply) = try await call(running, "/v1/compose/apply", body: body)
             if status == 200, let diff = try? JSONDecoder().decode(ComposeDiff.self, from: reply) { return diff }
             guard status == 503, ContinuousClock.now < deadline else {
-                log("\(red("[error]")) \(running.name) is running (pid \(running.pid)) and refused the change: \(message(reply))")
+                log("\(red("[error]")) \(running.name) is running (pid \(running.pid)) and refused the change (HTTP \(status))")
                 throw ExitCode.failure
             }
             if !announced { log("\(running.name) is still loading or applying another change; the change goes in when it is done") }

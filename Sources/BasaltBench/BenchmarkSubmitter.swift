@@ -28,7 +28,7 @@ public enum BenchmarkSubmitter {
                 "dry_run": true,
                 "files": plan.files.map(\.relativePath),
                 "cli_command": plan.cliCommand ?? [],
-                "http_endpoint": plan.httpEndpoint ?? "",
+                "http_endpoint": plan.httpEndpoint.map(DistillationEndpointRedactor.redact) ?? "",
                 "required_env_var": plan.requiredEnvVar ?? "",
             ]
             let summaryData = try JSONSerialization.data(

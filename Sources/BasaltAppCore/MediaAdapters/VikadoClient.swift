@@ -317,7 +317,7 @@ public struct VikadoRESTClient: Sendable {
         } catch let error as VikadoAppError {
             throw error
         } catch {
-            throw .http(503, error.localizedDescription)
+            throw .http(503, "Request failed.")
         }
     }
 }
@@ -399,9 +399,6 @@ extension VikadoRESTClient {
         } else {
             errData = (try? await readBoundedBytes(bytes, maxBytes: maxControlBytes, overflowError: .invalidResponse)) ?? Data()
         }
-        if http.statusCode == 403 {
-            throw .forbidden(String(decoding: errData.prefix(256), as: UTF8.self))
-        }
         try validateHTTP(http, data: errData)
         throw .invalidResponse
     }
@@ -426,22 +423,22 @@ extension VikadoRESTClient {
         } catch let error as VikadoAppError {
             throw error
         } catch {
-            throw .http(503, error.localizedDescription)
+            throw .http(503, "Request failed.")
         }
     }
 
     static func validateHTTP(_ http: HTTPURLResponse, data: Data) throws(VikadoAppError) {
         guard (200 ... 299).contains(http.statusCode) else {
-            let message = String(decoding: data.prefix(256), as: UTF8.self)
             switch http.statusCode {
             case 401: throw .unauthorized
-            case 403: throw .forbidden(message)
+            case 403: throw .forbidden(data == Data("revoked".utf8) ? "revoked" : "HTTP 403")
             case 422:
-                if message.contains("schemaDrift") { throw .schemaDrift(message) }
-                if message.contains("integrityMismatch") { throw .integrityMismatch(message) }
-                throw .http(422, message)
-            case 502: throw .integrityMismatch(message)
-            default: throw .http(http.statusCode, message)
+                let detail = String(decoding: data.prefix(256), as: UTF8.self)
+                if detail.contains("schemaDrift") { throw .schemaDrift("HTTP 422") }
+                if detail.contains("integrityMismatch") { throw .integrityMismatch("HTTP 422") }
+                throw .http(422, "Request rejected.")
+            case 502: throw .integrityMismatch("HTTP 502")
+            default: throw .http(http.statusCode, "Request failed.")
             }
         }
     }

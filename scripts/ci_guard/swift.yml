@@ -197,3 +197,22 @@ rules:
           \s*(?:"[^"\r\n]{0,256}?\\\(\s*)?
           (?:(?:[a-z_]\w*\??\.)*(?:api_?key|auth_?session|subscription_?session|session_?key|cookie|credentials?|authorization|(?:access|refresh|session|bearer|auth|subscription|hf)_?token)\b(?!\s*(?:[!=]=\s*nil|\??\.(?:count|isEmpty)\b))
           |(?:ProcessInfo\.processInfo\.environment|BasaltEnvironment\.(?:live|processValues)|(?:request|response)\.headers)\s*[,)])
+  - id: swift-http-diagnostics
+    languages: [generic]
+    severity: ERROR
+    message: Keep HTTP diagnostics to status and context. Omit raw endpoints and response bodies.
+    pattern-either:
+      - pattern-regex: >-
+          (?ix)\b(?:throw\s+|(?:print|debugPrint|NSLog|log|fputs|printError|logger\.\w+)\s*\()
+          [^;\r\n]{0,240}?\\\(\s*(?:rawBase|endpoint|request\.url\?\.absoluteString|(?:request\.url\?\.absoluteString\s*\?\?\s*)?endpoint\.absoluteString)\s*\)
+      - pattern-regex: >-
+          (?ix)\b(?:throw\s+|(?:print|debugPrint|NSLog|log|fputs|printError|logger\.\w+)\s*\()
+          [^;\r\n]{0,240}?String\(\s*(?:decoding|data):\s*
+          (?:(?:http|response|reply)\.body|(?:error|err|response)Data)\b(?!\.(?:count|isEmpty)\b)
+      - pattern-regex: >-
+          (?ix)\bthrow\s+(?:\w+\.)?httpFailure\([^)]{0,384}
+          \bbody:\s*String\(\s*(?:decoding|data):\s*data\b
+      - pattern-regex: >-
+          (?ix)\blet\s+(?<BODY>\w+)\s*=\s*String\(\s*(?:decoding|data):\s*
+          (?:data|(?:http|response|reply)\.body|(?:error|err|response)Data)\b[^\r\n]{0,120}\r?\n\s*
+          throw\s+[^\r\n;]{0,240}?\bHTTP\b[^\r\n;]{0,120}?\\\(\s*\k<BODY>\s*\)

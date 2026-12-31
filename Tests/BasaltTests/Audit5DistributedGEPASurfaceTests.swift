@@ -320,7 +320,7 @@ struct Audit5GEPARegressionTests {
         #expect(dups.map(\.id) == ["same", "same-2", "same-3"])
     }
 
-    @Test("RemoteRESTInferenceEngine forwards multi-turn messages, includes HTTP error body, and CLI validates endpoint host")
+    @Test("RemoteRESTInferenceEngine forwards multi-turn messages, omits HTTP error body, and CLI validates endpoint host")
     func remoteRESTMessagesErrorDetailAndCLIHostValidation() async throws {
         let host = StubURLProtocol.host { request, _ in
             if request.url?.path.hasSuffix("/health/ready") == true {
@@ -346,7 +346,7 @@ struct Audit5GEPARegressionTests {
             Issue.record("expected HTTP 502 error")
         } catch {
             let desc = error.localizedDescription
-            #expect(desc.contains("502") && desc.contains("upstream gateway offline"))
+            #expect(desc.contains("502") && !desc.contains("upstream gateway offline"))
         }
         let captured = try #require(StubURLProtocol.requests(for: host).last?.1)
         let payload = try #require(try JSONSerialization.jsonObject(with: captured) as? [String: Any])

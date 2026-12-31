@@ -37,7 +37,7 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
                 return
             }
         }
-        throw BasaltError.inferenceError("remote endpoint \(endpoint.absoluteString) is not ready")
+        throw BasaltError.inferenceError("remote endpoint is not ready")
     }
 
     private func probeReadiness(at url: URL) async throws(BasaltError) -> Int {
@@ -47,13 +47,13 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
         do {
             let (_, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else {
-                throw BasaltError.inferenceError("remote endpoint \(endpoint.absoluteString) is not ready")
+                throw BasaltError.inferenceError("remote endpoint is not ready")
             }
             return http.statusCode
         } catch let err as BasaltError {
             throw err
         } catch {
-            throw .inferenceError("failed connecting to remote endpoint \(endpoint.absoluteString): \(error.localizedDescription)")
+            throw .inferenceError("failed connecting to remote endpoint")
         }
     }
 
@@ -93,8 +93,7 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
             let (data, response) = try await session.data(for: urlRequest)
             guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                let snippet = String(decoding: data.prefix(256), as: UTF8.self)
-                throw BasaltError.inferenceError("remote REST generation failed with HTTP \(status): \(snippet)")
+                throw BasaltError.inferenceError("remote REST generation failed with HTTP \(status)")
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = json["choices"] as? [[String: Any]],
@@ -124,7 +123,7 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
         } catch let err as BasaltError {
             throw err
         } catch {
-            throw .inferenceError("remote REST error: \(error.localizedDescription)")
+            throw .inferenceError("remote REST request failed")
         }
     }
 

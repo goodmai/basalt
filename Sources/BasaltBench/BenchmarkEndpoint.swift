@@ -18,8 +18,8 @@ public enum BenchmarkError: Error, Sendable, Equatable, CustomStringConvertible 
             return "unknown benchmark suite '\(name)' (declared: \(list))"
         case .unknownAdapter(let id):
             return "unknown benchmark adapter '\(id)'"
-        case .httpFailure(let status, let path, let body):
-            return "HTTP \(status) on \(path): \(body.prefix(240))"
+        case .httpFailure(let status, _, _):
+            return "Benchmark request failed with HTTP \(status)"
         case .invalidResponse(let detail):
             return "invalid benchmark response: \(detail)"
         case .budgetExceeded(let detail):
@@ -172,10 +172,10 @@ public struct BenchmarkEndpoint: Sendable {
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         let reply = try await send(BenchmarkHTTPRequest(method: "POST", path: path, body: body))
         guard (200 ... 299).contains(reply.statusCode) else {
-            throw BenchmarkError.httpFailure(status: reply.statusCode, path: path, body: String(decoding: reply.body, as: UTF8.self))
+            throw BenchmarkError.httpFailure(status: reply.statusCode, path: "", body: "")
         }
         guard let object = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any] else {
-            throw BenchmarkError.invalidResponse("\(path) did not return a JSON object")
+            throw BenchmarkError.invalidResponse("Benchmark request did not return a JSON object")
         }
         return (object, reply)
     }
@@ -183,10 +183,10 @@ public struct BenchmarkEndpoint: Sendable {
     public func getJSON(_ path: String) async throws -> (json: [String: Any], response: BenchmarkHTTPResponse) {
         let reply = try await send(BenchmarkHTTPRequest(method: "GET", path: path))
         guard (200 ... 299).contains(reply.statusCode) else {
-            throw BenchmarkError.httpFailure(status: reply.statusCode, path: path, body: String(decoding: reply.body, as: UTF8.self))
+            throw BenchmarkError.httpFailure(status: reply.statusCode, path: "", body: "")
         }
         guard let object = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any] else {
-            throw BenchmarkError.invalidResponse("\(path) did not return a JSON object")
+            throw BenchmarkError.invalidResponse("Benchmark request did not return a JSON object")
         }
         return (object, reply)
     }

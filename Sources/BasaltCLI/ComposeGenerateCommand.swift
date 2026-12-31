@@ -68,7 +68,7 @@ extension ComposeCommand {
                       scheme == "http" || scheme == "https",
                       let host = url.host, !host.isEmpty
                 else {
-                    throw ValidationError("invalid --endpoint URL: \(endpoint) (must use http or https with a host)")
+                    throw ValidationError("Expected an HTTP(S) URL with a host for --endpoint")
                 }
             }
             for assignment in assignments where !assignment.contains("=") {
@@ -217,7 +217,7 @@ extension ComposeCommand.Generate {
               let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let yaml = decoded["yaml"] as? String
         else {
-            ComposeCommand.log("\(red("[error]")) /v1/compose/generate returned \(status): \(ComposeCommand.message(data))")
+            ComposeCommand.log("\(red("[error]")) /v1/compose/generate returned HTTP \(status)")
             throw ExitCode.failure
         }
         return yaml
