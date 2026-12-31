@@ -85,12 +85,26 @@ struct ModelsController: Sendable {
         return (id, ModelCache.localModelSize(at: path))
     }
 
+    private static func currentSnapshot(
+        of owner: isolated any ModelOrchestrating
+    ) async -> (HealthResponse, ModelRoPEStatus, (id: String, bytes: Int64?))? {
+        for _ in 0 ..< 2 {
+            let binding = owner.activeModelBinding()
+            let health = await owner.healthSnapshot(modelId: nil)
+            guard binding == owner.activeModelBinding() else { continue }
+            let rope = await owner.ropeStatus
+            guard binding == owner.activeModelBinding() else { continue }
+            return (health, rope, currentStorage(of: owner))
+        }
+        return nil
+    }
+
     @Sendable
     func currentModel(request: Request, context: BasicRequestContext) async throws -> Response {
-        let snapshot = await orchestrator.healthSnapshot(modelId: nil)
-        let rope = await orchestrator.ropeStatus
-        let (loadedId, sizeBytes) = await Self.currentStorage(of: orchestrator)
-        let hfId     = loadedId.isEmpty ? defaultModelId : loadedId
+        guard let (snapshot, rope, storage) = await Self.currentSnapshot(of: orchestrator) else {
+            return makeErrorResponse(status: .serviceUnavailable, message: "The active model changed. Retry the request.")
+        }
+        let hfId = storage.id.isEmpty ? defaultModelId : storage.id
 
         var payload: [String: Any] = [
             "id":           claudeLocalId(from: hfId),
@@ -100,8 +114,8 @@ struct ModelsController: Sendable {
             "owned_by":     "basalt",
             "is_ready":     snapshot.isReady,
             "status":       snapshot.status,
-            "size_bytes":   sizeBytes ?? 0,
-            "size_human":   sizeBytes.map(formatRAMBytes) ?? "unknown",
+            "size_bytes":   storage.bytes ?? 0,
+            "size_human":   storage.bytes.map(formatRAMBytes) ?? "unknown",
         ]
         Self.applyRoPEFields(rope, to: &payload)
         return makeJSONResponse(payload)
