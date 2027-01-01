@@ -1,0 +1,165 @@
+import BasaltCore
+@testable import BasaltInference
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import Testing
+
+@Suite(.serialized)
+struct HYV4FlashMixedLoaderTests {
+    private func fixture(in directory: URL) throws -> HYV4FlashModel {
+        let data = Data(TinyModel.Family.hyV4FlashConfig.utf8)
+        var fields = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var text = try #require(fields["text_config"] as? [String: Any])
+        text["routed_expert_hidden_size"] = 128
+        text["moe_intermediate_size"] = 128
+        text["engram_lookup_table_size"] = 256
+        fields["text_config"] = text
+        fields["dfly_has_own_lm_head"] = true
+        fields["dfly_logit_correction_rank"] = 128
+        fields["dfly_logit_correction_intermediate_size"] = 128
+        fields["quantization_config"] = HYV4FlashMixedConfigurationTests.fields()["quantization_config"]
+        let config = try JSONSerialization.data(withJSONObject: fields)
+        try config.write(to: directory.appending(component: "config.json"))
+        return try HYV4FlashModel(configurationData: config)
+    }
+
+    private func checkpoint(_ source: HYV4FlashModel) throws -> [String: MLXArray] {
+        let spec = HYV4FlashINT4PackingSpec()
+        var raw = try W55HYV4FlashINT4TestSupport.buildMoERawWeights(config: source.config, spec: spec)
+        raw["model.layers.1.engram_layer.lookup_table"] = MLXArray((0..<256).map(Int32.init))
+        let correction = try W55HYV4FlashINT4TestSupport.buildDFlyRawWeights(
+            config: source.config, spec: spec, useZeroPoints: false, scaleDType: .bfloat16, verifyCPU: false
+        )
+        raw.merge(correction) { _, new in new }
+        for (key, value) in source.parameters().flattened() {
+            if key.contains(".mlp.experts_") || key.hasPrefix("dfly.logit_correction.") && key.hasSuffix("_proj.weight") { continue }
+            let name = key.replacingOccurrences(of: "dfly.dfly_layers.", with: "model.dfly_layers.")
+                .replacingOccurrences(of: "dfly.lm_head.", with: "model.dfly_layers.lm_head.")
+                .replacingOccurrences(of: ".mlp.router.gate.", with: ".mlp.gate.")
+                .replacingOccurrences(of: ".mlp.router.e_score_", with: ".mlp.gate.e_score_")
+            let group = HYV4FlashConverterPolicyCore.classifyCompressedTensorsGroup(for: name)
+            if name.hasSuffix(".engram_layer.unified_per_hc_scales") {
+                for head in 0..<source.config.hcMult { raw["\(name).\(head)"] = value[head] }
+            } else if group == .linearFP8Block128 || group == .draftFP8BlockDFly {
+                raw[name] = MLXArray.full(value.shape, values: MLXArray(0x38), dtype: .uint8)
+                raw[name + "_scale"] = MLXArray.full(value.shape.map { ($0 + 127) / 128 }, values: MLXArray(0.00390625), dtype: .bfloat16)
+            } else {
+                raw[name] = value
+            }
+        }
+        return raw
+    }
+
+    private func write(_ raw: [String: MLXArray], in directory: URL, omitFP8Tag: Bool = false) throws {
+        let file = directory.appending(component: "model.safetensors")
+        let scales = directory.appending(component: "scales.safetensors")
+        let index = Dictionary(uniqueKeysWithValues: raw.keys.map { ($0, ($0.hasSuffix("_scale") ? scales : file).lastPathComponent) })
+        try JSONSerialization.data(withJSONObject: ["weight_map": index]).write(to: directory.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: raw.filter { $0.key.hasSuffix("_scale") }, url: scales)
+        try MLX.save(arrays: raw.filter { !$0.key.hasSuffix("_scale") }, url: file)
+        if omitFP8Tag { return }
+        let saved = try Data(contentsOf: file)
+        let n = Int(saved.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian)
+        var header = try #require(try JSONSerialization.jsonObject(with: saved[8..<(8 + n)]) as? [String: Any])
+        for (name, value) in raw where value.dtype == .uint8 {
+            var entry = try #require(header[name] as? [String: Any])
+            entry["dtype"] = "F8_E4M3"
+            header[name] = entry
+        }
+        var json = try JSONSerialization.data(withJSONObject: header)
+        while !json.count.isMultiple(of: 8) { json.append(32) }
+        var bytes = withUnsafeBytes(of: UInt64(json.count).littleEndian) { Data($0) }
+        bytes.append(json)
+        bytes.append(saved.dropFirst(8 + n))
+        try bytes.write(to: file)
+    }
+
+    @Test
+    func diskPLELoadsMixedCheckpoint() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try fixture(in: directory)
+        try write(checkpoint(source), in: directory)
+        let budget = ByteCount(1 << 30)
+        await #expect(throws: BasaltError.self) {
+            try await HYV4FlashMixedLoader.loadIfPresent(from: directory, budget: budget, kvBytes: budget, tokenizerLoader: ByteTokenizerLoader())
+        }
+        try Qwen4MoeWave12Fixtures.writeMinimalTokenizer(to: directory)
+        try Data("{{ messages[0]['content'] }}".utf8).write(to: directory.appending(component: "chat_template.jinja"))
+        var config = EngineConfiguration(wiresWorkingSet: false)
+        config.pleOnDisk = true
+        let engine = MLXInferenceEngine(config)
+        let container = try await engine.loadContainer(from: directory)
+        let prompt = try await container.prepare(input: UserInput(chat: [.user("ab")]))
+        #expect(prompt.text.tokens.reshaped(-1).asArray(Int32.self) == [3])
+        try await container.perform { (context: ModelContext) throws -> Void in
+            let model = try #require(context.model as? HYV4FlashModel)
+            #expect(NGramRowStore.attachedTable(model) == "engram_layer.multi_head_embedding")
+            let modules = model.leafModules().flattened()
+            #expect(modules.count(where: { $0.1 is QuantizedSwitchLinear }) == 9)
+            #expect(modules.count(where: { $0.1 is QuantizedLinear }) == 4)
+            let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+            for key in ["model.layers.1.self_attn.q_b_proj.weight", "dfly.dfly_layers.0.mlp.down_proj.weight", "dfly.lm_head.weight"] {
+                let value = try #require(weights[key])
+                #expect(value.dtype == .bfloat16)
+                #expect(MLX.all(value .== Float(0.00390625)).item(Bool.self))
+            }
+            let cache = model.newCache(parameters: nil)
+            for ids: [Int32] in [[1, 13, 61], [5]] {
+                let logits = model(MLXArray(ids)[.newAxis], cache: cache)
+                #expect(MLX.all(MLX.isFinite(logits)).item(Bool.self))
+            }
+        }
+    }
+
+    @Test func accountsForDecodedWeights() throws {
+        let weights = [
+            "projection.weight": MLXArray.zeros([16], dtype: .uint8),
+            "projection.weight_scale": MLXArray.ones([1], dtype: .bfloat16),
+            "gate_up_proj_scale": MLXArray.ones([4], dtype: .bfloat16),
+            "dfly.logit_correction.out_proj.weight_scale": MLXArray.ones([1], dtype: .bfloat16),
+            "lm_head.weight": MLXArray.ones([8], dtype: .float32),
+        ]
+        let required = ModelFitAnalyzer.defaultNGramRowCacheBytes + ByteCount(32 + 2 + 16 + 4 + 32)
+        try HYV4FlashMixedLoader.checkBudget(weights, budget: required)
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.checkBudget(weights, budget: required - ByteCount(1)) }
+    }
+
+    @Test(arguments: [
+        "missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype",
+        "budget", "extraLayer", "u8", "duplicate", "channel", "truncatedMap", "unequalChannels", "stackedConflict",
+    ])
+    func invalidMixedWeightsFailClosed(_ fault: String) throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try fixture(in: directory)
+        var raw = try checkpoint(model)
+        let scale = "model.layers.1.self_attn.q_b_proj.weight_scale"
+        switch fault {
+        case "missing": raw[scale] = nil
+        case "wrongShape": raw[scale] = MLXArray.ones([3, 3], dtype: .bfloat16)
+        case "nonfinite": raw[scale] = raw[scale].map { $0 * Float.nan }.map { $0.asType(.bfloat16) }
+        case "orphan": raw["model.layers.0.mlp.gate_proj.weight_scale"] = MLXArray.ones([1], dtype: .bfloat16)
+        case "denseConflict": raw["model.layers.1.mlp.experts_gate_proj.weight"] = MLXArray(Float(1))
+        case "missingShape": raw["model.dfly_layers.logit_correction.gate_proj.weight_shape"] = nil
+        case "missingWeight": raw["model.norm.weight"] = nil
+        case "map": raw["model.layers.1.engram_layer.lookup_table"] = nil
+        case "dtype": raw["model.norm.weight"] = MLXArray.ones([128], dtype: .int32)
+        case "extraLayer": raw["model.layers.10.mlp.gate_proj.weight"] = MLXArray(Float(1))
+        case "duplicate": raw["language_model.model.norm.weight"] = raw["model.norm.weight"]
+        case "channel": raw["model.layers.1.engram_layer.unified_per_hc_scales.2"] = nil
+        case "truncatedMap": raw["model.layers.1.engram_layer.lookup_table"] = MLXArray((0..<255).map(Int32.init))
+        case "unequalChannels": raw["model.layers.1.engram_layer.unified_per_hc_scales.1"] = MLXArray.ones([127])
+        case "stackedConflict": raw["model.layers.1.engram_layer.unified_per_hc_scales"] = MLXArray.ones([4, 128])
+        default: break
+        }
+        try write(raw, in: directory, omitFP8Tag: fault == "u8")
+        let budget = fault == "budget" ? ByteCount.zero : ByteCount(1 << 30)
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.loadWeights(from: directory, into: model, budget: budget) }
+        #expect(NGramRowStore.attachedTable(model) == nil)
+    }
+}

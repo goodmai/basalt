@@ -241,7 +241,8 @@ extension HYV4FlashINT4Loader {
         to model: HYV4FlashModel,
         spec: HYV4FlashINT4PackingSpec = HYV4FlashINT4PackingSpec(),
         mode: HYV4FlashINT4BindingMode = .quantizedPreferred,
-        denseDType: DType = .bfloat16
+        denseDType: DType = .bfloat16,
+        materialize: Bool = true
     ) throws(BasaltError) -> HYV4FlashINT4LoadReport {
         var canonical: [String: MLXArray] = [:]
         canonical.reserveCapacity(rawWeights.count)
@@ -263,7 +264,7 @@ extension HYV4FlashINT4Loader {
         }
         if !accum.updates.isEmpty {
             try FlintModel.applyLeafModuleUpdatesChecked(accum.updates, in: model)
-            eval(accum.updates.flatMap { $0.1.parameters().flattened().map(\.1) })
+            if materialize { eval(accum.updates.flatMap { $0.1.parameters().flattened().map(\.1) }) }
         }
         return HYV4FlashINT4LoadReport(
             quantizedSwitchModulesBound: accum.quantizedSwitch, denseSwitchModulesBound: accum.denseSwitch,

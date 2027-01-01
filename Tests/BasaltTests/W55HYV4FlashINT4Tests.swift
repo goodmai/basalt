@@ -14,7 +14,7 @@ struct W55INT4SpecCase: Sendable, CustomTestStringConvertible {
     var testDescription: String { label }
 }
 
-private enum W55HYV4FlashINT4TestSupport {
+enum W55HYV4FlashINT4TestSupport {
     static let parityCases: [W55INT4SpecCase] = [
         W55INT4SpecCase(label: "symmetric-offset8", spec: HYV4FlashINT4PackingSpec(groupSize: 32, symmetric: true), useZeroPoints: false),
         W55INT4SpecCase(label: "asymmetric-unsigned-zp", spec: HYV4FlashINT4PackingSpec(groupSize: 32, symmetric: false), useZeroPoints: true),
