@@ -431,14 +431,18 @@ enum HYV4FlashCheckpoint {
 
     static func sanitize(_ weights: [String: MLXArray], config: HYV4FlashConfiguration) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
+        var duplicates = Set<String>()
         out.reserveCapacity(weights.count)
         for (rawKey, value) in weights where !isIgnoredRawKey(rawKey) {
             let key = canonicalizeKey(rawKey)
-            if !shouldDropCanonical(key, config: config) { out[key] = value }
+            guard !shouldDropCanonical(key, config: config) else { continue }
+            if out.updateValue(value, forKey: key) != nil { duplicates.insert(key) }
         }
         stackEngramHCScales(&out, config: config)
         for idx in 0 ..< config.numHiddenLayers where config.isMoELayer(idx) {
-            out = HYV4FlashLatentMoE.splitStackedExpertWeights(out, prefix: "model.layers.\(idx).mlp")
+            let prefix = "model.layers.\(idx).mlp"
+            remapRouter(&out, prefix: prefix, duplicates: duplicates, raw: weights)
+            out = HYV4FlashLatentMoE.splitStackedExpertWeights(out, prefix: prefix)
         }
         if let visionConfig = config.visionConfig {
             let expectedPatchShape = [visionConfig.hiddenSize, visionConfig.patchSize, visionConfig.patchSize, 3]
@@ -446,6 +450,28 @@ enum HYV4FlashCheckpoint {
         }
         if config.enableLMHeadFP32 { preserveFP32LMHead(&out) }
         return out
+    }
+
+    private static func remapRouter(
+        _ weights: inout [String: MLXArray], prefix: String, duplicates: Set<String>, raw: [String: MLXArray]
+    ) {
+        let aliases = [("weight", "gate.weight"), ("e_score_correction_bias", "e_score_correction_bias")]
+        for (source, target) in aliases {
+            let from = "\(prefix).gate.\(source)"
+            let to = "\(prefix).router.\(target)"
+            if duplicates.contains(from) || duplicates.contains(to) {
+                for key in [from, to] where duplicates.contains(key) {
+                    weights[key] = raw[key]
+                    let wrapped = "language_model." + key
+                    let short = "language_model." + key.dropFirst("model.".count)
+                    weights[wrapped] = raw[wrapped]
+                    weights[short] = raw[short]
+                }
+                continue
+            }
+            guard weights[to] == nil, let value = weights.removeValue(forKey: from) else { continue }
+            weights[to] = value
+        }
     }
 
     private static func isIgnoredRawKey(_ key: String) -> Bool {
