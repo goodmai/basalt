@@ -2,12 +2,24 @@ import BasaltCore
 import MLX
 
 extension HYV4FlashMixedLoader {
+    static func validStorage(_ array: MLXArray, key: String, header: [String: Any]) -> Bool {
+        if key.hasSuffix("_packed") { return array.dtype == .int32 || array.dtype == .uint32 }
+        if key.hasSuffix("_proj_scale") || key.hasSuffix(".weight_scale") { return array.dtype == .bfloat16 }
+        if key.hasSuffix(".weight_shape") { return array.dtype == .int64 }
+        if key.hasSuffix(".lookup_table") { return array.dtype == .int32 }
+        let group = HYV4FlashConverterPolicyCore.classifyCompressedTensorsGroup(for: key)
+        if key == "dfly.lm_head.weight" || group == .linearFP8Block128 || group == .draftFP8BlockDFly {
+            return array.dtype == .uint8 && header["dtype"] as? String == "F8_E4M3"
+        }
+        return array.dtype == .bfloat16 || array.dtype == .float32
+    }
+
     static func checkBudget(_ weights: [String: MLXArray], budget: ByteCount) throws(BasaltError) {
         var required = ModelFitAnalyzer.defaultNGramRowCacheBytes
         for (key, value) in weights {
             let bytes = ByteCount(Int64(value.nbytes))
             required = CoResidentExpertBudget.saturatingAdd(required, bytes)
-            if value.dtype == .uint8 || key.hasSuffix("_proj_scale") || key.hasSuffix(".weight_scale") {
+            if value.dtype == .uint8 || key.hasSuffix("_proj_scale") || key.hasPrefix("dfly.logit_correction.") && key.hasSuffix(".weight_scale") {
                 required = CoResidentExpertBudget.saturatingAdd(required, bytes)
             }
         }
@@ -19,6 +31,9 @@ extension HYV4FlashMixedLoader {
     static func validateKeys(_ weights: [String: MLXArray], model: HYV4FlashModel) throws(BasaltError) {
         let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         let lookups = Set(model.model.layers.compactMap(\.engramLayer).map { "model.layers.\($0.layerZeroBasedIndex).engram_layer.lookup_table" })
+        for key in parameters.keys where weights[key] == nil {
+            throw .modelConfigurationInvalid(path: key, reason: "Missing Hy4.1 parameter")
+        }
         for key in lookups where weights[key]?.dtype != .int32 || weights[key]?.ndim != 1 {
             throw .modelConfigurationInvalid(path: key, reason: "Mixed Hy4.1 Engram requires an I32 token map")
         }

@@ -49,9 +49,16 @@ struct HYV4FlashMixedLoaderTests {
         return raw
     }
 
-    private func write(_ raw: [String: MLXArray], in directory: URL) throws {
+    private func write(_ raw: [String: MLXArray], in directory: URL, omitFP8Tag: Bool = false) throws {
         let file = directory.appending(component: "model.safetensors")
-        try MLX.save(arrays: raw, url: file)
+        let scales = directory.appending(component: "scales.safetensors")
+        let index = raw.mapValues { _ in file.lastPathComponent }.merging(
+            raw.filter { $0.key.hasSuffix("_scale") }.mapValues { _ in scales.lastPathComponent }
+        ) { _, new in new }
+        try JSONSerialization.data(withJSONObject: ["weight_map": index]).write(to: directory.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: raw.filter { $0.key.hasSuffix("_scale") }, url: scales)
+        try MLX.save(arrays: raw.filter { !$0.key.hasSuffix("_scale") }, url: file)
+        if omitFP8Tag { return }
         let saved = try Data(contentsOf: file)
         let n = Int(saved.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian)
         var header = try #require(try JSONSerialization.jsonObject(with: saved[8..<(8 + n)]) as? [String: Any])
@@ -77,6 +84,8 @@ struct HYV4FlashMixedLoaderTests {
         try write(checkpoint(source), in: directory)
         let result = try await HYV4FlashMixedLoader.loadIfPresent(from: directory, budget: ByteCount(1 << 30), tokenizerLoader: ByteTokenizerLoader())
         let container = try #require(result)
+        let prompt = try await container.prepare(input: UserInput(chat: [.user("OK")]))
+        #expect(prompt.text.tokens.reshaped(-1).asArray(Int32.self) == [79, 75, 255])
         try await container.perform { (context: ModelContext) throws -> Void in
             let model = try #require(context.model as? HYV4FlashModel)
             #expect(NGramRowStore.attachedTable(model) == "engram_layer.multi_head_embedding")
@@ -97,7 +106,20 @@ struct HYV4FlashMixedLoaderTests {
         }
     }
 
-    @Test(arguments: ["missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype", "budget", "extraLayer"])
+    @Test func accountsForDecodedWeights() throws {
+        let weights = [
+            "projection.weight": MLXArray.zeros([16], dtype: .uint8),
+            "projection.weight_scale": MLXArray.ones([1], dtype: .bfloat16),
+            "gate_up_proj_scale": MLXArray.ones([4], dtype: .bfloat16),
+            "dfly.logit_correction.out_proj.weight_scale": MLXArray.ones([1], dtype: .bfloat16),
+            "lm_head.weight": MLXArray.ones([8], dtype: .float32),
+        ]
+        let required = ModelFitAnalyzer.defaultNGramRowCacheBytes + ByteCount(32 + 2 + 16 + 4 + 32)
+        try HYV4FlashMixedLoader.checkBudget(weights, budget: required)
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.checkBudget(weights, budget: required - ByteCount(1)) }
+    }
+
+    @Test(arguments: ["missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype", "budget", "extraLayer", "u8", "duplicate"])
     func invalidMixedWeightsFailClosed(_ fault: String) throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -109,18 +131,19 @@ struct HYV4FlashMixedLoaderTests {
         case "missing": raw[scale] = nil
         case "wrongShape": raw[scale] = MLXArray.ones([3, 3], dtype: .bfloat16)
         case "nonfinite": raw[scale] = raw[scale].map { $0 * Float.nan }.map { $0.asType(.bfloat16) }
-        case "orphan": raw["model.layers.0.mlp.gate_proj.weight_scale"] = MLXArray(1)
-        case "denseConflict": raw["model.layers.1.mlp.experts_gate_proj.weight"] = MLXArray(1)
+        case "orphan": raw["model.layers.0.mlp.gate_proj.weight_scale"] = MLXArray.ones([1], dtype: .bfloat16)
+        case "denseConflict": raw["model.layers.1.mlp.experts_gate_proj.weight"] = MLXArray(Float(1))
         case "missingShape": raw["model.dfly_layers.logit_correction.gate_proj.weight_shape"] = nil
         case "missingWeight": raw["model.norm.weight"] = nil
         case "map": raw["model.layers.1.engram_layer.lookup_table"] = nil
         case "dtype": raw["model.norm.weight"] = MLXArray.ones([128], dtype: .int32)
-        case "extraLayer": raw["model.layers.10.self_attn.o_proj.weight"] = MLXArray(1)
+        case "extraLayer": raw["model.layers.10.mlp.gate_proj.weight"] = MLXArray(Float(1))
+        case "duplicate": raw["language_model.model.norm.weight"] = raw["model.norm.weight"]
         default: break
         }
-        try write(raw, in: directory)
+        try write(raw, in: directory, omitFP8Tag: fault == "u8")
         let budget = fault == "budget" ? ByteCount.zero : ByteCount(1 << 30)
-        #expect(throws: (any Error).self) { try HYV4FlashMixedLoader.loadWeights(from: directory, into: model, budget: budget) }
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.loadWeights(from: directory, into: model, budget: budget) }
         #expect(NGramRowStore.attachedTable(model) == nil)
     }
 }

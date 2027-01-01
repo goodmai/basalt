@@ -37,7 +37,9 @@ enum HYV4FlashMixedConfiguration {
         let allowed = ["format", "weights", "targets", "input_activations", "output_activations"] + nested
         let format = expected == int4 ? "pack-quantized" : "float-quantized"
         guard let group = groups[name]?.objectValue, Set(group.keys).isSubset(of: allowed),
-              group["format"] == .string(format), let weights = group["weights"]?.objectValue,
+              group["format"] == .string(format), group["output_activations"] ?? .null == .null,
+              group["input_activations"] ?? .null == .null || group["input_activations"]?.objectValue?["dynamic"] == .bool(true),
+              let weights = group["weights"]?.objectValue,
               weights.filter({ $0.key != "observer" }) == expected else {
             throw .modelConfigurationInvalid(path: name, reason: "Expected static symmetric Hy4.1 \(format) weights with 128-wide groups or blocks")
         }

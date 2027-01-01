@@ -182,7 +182,13 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    private func loadSpecializedNativeContainer(from directory: URL) async throws -> ModelContainer? {
+    private func loadSpecializedNativeContainer(from directory: URL, diskPLE: Bool, weightBudget: ByteCount) async throws -> ModelContainer? {
+        if diskPLE, let hy = try await HYV4FlashMixedLoader.loadIfPresent(
+            from: directory, budget: weightBudget, tokenizerLoader: DefaultTokenizerLoader()
+        ) {
+            logger.info("Hy4.1 mixed weights: resident INT4 experts, BF16-expanded FP8 projections, disk-backed Engram, text only")
+            return hy
+        }
         if let media = try await loadSpecializedMediaContainer(from: directory) {
             return media
         }
@@ -227,16 +233,9 @@ extension MLXInferenceEngine {
         from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount,
         coResidentBytes: ByteCount
     ) async throws -> ModelContainer? {
-        if configuration.pleOnDisk || autoPLEOnDisk,
-           let hy = try await HYV4FlashMixedLoader.loadIfPresent(
-               from: directory, budget: Self.fitBudget(workingSetBudget, reserving: kvBytes), tokenizerLoader: DefaultTokenizerLoader()
-           ) {
-            logger.info("Hy4.1 mixed weights: resident INT4 experts, BF16-expanded FP8 projections, disk-backed Engram, text only")
-            return hy
-        }
-        if let specialized = try await loadSpecializedNativeContainer(from: directory) {
-            return specialized
-        }
+        if let specialized = try await loadSpecializedNativeContainer(
+            from: directory, diskPLE: configuration.pleOnDisk || autoPLEOnDisk, weightBudget: Self.fitBudget(workingSetBudget, reserving: kvBytes)
+        ) { return specialized }
         if let macaq = try await loadMACaQContainer(
             from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes,
             coResidentBytes: coResidentBytes

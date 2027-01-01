@@ -95,7 +95,7 @@ enum HYV4FlashMixedLoader {
                 let key = HYV4FlashCheckpoint.canonicalizeKey(name)
                 guard let array = arrays[name], raw[key] == nil,
                       let entry = shard.entries[name] as? [String: Any],
-                      array.dtype != .uint8 || entry["dtype"] as? String == "F8_E4M3" else {
+                      validStorage(array, key: key, header: entry) else {
                     throw BasaltError.modelConfigurationInvalid(path: name, reason: "Missing, duplicate or unsupported Hy4.1 tensor")
                 }
                 raw[key] = array
