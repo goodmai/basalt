@@ -45,8 +45,10 @@ enum HYV4FlashMixedLoader {
         ) else { throw BasaltError.inferenceError("Expected disk-backed Hy4.1 Engram tables") }
         do {
             setup.attachEngramTables(to: model)
-            let weights = try prepare(shards: shards, manifest: manifest, model: model, budget: budget)
-            try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+            try model.update(
+                parameters: ModuleParameters.unflattened(prepare(shards: shards, manifest: manifest, model: model, budget: budget)),
+                verify: .all
+            )
             try model.prepare()
             for layer in model.model.layers {
                 try Task.checkCancellation()
@@ -101,7 +103,7 @@ enum HYV4FlashMixedLoader {
                 raw[key] = array
             }
         }
-        let reductions = try validateEngramScales(raw, config: config)
+        let reductions = try validateEngram(raw, config: config)
         let mapped = HYV4FlashCheckpoint.sanitize(raw, config: config)
         guard raw.count - mapped.count == reductions else {
             throw BasaltError.inferenceError("Unexpected dropped or colliding Hy4.1 checkpoint keys")

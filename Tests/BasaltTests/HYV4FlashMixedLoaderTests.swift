@@ -122,7 +122,7 @@ struct HYV4FlashMixedLoaderTests {
 
     @Test(arguments: [
         "missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype",
-        "budget", "extraLayer", "u8", "duplicate", "channel", "truncatedMap", "unequalChannels",
+        "budget", "extraLayer", "u8", "duplicate", "channel", "truncatedMap", "unequalChannels", "stackedConflict",
     ])
     func invalidMixedWeightsFailClosed(_ fault: String) throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
@@ -146,6 +146,7 @@ struct HYV4FlashMixedLoaderTests {
         case "channel": raw["model.layers.1.engram_layer.unified_per_hc_scales.2"] = nil
         case "truncatedMap": raw["model.layers.1.engram_layer.lookup_table"] = MLXArray((0..<255).map(Int32.init))
         case "unequalChannels": raw["model.layers.1.engram_layer.unified_per_hc_scales.1"] = MLXArray.ones([127])
+        case "stackedConflict": raw["model.layers.1.engram_layer.unified_per_hc_scales"] = MLXArray.ones([4, 128])
         default: break
         }
         try write(raw, in: directory, omitFP8Tag: fault == "u8")

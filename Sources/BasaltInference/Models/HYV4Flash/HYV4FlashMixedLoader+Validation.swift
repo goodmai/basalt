@@ -2,12 +2,22 @@ import BasaltCore
 import MLX
 
 extension HYV4FlashMixedLoader {
-    static func validateEngramScales(_ raw: [String: MLXArray], config: HYV4FlashConfiguration) throws(BasaltError) -> Int {
+    static func validateEngram(_ raw: [String: MLXArray], config: HYV4FlashConfiguration) throws(BasaltError) -> Int {
         let count = config.enableIHC ? config.hcMult : 1
         var reductions = 0
         for index in 0..<config.numHiddenLayers where config.hasEngram(atLayer: index) {
-            let base = "model.layers.\(index).engram_layer.unified_per_hc_scales"
-            guard raw[base] == nil else { continue }
+            let prefix = "model.layers.\(index).engram_layer."
+            let lookup = prefix + "lookup_table"
+            guard let size = config.engram?.lookupTableSize, raw[lookup]?.shape == [size] else {
+                throw .modelConfigurationInvalid(path: lookup, reason: "Expected a complete Hy4.1 Engram token map")
+            }
+            let base = prefix + "unified_per_hc_scales"
+            if raw[base] != nil {
+                guard !raw.keys.contains(where: { $0.hasPrefix(base + ".") }) else {
+                    throw .modelConfigurationInvalid(path: base, reason: "Conflicting stacked and split Engram scales")
+                }
+                continue
+            }
             for head in 0..<count where raw["\(base).\(head)"]?.shape != [config.hiddenSize] {
                 throw .modelConfigurationInvalid(path: base, reason: "Expected one hidden-size scale vector per Engram channel")
             }
@@ -48,12 +58,9 @@ extension HYV4FlashMixedLoader {
         for key in parameters.keys where weights[key] == nil {
             throw .modelConfigurationInvalid(path: key, reason: "Missing Hy4.1 parameter")
         }
-        for key in lookups where weights[key]?.dtype != .int32 || weights[key]?.shape != [model.config.engram?.lookupTableSize ?? 0] {
-            throw .modelConfigurationInvalid(path: key, reason: "Mixed Hy4.1 Engram requires an I32 token map")
-        }
         for (key, value) in weights where !lookups.contains(key) {
             guard let target = parameters[key], value.shape == target.shape,
-                  value.dtype == .uint32 && target.dtype == .uint32 || value.dtype == .float32 || value.dtype == .bfloat16 else {
+                  target.dtype == .uint32 ? value.dtype == .uint32 : (value.dtype == .float32 || value.dtype == .bfloat16) else {
                 throw .modelConfigurationInvalid(path: key, reason: "Unexpected mixed Hy4.1 parameter, shape or dtype: \(value.shape) \(value.dtype)")
             }
         }
