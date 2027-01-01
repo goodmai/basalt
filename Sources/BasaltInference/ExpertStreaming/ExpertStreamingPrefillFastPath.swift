@@ -94,6 +94,22 @@ private struct OverflowPartition {
     let missingPos: [Int]
     let missingExperts: [Int]
     let missingIdSet: Set<Int>
+
+    func preservesKernel(for input: StreamedForwardInput, layout: ExpertLayout, capacity: Int) -> Bool {
+        guard !cachedPos.isEmpty, !missingPos.isEmpty else { return false }
+        guard input.quantized, layout.macaq == nil, layout.ggmlType == nil, input.x.dim(1) == 1,
+              input.sortedIndices, usesSortedQMM(input.indices.size, experts: layout.numExperts) else {
+            return true
+        }
+        return usesSortedQMM(cachedPos.count, experts: capacity)
+            && usesSortedQMM(missingPos.count, experts: missingIdSet.count)
+    }
+
+    private func usesSortedQMM(_ assignments: Int, experts: Int) -> Bool {
+        assignments >= 16 && StreamedSwitchLinear.residentKernel(
+            sorted: true, assignments: assignments, experts: experts, quantized: true
+        )
+    }
 }
 
 extension ExpertStore {
@@ -281,7 +297,7 @@ private extension ExpertStore {
             return dispatchFullOverflowRead(batch: batch, projector: projector)
         }
         let split = partitionOverflow(module: input.module, routed: batch.routed)
-        guard !split.cachedPos.isEmpty && !split.missingPos.isEmpty else {
+        guard split.preservesKernel(for: input, layout: layouts[input.module], capacity: cap) else {
             return dispatchFullOverflowRead(batch: batch, projector: projector)
         }
         let spec = OverflowDispatchSpec(input: input, arrays: arrays, routed: batch.routed, ids: batch.ids)
