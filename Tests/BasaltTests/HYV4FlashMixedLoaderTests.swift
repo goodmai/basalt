@@ -14,6 +14,7 @@ struct HYV4FlashMixedLoaderTests {
         var text = try #require(fields["text_config"] as? [String: Any])
         text["routed_expert_hidden_size"] = 128
         text["moe_intermediate_size"] = 128
+        text["engram_lookup_table_size"] = 256
         fields["text_config"] = text
         fields["dfly_has_own_lm_head"] = true
         fields["dfly_logit_correction_rank"] = 128
@@ -52,9 +53,7 @@ struct HYV4FlashMixedLoaderTests {
     private func write(_ raw: [String: MLXArray], in directory: URL, omitFP8Tag: Bool = false) throws {
         let file = directory.appending(component: "model.safetensors")
         let scales = directory.appending(component: "scales.safetensors")
-        let index = raw.mapValues { _ in file.lastPathComponent }.merging(
-            raw.filter { $0.key.hasSuffix("_scale") }.mapValues { _ in scales.lastPathComponent }
-        ) { _, new in new }
+        let index = Dictionary(uniqueKeysWithValues: raw.keys.map { ($0, ($0.hasSuffix("_scale") ? scales : file).lastPathComponent) })
         try JSONSerialization.data(withJSONObject: ["weight_map": index]).write(to: directory.appending(component: "model.safetensors.index.json"))
         try MLX.save(arrays: raw.filter { $0.key.hasSuffix("_scale") }, url: scales)
         try MLX.save(arrays: raw.filter { !$0.key.hasSuffix("_scale") }, url: file)
@@ -119,7 +118,7 @@ struct HYV4FlashMixedLoaderTests {
         #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.checkBudget(weights, budget: required - ByteCount(1)) }
     }
 
-    @Test(arguments: ["missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype", "budget", "extraLayer", "u8", "duplicate"])
+    @Test(arguments: ["missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype", "budget", "extraLayer", "u8", "duplicate", "channel"])
     func invalidMixedWeightsFailClosed(_ fault: String) throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -139,6 +138,7 @@ struct HYV4FlashMixedLoaderTests {
         case "dtype": raw["model.norm.weight"] = MLXArray.ones([128], dtype: .int32)
         case "extraLayer": raw["model.layers.10.mlp.gate_proj.weight"] = MLXArray(Float(1))
         case "duplicate": raw["language_model.model.norm.weight"] = raw["model.norm.weight"]
+        case "channel": raw["model.layers.1.engram_layer.unified_per_hc_scales"] = nil
         default: break
         }
         try write(raw, in: directory, omitFP8Tag: fault == "u8")

@@ -101,9 +101,9 @@ enum HYV4FlashMixedLoader {
                 raw[key] = array
             }
         }
+        let reductions = try validateEngramScales(raw, config: config)
         let mapped = HYV4FlashCheckpoint.sanitize(raw, config: config)
-        let stacked = raw.keys.count(where: { $0.hasSuffix(".engram_layer.unified_per_hc_scales.0") })
-        guard raw.count - mapped.count == stacked * (config.hcMult - 1) else {
+        guard raw.count - mapped.count == reductions else {
             throw BasaltError.inferenceError("Unexpected dropped or colliding Hy4.1 checkpoint keys")
         }
         return mapped

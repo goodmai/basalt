@@ -2,6 +2,20 @@ import BasaltCore
 import MLX
 
 extension HYV4FlashMixedLoader {
+    static func validateEngramScales(_ raw: [String: MLXArray], config: HYV4FlashConfiguration) throws(BasaltError) -> Int {
+        let count = config.enableIHC ? config.hcMult : 1
+        var reductions = 0
+        for index in 0..<config.numHiddenLayers where config.hasEngram(atLayer: index) {
+            let base = "model.layers.\(index).engram_layer.unified_per_hc_scales"
+            guard raw[base] == nil else { continue }
+            for head in 0..<count where raw["\(base).\(head)"]?.shape != [config.hiddenSize] {
+                throw .modelConfigurationInvalid(path: base, reason: "Expected one hidden-size scale vector per Engram channel")
+            }
+            reductions += count - 1
+        }
+        return reductions
+    }
+
     static func validStorage(_ array: MLXArray, key: String, header: [String: Any]) -> Bool {
         if key.hasSuffix("_packed") { return array.dtype == .int32 || array.dtype == .uint32 }
         if key.hasSuffix("_proj_scale") || key.hasSuffix(".weight_scale") { return array.dtype == .bfloat16 }
@@ -34,7 +48,7 @@ extension HYV4FlashMixedLoader {
         for key in parameters.keys where weights[key] == nil {
             throw .modelConfigurationInvalid(path: key, reason: "Missing Hy4.1 parameter")
         }
-        for key in lookups where weights[key]?.dtype != .int32 || weights[key]?.ndim != 1 {
+        for key in lookups where weights[key]?.dtype != .int32 || weights[key]?.shape != [model.config.engram?.lookupTableSize ?? 0] {
             throw .modelConfigurationInvalid(path: key, reason: "Mixed Hy4.1 Engram requires an I32 token map")
         }
         for (key, value) in weights where !lookups.contains(key) {
