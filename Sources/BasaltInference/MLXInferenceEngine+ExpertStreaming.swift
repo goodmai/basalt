@@ -183,10 +183,12 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     private func loadSpecializedNativeContainer(from directory: URL, diskPLE: Bool, budget: ByteCount, kvBytes: ByteCount) async throws -> ModelContainer? {
-        if diskPLE, let hy = try await HYV4FlashMixedLoader.loadIfPresent(
-            from: directory, budget: budget, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
+        let streaming = configuration.disableExpertStreaming ? nil : configuration.expertStreaming
+        if diskPLE || streaming != nil, let hy = try await HYV4FlashMixedLoader.loadIfPresent(
+            from: directory, budget: budget, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader(), streaming: streaming
         ) {
-            logger.info("Hy4.1 mixed weights: resident INT4 experts, BF16-expanded FP8 projections, disk-backed Engram, text only")
+            let mode = streaming == nil ? "resident" : "streamed"
+            logger.info("Hy4.1 mixed weights: \(mode) INT4 experts, BF16-expanded FP8 projections, disk-backed Engram, text only")
             return hy
         }
         if let media = try await loadSpecializedMediaContainer(from: directory) {

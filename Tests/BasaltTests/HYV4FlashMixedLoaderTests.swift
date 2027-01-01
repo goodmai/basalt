@@ -88,13 +88,18 @@ struct HYV4FlashMixedLoaderTests {
             try await HYV4FlashMixedLoader.loadIfPresent(from: directory, budget: budget, kvBytes: budget, tokenizerLoader: ByteTokenizerLoader())
         }
         try Qwen4MoeWave12Fixtures.writeMinimalTokenizer(to: directory)
-        try Data("{{ messages[0]['content'] }}".utf8).write(to: directory.appending(component: "chat_template.jinja"))
+        let template = "{% if reasoning_effort is defined and reasoning_effort == 'no_think' %}a{% else %}{{ messages[0]['content'] }}{% endif %}"
+        try Data(template.utf8).write(to: directory.appending(component: "chat_template.jinja"))
         var config = EngineConfiguration(wiresWorkingSet: false)
         config.pleOnDisk = true
         let engine = MLXInferenceEngine(config)
         let container = try await engine.loadContainer(from: directory)
         let prompt = try await container.prepare(input: UserInput(chat: [.user("ab")]))
         #expect(prompt.text.tokens.reshaped(-1).asArray(Int32.self) == [3])
+        let disabled = try await container.prepare(input: UserInput(chat: [.user("ab")], additionalContext: ["enable_thinking": false]))
+        let direct = try await container.prepare(input: UserInput(chat: [.user("ab")], additionalContext: ["reasoning_effort": "no_think"]))
+        #expect(disabled.text.tokens.reshaped(-1).asArray(Int32.self) == direct.text.tokens.reshaped(-1).asArray(Int32.self))
+        #expect(disabled.text.tokens.reshaped(-1).asArray(Int32.self) != [3])
         try await container.perform { (context: ModelContext) throws -> Void in
             let model = try #require(context.model as? HYV4FlashModel)
             #expect(NGramRowStore.attachedTable(model) == "engram_layer.multi_head_embedding")
@@ -115,6 +120,91 @@ struct HYV4FlashMixedLoaderTests {
         }
     }
 
+}
+
+extension HYV4FlashMixedLoaderTests {
+    @Test func streamedMixedCheckpointMatchesResident() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try fixture(in: directory)
+        var raw = try checkpoint(source)
+        for (key, value) in raw where key.hasSuffix("_proj_packed") {
+            let words = (0..<value.size).map { UInt32($0 / 2048 + 1) * 0x1111_1111 }
+            raw[key] = MLXArray(words, value.shape).view(dtype: .int32)
+        }
+        try write(raw, in: directory)
+        try Qwen4MoeWave12Fixtures.writeMinimalTokenizer(to: directory)
+        var config = EngineConfiguration(wiresWorkingSet: false)
+        config.pleOnDisk = true
+        let resident = try await MLXInferenceEngine(config).loadContainer(from: directory)
+        let expected = try await resident.perform { context in
+            let model = try #require(context.model as? HYV4FlashModel)
+            return Self.logits(model)
+        }
+        for slots in [0, 2, 4] {
+            let bytes = ByteCount(Int64(slots * 9 * (128 * 64 + 128 * 2)))
+            config.expertStreaming = ExpertStreaming(cacheBytes: bytes, wireArena: false)
+            let fit = try #require(ModelFitAnalyzer.hyV4FlashStreamingFootprint(
+                in: directory, streaming: config.expertStreaming, kv: .zero, host: .current()
+            ))
+            #expect(fit.expertCache == bytes)
+            let streamed = try await MLXInferenceEngine(config).loadContainer(from: directory)
+            try await streamed.perform { (context: ModelContext) throws -> Void in
+                let model = try #require(context.model as? HYV4FlashModel)
+                let store = try #require(ExpertStreamingLoader.store(in: model))
+                #expect(store.layouts.count == 9)
+                #expect(store.groups.map(\.layer) == [1, 2, 3])
+                #expect(store.capacity == bytes)
+                #expect(store.stats.bytesRead == .zero)
+                #expect(store.expertBytes == ByteCount(4 * 9 * 8448))
+                #expect(NGramRowStore.attachedTable(model) == "engram_layer.multi_head_embedding")
+                let actual = Self.logits(model)
+                #expect(actual.elementsEqual(expected))
+                #expect(store.stats.bytesRead > .zero)
+                if slots == 4 { #expect(store.stats.hits > 0) }
+            }
+        }
+    }
+
+    @Test(arguments: ["invalidScale", "truncated", "denseConflict", "budget", "negativeCache", "ramTier"])
+    func refusesInvalidStream(_ fault: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try fixture(in: directory)
+        var raw = try checkpoint(model)
+        let key = "model.layers.1.mlp.experts.gate_up_proj_scale"
+        let scale = try #require(raw[key])
+        if fault == "invalidScale" { raw[key] = (scale * Float.nan).asType(.bfloat16) }
+        if fault == "denseConflict" { raw["model.layers.1.mlp.experts_gate_proj.weight"] = MLXArray(Float(1)) }
+        try write(raw, in: directory)
+        if fault == "truncated" {
+            let url = directory.appending(component: "scales.safetensors")
+            let data = try Data(contentsOf: url)
+            try data.dropLast().write(to: url)
+        }
+        var cache = ExpertStreaming(cacheBytes: ByteCount(fault == "negativeCache" ? -1 : 1 << 20), wireArena: false)
+        if fault == "ramTier" { cache.ramTierBytes = ByteCount(1 << 30) }
+        let budget = fault == "budget" ? ModelFitAnalyzer.defaultNGramRowCacheBytes + ByteCount(12 << 20) : ByteCount(1 << 30)
+        await #expect(throws: BasaltError.self) {
+            try await HYV4FlashMixedLoader.loadIfPresent(
+                from: directory, budget: budget, kvBytes: .zero, tokenizerLoader: ByteTokenizerLoader(), streaming: cache
+            )
+        }
+    }
+
+    private static func logits(_ model: HYV4FlashModel) -> [Float] {
+        let cache = model.newCache(parameters: nil)
+        let inputs: [[Int32]] = [Array(1...35), [5], [7]]
+        return inputs.flatMap { ids in
+            model(MLXArray(ids)[.newAxis], cache: cache).asType(.float32).asArray(Float.self)
+        }
+    }
+
+}
+
+extension HYV4FlashMixedLoaderTests {
     @Test func accountsForDecodedWeights() throws {
         let weights = [
             "projection.weight": MLXArray.zeros([16], dtype: .uint8),
