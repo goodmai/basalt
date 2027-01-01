@@ -31,12 +31,14 @@ package enum HYV4FlashMRoPE {
         let sinRaw = MLX.sin(angles)
         let (cosAligned, sinAligned) = alignTrig(cos: cosRaw, sin: sinRaw, targetNDim: x.ndim)
         let xf = x.asType(.float32)
-        let x1 = xf[.ellipsis, ..<halfDim]
-        let x2 = xf[.ellipsis, halfDim ..< ropeDim]
-        let rotated = concatenated(
+        let leading = Array(x.shape.dropLast())
+        let pairs = xf[.ellipsis, ..<ropeDim].reshaped(leading + [halfDim, 2])
+        let x1 = pairs[.ellipsis, 0]
+        let x2 = pairs[.ellipsis, 1]
+        let rotated = stacked(
             [x1 * cosAligned - x2 * sinAligned, x2 * cosAligned + x1 * sinAligned],
             axis: -1
-        )
+        ).reshaped(leading + [ropeDim])
         if ropeDim < x.dim(-1) {
             return concatenated([rotated, xf[.ellipsis, ropeDim...]], axis: -1).asType(x.dtype)
         }
@@ -276,12 +278,8 @@ extension HYV4FlashCompressedIndexer {
         let ropeDim = (min(ropeHeadDim, x.dim(-1)) / 2) * 2
         guard ropeDim >= 2 else { return x }
         let start = x.dim(-1) - ropeDim
-        let pairs = x[.ellipsis, start...]
-            .reshaped(x.dim(0), x.dim(1), x.dim(2), ropeDim / 2, 2)
-            .swappedAxes(-1, -2)
-            .reshaped(x.dim(0), x.dim(1), x.dim(2), ropeDim)
         let rotated = HYV4FlashMRoPE.apply(
-            pairs, positions: positions, mropeSection: mropeSection, theta: ropeTheta
+            x[.ellipsis, start...], positions: positions, mropeSection: mropeSection, theta: ropeTheta
         )
         if start == 0 { return rotated }
         return concatenated([x[.ellipsis, ..<start], rotated], axis: -1)
