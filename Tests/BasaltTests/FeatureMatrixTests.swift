@@ -50,10 +50,10 @@ struct FeatureMatrixTests {
             case .mtp where applies(to: family):
                 await engine.useMTPDrafter(in: container) { _ in try? GreedyDraftingMTPDrafter(MTPPromptCacheTests.head()) }
             case .kvZones: await engine.probeKVZones()
-            case .headSplit: try await FeatureMatrixTests.probeHeads(engine, storingScores: applies(to: family))
+            case .headSplit: try await FeatureMatrixTests.probeHeads(engine, container, storingScores: applies(to: family))
             case .headSplitZoned:
                 await engine.probeKVZones()
-                try await FeatureMatrixTests.probeHeads(engine, storingScores: applies(to: family))
+                try await FeatureMatrixTests.probeHeads(engine, container, storingScores: applies(to: family))
             case .quest: await engine.probeQuest()
             case .kvSharedRow: await engine.probeKEqVRow(config: try JSONSerialization.jsonObject(with: Data(family.config.utf8)) as? [String: Any])
             case .lookup, .mtp, .cacheBlend: break
@@ -97,16 +97,28 @@ struct FeatureMatrixTests {
         return (engine, replies)
     }
 
-    static func probeHeads(_ engine: MLXInferenceEngine, storingScores: Bool) async throws {
+    static func probeHeads(_ engine: MLXInferenceEngine, _ container: ModelContainer, storingScores: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "feature-matrix-\(UUID().uuidString)")
         let stored = KVHeadClassifier.storedSelection(for: directory, ratio: 0.5)
         defer { try? FileManager.default.removeItem(at: stored) }
+        var fixture: Data?
         if storingScores {
+            let heads = try await container.performEvaluating(nonSendable: ()) { context, _ in
+                try KVHeadClassifier.attentionHeads(model: context.model)
+            }
+            try #require(heads.contains { $0 > 1 })
+            let mask = KVHeadMask(retrieval: heads.map { _ in [0] })
+            let selection = KVHeadSelection(mask: mask, meanKL: 0, answersKept: true)
+            try #require(selection.fits(heads))
+            let data = try JSONEncoder().encode(selection)
             try FileManager.default.createDirectory(at: stored.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let selection = KVHeadSelection(mask: KVHeadMask(retrieval: Array(repeating: [0], count: 4)), meanKL: 0, answersKept: true)
-            try JSONEncoder().encode(selection).write(to: stored)
+            try data.write(to: stored, options: .atomic)
+            fixture = data
         }
         await engine.probeKVHeads(directory: directory)
+        if let fixture {
+            #expect(try Data(contentsOf: stored) == fixture)
+        }
     }
 
     @Test("A plain first turn, a cached first turn and a second turn reusing it decode the same greedy text with the feature on; the feature reports itself on exactly where it applies",
