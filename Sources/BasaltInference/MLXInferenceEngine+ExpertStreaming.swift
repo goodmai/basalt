@@ -182,9 +182,9 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    private func loadSpecializedNativeContainer(from directory: URL, diskPLE: Bool, weightBudget: ByteCount) async throws -> ModelContainer? {
+    private func loadSpecializedNativeContainer(from directory: URL, diskPLE: Bool, budget: ByteCount, kvBytes: ByteCount) async throws -> ModelContainer? {
         if diskPLE, let hy = try await HYV4FlashMixedLoader.loadIfPresent(
-            from: directory, budget: weightBudget, tokenizerLoader: DefaultTokenizerLoader()
+            from: directory, budget: budget, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
         ) {
             logger.info("Hy4.1 mixed weights: resident INT4 experts, BF16-expanded FP8 projections, disk-backed Engram, text only")
             return hy
@@ -234,7 +234,7 @@ extension MLXInferenceEngine {
         coResidentBytes: ByteCount
     ) async throws -> ModelContainer? {
         if let specialized = try await loadSpecializedNativeContainer(
-            from: directory, diskPLE: configuration.pleOnDisk || autoPLEOnDisk, weightBudget: Self.fitBudget(workingSetBudget, reserving: kvBytes)
+            from: directory, diskPLE: configuration.pleOnDisk || autoPLEOnDisk, budget: workingSetBudget, kvBytes: kvBytes
         ) { return specialized }
         if let macaq = try await loadMACaQContainer(
             from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes,

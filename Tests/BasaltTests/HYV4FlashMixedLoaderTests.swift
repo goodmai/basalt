@@ -83,10 +83,18 @@ struct HYV4FlashMixedLoaderTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = try fixture(in: directory)
         try write(checkpoint(source), in: directory)
-        let result = try await HYV4FlashMixedLoader.loadIfPresent(from: directory, budget: ByteCount(1 << 30), tokenizerLoader: ByteTokenizerLoader())
-        let container = try #require(result)
-        let prompt = try await container.prepare(input: UserInput(chat: [.user("OK")]))
-        #expect(prompt.text.tokens.reshaped(-1).asArray(Int32.self) == [79, 75, 255])
+        let budget = ByteCount(1 << 30)
+        await #expect(throws: BasaltError.self) {
+            try await HYV4FlashMixedLoader.loadIfPresent(from: directory, budget: budget, kvBytes: budget, tokenizerLoader: ByteTokenizerLoader())
+        }
+        try Qwen4MoeWave12Fixtures.writeMinimalTokenizer(to: directory)
+        try Data("{{ messages[0]['content'] }}".utf8).write(to: directory.appending(component: "chat_template.jinja"))
+        var config = EngineConfiguration(wiresWorkingSet: false)
+        config.pleOnDisk = true
+        let engine = MLXInferenceEngine(config)
+        let container = try await engine.loadContainer(from: directory)
+        let prompt = try await container.prepare(input: UserInput(chat: [.user("ab")]))
+        #expect(prompt.text.tokens.reshaped(-1).asArray(Int32.self) == [3])
         try await container.perform { (context: ModelContext) throws -> Void in
             let model = try #require(context.model as? HYV4FlashModel)
             #expect(NGramRowStore.attachedTable(model) == "engram_layer.multi_head_embedding")

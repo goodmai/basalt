@@ -7,7 +7,7 @@ import MLXNN
 
 enum HYV4FlashMixedLoader {
     static func loadIfPresent(
-        from directory: URL, budget: ByteCount, tokenizerLoader: any TokenizerLoader
+        from directory: URL, budget: ByteCount, kvBytes: ByteCount, tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         guard let source = try NativeCheckpointConfiguration(in: directory),
               try HYV4FlashMixedConfiguration.matches(source.fields) else { return nil }
@@ -17,7 +17,9 @@ enum HYV4FlashMixedLoader {
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         let config = Qwen35MoEUnfusedLoader.buildModelConfiguration(directory: directory, base: base, model: model)
         let processor = TextProcessor(tokenizer: tokenizer, generator: model.messageGenerator(tokenizer: tokenizer))
-        try loadWeights(from: directory, into: model, budget: budget)
+        let available = FileCacheAwareAvailability.liveCleanAvailableBytes(totalRAM: Int64(clamping: ProcessInfo.processInfo.physicalMemory))
+        let weightBudget = MLXInferenceEngine.fitBudget(min(budget, ByteCount(available)), reserving: kvBytes)
+        try loadWeights(from: directory, into: model, budget: weightBudget)
         return ModelContainer(context: ModelContext(configuration: config, model: model, processor: processor, tokenizer: tokenizer))
     }
 
