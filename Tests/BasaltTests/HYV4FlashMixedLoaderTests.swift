@@ -8,13 +8,14 @@ import Testing
 
 @Suite(.serialized)
 struct HYV4FlashMixedLoaderTests {
-    private func fixture(in directory: URL) throws -> HYV4FlashModel {
+    private func fixture(in directory: URL, queryRank: Int = 64) throws -> HYV4FlashModel {
         let data = Data(TinyModel.Family.hyV4FlashConfig.utf8)
         var fields = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         var text = try #require(fields["text_config"] as? [String: Any])
         text["routed_expert_hidden_size"] = 128
         text["moe_intermediate_size"] = 128
         text["engram_lookup_table_size"] = 256
+        text["q_lora_rank"] = queryRank
         fields["text_config"] = text
         fields["dfly_has_own_lm_head"] = true
         fields["dfly_logit_correction_rank"] = 128
@@ -161,5 +162,61 @@ struct HYV4FlashMixedLoaderTests {
         let budget = fault == "budget" ? ByteCount.zero : ByteCount(1 << 30)
         #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.loadWeights(from: directory, into: model, budget: budget) }
         #expect(NGramRowStore.attachedTable(model) == nil)
+    }
+}
+
+extension HYV4FlashMixedLoaderTests {
+    @Test func signedBlocksMatchDensePrefillAndDecode() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dense = try withRandomState(MLXRandom.RandomState(seed: 1878)) {
+            try fixture(in: directory, queryRank: 160)
+        }
+        let mixed = try fixture(in: directory, queryRank: 160)
+        var raw = try checkpoint(dense)
+        let key = "model.layers.1.self_attn.q_b_proj.weight"
+        let shape = try #require(raw[key]?.shape)
+        try #require(shape == [256, 160])
+        let codes: [UInt8] = [0x38, 0xB0, 0x3C, 0xC0, 0x00, 0x28]
+        let values: [Float] = [1, -0.5, 1.5, -2, 0, 0.25]
+        let scales: [Float] = [1, 3, 5, 7].map { Float($0) / 512 }
+        let indices = (0..<(shape[0] * shape[1])).map { ($0 / 160 + $0 % 160) % codes.count }
+        raw[key] = MLXArray(indices.map { codes[$0] }, shape)
+        raw[key + "_scale"] = MLXArray(scales, [2, 2]).asType(.bfloat16)
+        let expected = indices.enumerated().map { i, index in
+            values[index] * scales[(i / 160 / 128) * 2 + (i % 160) / 128]
+        }
+        try write(raw, in: directory)
+        try HYV4FlashMixedLoader.loadWeights(from: directory, into: mixed, budget: ByteCount(1 << 30))
+        let actual = try #require(mixed.parameters().flattened().first { $0.0 == key }?.1)
+        #expect(actual.dtype == .bfloat16)
+        #expect(actual.asType(.float32).asArray(Float.self).elementsEqual(expected))
+        try prepareDense(dense, raw: raw, key: key, reference: MLXArray(expected, shape).asType(.bfloat16))
+        dense.train(false)
+        mixed.train(false)
+        let caches = (dense.newCache(parameters: nil), mixed.newCache(parameters: nil))
+        for ids: [Int32] in [[1, 13, 61, 7], [5], [9]] {
+            let input = MLXArray(ids)[.newAxis]
+            let lhs = dense(input, cache: caches.0)
+            let rhs = mixed(input, cache: caches.1)
+            #expect(MLX.all(MLX.isFinite(lhs)).item(Bool.self) && MLX.all(MLX.isFinite(rhs)).item(Bool.self))
+            #expect(W55HYV4FlashINT4TestSupport.maxAbsDiff(lhs, rhs) <= 0.05)
+            #expect(W55HYV4FlashINT4TestSupport.relativeL2(lhs, rhs) <= 0.02)
+            #expect(W55HYV4FlashINT4TestSupport.greedyTokens(lhs) == W55HYV4FlashINT4TestSupport.greedyTokens(rhs))
+        }
+    }
+
+    private func prepareDense(_ model: HYV4FlashModel, raw: [String: MLXArray], key: String, reference: MLXArray) throws {
+        let packed = raw.filter { $0.key.contains(".mlp.experts.") || $0.key.contains(".logit_correction.") }
+        let report = try HYV4FlashINT4Loader.applyINT4Weights(packed, to: model, mode: .denseDecompressed, denseDType: .float32)
+        try #require(report.denseSwitchModulesBound == 9 && report.denseDFlyModulesBound == 4)
+        var projections = raw.filter { $0.key.hasSuffix(".engram_layer.lookup_table") }
+        for (name, tensor) in raw where tensor.dtype == .uint8 {
+            let path = HYV4FlashCheckpoint.canonicalizeKey(name)
+            projections[path] = name == key ? reference : MLXArray.full(tensor.shape, values: MLXArray(0.00390625), dtype: .bfloat16)
+        }
+        try model.update(parameters: ModuleParameters.unflattened(projections), verify: [.shapeMismatch, .noUnusedKeys])
+        try model.prepare()
     }
 }
