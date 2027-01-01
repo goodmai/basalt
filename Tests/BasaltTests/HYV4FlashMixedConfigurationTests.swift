@@ -38,4 +38,17 @@ struct HYV4FlashMixedConfigurationTests {
             #expect(throws: BasaltError.self) { try HYV4FlashMixedConfiguration.matches(config) }
         }
     }
+
+    @Test func rejectsStaticActivationsAndConflictingQuantization() throws {
+        var config = Self.fields()
+        var quant = try #require(config["quantization_config"] as? [String: Any])
+        var groups = try #require(quant["config_groups"] as? [String: [String: Any]])
+        groups["linear_fp8"]?["input_activations"] = ["dynamic": false]
+        quant["config_groups"] = groups
+        config["quantization_config"] = quant
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedConfiguration.matches(config) }
+        config = Self.fields()
+        config["quantization"] = ["bits": 4]
+        #expect(throws: BasaltError.self) { try HYV4FlashMixedConfiguration.matches(config) }
+    }
 }

@@ -40,7 +40,9 @@ struct HYV4FlashMixedLoaderTests {
                 .replacingOccurrences(of: ".mlp.router.gate.", with: ".mlp.gate.")
                 .replacingOccurrences(of: ".mlp.router.e_score_", with: ".mlp.gate.e_score_")
             let group = HYV4FlashConverterPolicyCore.classifyCompressedTensorsGroup(for: name)
-            if group == .linearFP8Block128 || group == .draftFP8BlockDFly {
+            if name.hasSuffix(".engram_layer.unified_per_hc_scales") {
+                for head in 0..<source.config.hcMult { raw["\(name).\(head)"] = value[head] }
+            } else if group == .linearFP8Block128 || group == .draftFP8BlockDFly {
                 raw[name] = MLXArray.full(value.shape, values: MLXArray(0x38), dtype: .uint8)
                 raw[name + "_scale"] = MLXArray.full(value.shape.map { ($0 + 127) / 128 }, values: MLXArray(0.00390625), dtype: .bfloat16)
             } else {
@@ -118,7 +120,10 @@ struct HYV4FlashMixedLoaderTests {
         #expect(throws: BasaltError.self) { try HYV4FlashMixedLoader.checkBudget(weights, budget: required - ByteCount(1)) }
     }
 
-    @Test(arguments: ["missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype", "budget", "extraLayer", "u8", "duplicate", "channel"])
+    @Test(arguments: [
+        "missing", "wrongShape", "nonfinite", "orphan", "denseConflict", "missingShape", "missingWeight", "map", "dtype",
+        "budget", "extraLayer", "u8", "duplicate", "channel", "truncatedMap", "unequalChannels",
+    ])
     func invalidMixedWeightsFailClosed(_ fault: String) throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -138,7 +143,9 @@ struct HYV4FlashMixedLoaderTests {
         case "dtype": raw["model.norm.weight"] = MLXArray.ones([128], dtype: .int32)
         case "extraLayer": raw["model.layers.10.mlp.gate_proj.weight"] = MLXArray(Float(1))
         case "duplicate": raw["language_model.model.norm.weight"] = raw["model.norm.weight"]
-        case "channel": raw["model.layers.1.engram_layer.unified_per_hc_scales"] = nil
+        case "channel": raw["model.layers.1.engram_layer.unified_per_hc_scales.2"] = nil
+        case "truncatedMap": raw["model.layers.1.engram_layer.lookup_table"] = MLXArray((0..<255).map(Int32.init))
+        case "unequalChannels": raw["model.layers.1.engram_layer.unified_per_hc_scales.1"] = MLXArray.ones([127])
         default: break
         }
         try write(raw, in: directory, omitFP8Tag: fault == "u8")
