@@ -86,10 +86,16 @@ extension Inkling2Checkpoint {
         for extra in detection.additionalWeights {
             _ = try parseFV51Container(filename: extra.filename, in: rootURL, path: path)
         }
-        let geometry = try validateNeutrinoConfig(in: rootURL, path: path)
+        let (geometry, vocabSize) = try validateNeutrinoConfig(in: rootURL, path: path, container: primaryContainer)
         var draftHeader: NeutrinoEagle3Header?
         if let draft = detection.draftHead {
-            draftHeader = try validateDraftContainer(draft, in: rootURL, geometry: geometry, path: path)
+            let header = try validateDraftContainer(draft, in: rootURL, geometry: geometry, path: path)
+            if primaryContainer.embeddedConfiguration != nil {
+                guard header.vocabSize == vocabSize, header.attention.targetLayerIds == geometry.fourTapVisitIds else {
+                    throw .modelConfigurationInvalid(path: path, reason: "Neutrino-2 draft vocabulary or core exit taps mismatch")
+                }
+            }
+            draftHeader = header
         }
         do throws(NeutrinoDetectionError) {
             _ = try NeutrinoModelDetectionCore.estimateRAMBudget(
@@ -127,7 +133,9 @@ extension Inkling2Checkpoint {
         }
     }
 
-    private static func validateNeutrinoConfig(in rootURL: URL, path: String) throws(BasaltError) -> Inkling2NeutrinoGeometry {
+    private static func validateNeutrinoConfig(
+        in rootURL: URL, path: String, container: NeutrinoFV51Container
+    ) throws(BasaltError) -> (Inkling2NeutrinoGeometry, Int) {
         let configURL = rootURL.appendingPathComponent("config.json")
         guard PosixIO.lstat(path: configURL.path) != nil else {
             throw .modelConfigurationInvalid(path: path, reason: "Neutrino-2 checkpoint is missing config.json")
@@ -137,9 +145,7 @@ extension Inkling2Checkpoint {
         )
         let config: Inkling2Configuration
         do {
-            let decoder = JSONDecoder()
-            decoder.allowsJSON5 = true
-            config = try decoder.decode(Inkling2Configuration.self, from: data)
+            config = try Inkling2Configuration.neutrinoConfiguration(sidecar: data, container: container)
         } catch {
             throw .modelConfigurationInvalid(path: path, reason: "Neutrino-2 config.json is invalid: \(error.localizedDescription)")
         }
@@ -154,7 +160,7 @@ extension Inkling2Checkpoint {
         } catch {
             throw .modelConfigurationInvalid(path: path, reason: "Neutrino-2 Inkling-2 config invalid: \(error.description)")
         }
-        return geometry
+        return (geometry, config.unpaddedVocabSize)
     }
 
     private static func validateDraftContainer(

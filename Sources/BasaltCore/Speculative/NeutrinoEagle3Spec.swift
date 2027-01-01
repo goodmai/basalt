@@ -181,7 +181,7 @@ public struct NeutrinoEagle3Header: Sendable, Equatable {
     )
 }
 
-private struct NeutrinoEagle3WireMetadata: Codable {
+struct NeutrinoEagle3WireMetadata: Codable {
     var version: UInt32?
     var format, arch: String?
     var vocabSize, hiddenSize: Int
@@ -242,8 +242,7 @@ extension NeutrinoEagle3Header {
         }
         let jsonStart = data.index(data.startIndex, offsetBy: prefixByteCount)
         let jsonEnd = data.index(jsonStart, offsetBy: Int(headerLength))
-        let wire = try decodeWireMetadata(Data(data[jsonStart ..< jsonEnd]))
-        return try buildHeader(from: wire, payloadOffset: payloadStart).validated(fileSize: fileSize)
+        return try parseDirectory(Data(data[jsonStart ..< jsonEnd]), fileSize: fileSize)
     }
 
     public func encodeHeader() throws(NeutrinoEagle3Error) -> Data {
@@ -273,9 +272,12 @@ extension NeutrinoEagle3Header {
 }
 
 extension NeutrinoEagle3Header {
-    private static func decodeWireMetadata(_ data: Data) throws(NeutrinoEagle3Error) -> NeutrinoEagle3WireMetadata {
-        do { return try JSONDecoder().decode(NeutrinoEagle3WireMetadata.self, from: data) }
-        catch { throw .malformedMetadata(error.localizedDescription) }
+    static func parseDirectory(
+        _ data: Data, fileSize: UInt64?, publishedOnly: Bool = false
+    ) throws(NeutrinoEagle3Error) -> Self {
+        let wire = try NeutrinoEagle3WireMetadata.read(data, fileSize: fileSize, publishedOnly: publishedOnly)
+        let offset = UInt64(prefixByteCount) + UInt64(data.count)
+        return try buildHeader(from: wire, payloadOffset: offset).validated(fileSize: fileSize)
     }
 
     private static func encodeWireMetadata(_ wire: NeutrinoEagle3WireMetadata) throws(NeutrinoEagle3Error) -> Data {

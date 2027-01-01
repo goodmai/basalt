@@ -385,11 +385,18 @@ extension ModelInspector {
 }
 
 extension ModelInspector {
+    static func defaultNeutrino2AverageBPW(for header: Neutrino2ContainerHeader) -> Double {
+        let nativeNF4 = header.kind == .feag3M01 && header.version == 2
+            && header.headerEndOffset >= header.headerLength
+            && header.headerEndOffset - header.headerLength == NeutrinoFV51Constants.prefixBytes
+        return nativeNF4 ? 4 : NeutrinoModelDetectionCore.defaultEffectiveBPW
+    }
+
     static func validateNeutrino2Header(
         _ header: Neutrino2ContainerHeader,
         averageBPW: Double? = nil
     ) -> BitWidth {
-        let bpw = averageBPW ?? NeutrinoModelDetectionCore.defaultEffectiveBPW
+        let bpw = averageBPW ?? defaultNeutrino2AverageBPW(for: header)
         guard bpw.isFinite, NeutrinoFV51Constants.validAverageBPWRange.contains(bpw),
               header.kind.supportedVersions.contains(header.version),
               header.headerEndOffset <= header.fileSize,
