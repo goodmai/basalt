@@ -8,7 +8,7 @@ import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-private enum GGUFGlimmerTestHelpers {
+enum GGUFGlimmerTestHelpers {
     static let targetTypes: [GGMLType] = [.q8_0, .q4K, .q6K, .q4_0, .iq4XS]
 
     static func makeIQ4XSEdgeBlock(subscales: [Int], nibbleBase: Int, scale: Float16 = 0.015625) -> [UInt8] {
@@ -375,7 +375,7 @@ extension GGUFGlimmerTestHelpers {
         let rowBytes = (cols / type.block.elements) * type.block.bytes
         var packed = MLXArray(encoded, [rows, rowBytes])
         if let heads = interleaveHeads {
-            packed = GGUFGlimmerRowPermutation.forwardInterleavedQKRows(packed, heads: heads, headDim: 16)
+            packed = GGUFGlimmerRowPermutation.forwardInterleavedQKRows(packed, heads: heads, headDim: rows / heads)
         }
         eval(packed)
         return GGUFImportTests.Tensor(name: ggufName, type: type, dims: [cols, rows], bytes: packed.asArray(UInt8.self))
@@ -402,8 +402,8 @@ extension GGUFGlimmerTestHelpers {
             ("post_ffw_norm.weight", "post_feedforward_layernorm.weight"),
         ]
         let projSpecs: [(String, String, GGMLType, Int?)] = [
-            ("self_attn.q_proj.weight", "attn_q.weight", .q8_0, 4),
-            ("self_attn.k_proj.weight", "attn_k.weight", .q8_0, 2),
+            ("self_attn.q_proj.weight", "attn_q.weight", .q8_0, reference.configuration.attentionHeads),
+            ("self_attn.k_proj.weight", "attn_k.weight", .q8_0, reference.configuration.kvHeads),
             ("self_attn.v_proj.weight", "attn_v.weight", .q8_0, nil),
             ("self_attn.o_proj.weight", "attn_output.weight", .q8_0, nil),
             ("self_attn.gate_proj.weight", "attn_gate.weight", .q8_0, nil),
@@ -411,7 +411,8 @@ extension GGUFGlimmerTestHelpers {
             ("mlp.up_proj.weight", "ffn_up.weight", .q4K, nil),
             ("mlp.down_proj.weight", "ffn_down.weight", .q4K, nil),
         ]
-        for layer in 0 ..< 2 {
+        let dim = reference.configuration.headDimensions
+        for layer in 0 ..< reference.configuration.hiddenLayers {
             for (gguf, suffix) in normPairs {
                 let key = "model.layers.\(layer).\(suffix)"
                 let w = try #require(refMap[key]).asType(.float32)
@@ -421,8 +422,8 @@ extension GGUFGlimmerTestHelpers {
             for (suffix, gguf, type, heads) in projSpecs {
                 tensors.append(try encode2DWeight(refMap: refMap, key: "model.layers.\(layer).\(suffix)", ggufName: "blk.\(layer).\(gguf)", type: type, interleaveHeads: heads, denseRef: &denseRef))
             }
-            tensors.append(GGUFImportTests.Tensor(name: "blk.\(layer).attn_q_norm.weight", type: .f32, dims: [16], bytes: GGUFImportTests.floats([Float](repeating: qNormVal, count: 16))))
-            tensors.append(GGUFImportTests.Tensor(name: "blk.\(layer).attn_k_norm.weight", type: .f32, dims: [16], bytes: GGUFImportTests.floats([Float](repeating: kNormVal, count: 16))))
+            tensors.append(GGUFImportTests.Tensor(name: "blk.\(layer).attn_q_norm.weight", type: .f32, dims: [dim], bytes: GGUFImportTests.floats([Float](repeating: qNormVal, count: dim))))
+            tensors.append(GGUFImportTests.Tensor(name: "blk.\(layer).attn_k_norm.weight", type: .f32, dims: [dim], bytes: GGUFImportTests.floats([Float](repeating: kNormVal, count: dim))))
         }
         return (tensors, denseRef)
     }

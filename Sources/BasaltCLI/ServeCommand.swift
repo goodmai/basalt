@@ -211,8 +211,7 @@ struct ServeCommand: AsyncParsableCommand {
         let network = try resolveAccess()
         defer { network.removeGeneratedKey() }
         let requestedPath = try await resolveModelPath(cachedSelection: selected)
-        let staged = try GGUFServeCheckpoint.stageIfNeeded(requestedPath)
-        stagedGGUF = staged != nil
+        let staged = try prepareGGUF(requestedPath)
         defer { staged?.remove() }
         let resolvedPath = staged?.directory.path ?? requestedPath
 
