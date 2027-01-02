@@ -212,7 +212,7 @@ extension PhasedVideoRunnerActor {
         await recordEvent(.loaded(.textConditioning))
         defer {
             await withTaskCancellationShield {
-                await self.teardownPhase1(plan: plan)
+                await self.teardownPhase1(plan: plan, expectedEpoch: expectedEpoch)
             }
         }
         try Task.checkCancellation()
@@ -261,12 +261,12 @@ extension PhasedVideoRunnerActor {
         return FourierTextEmbedder.embed(text, dimension: 256)
     }
 
-    private func teardownPhase1(plan: VideoExecutionPlan) async {
-        if plan.unloadTextEncoderAfterPhase1 {
+    private func teardownPhase1(plan: VideoExecutionPlan, expectedEpoch: Int) async {
+        if plan.unloadTextEncoderAfterPhase1 || epoch != expectedEpoch {
             residentTextEncoder = nil
             await recordEvent(.unloaded(.textConditioning))
         }
-        if plan.clearCacheBetweenPhases {
+        if plan.clearCacheBetweenPhases || epoch != expectedEpoch {
             Memory.clearCache()
             await recordEvent(.cacheCleared(after: .textConditioning))
         }
@@ -299,9 +299,11 @@ extension PhasedVideoRunnerActor {
         await recordEvent(.loaded(.denoising))
         defer {
             await withTaskCancellationShield {
-                await self.teardownPhase2(plan: plan)
+                await self.teardownPhase2(plan: plan, expectedEpoch: expectedEpoch)
             }
         }
+        try Task.checkCancellation()
+        try checkEpoch(expectedEpoch)
         let dit = try loadOrReuseDiT(keepResident: !plan.unloadDiTAfterPhase2)
         let shape = LatentGridShape(
             t: max(1, (request.frames + ditConfig.temporalScale - 1) / ditConfig.temporalScale),
@@ -389,12 +391,12 @@ extension PhasedVideoRunnerActor {
         return module
     }
 
-    private func teardownPhase2(plan: VideoExecutionPlan) async {
-        if plan.unloadDiTAfterPhase2 {
+    private func teardownPhase2(plan: VideoExecutionPlan, expectedEpoch: Int) async {
+        if plan.unloadDiTAfterPhase2 || epoch != expectedEpoch {
             residentDiT = nil
             await recordEvent(.unloaded(.denoising))
         }
-        if plan.clearCacheBetweenPhases {
+        if plan.clearCacheBetweenPhases || epoch != expectedEpoch {
             Memory.clearCache()
             await recordEvent(.cacheCleared(after: .denoising))
         }
@@ -412,7 +414,7 @@ extension PhasedVideoRunnerActor {
         await recordEvent(.loaded(.vaeAndAudioMuxing))
         defer {
             await withTaskCancellationShield {
-                await self.teardownPhase3(plan: plan)
+                await self.teardownPhase3(plan: plan, expectedEpoch: expectedEpoch)
             }
         }
         try Task.checkCancellation()
@@ -479,12 +481,12 @@ extension PhasedVideoRunnerActor {
         return output
     }
 
-    private func teardownPhase3(plan: VideoExecutionPlan) async {
-        if plan.unloadDecodersAfterPhase3 {
+    private func teardownPhase3(plan: VideoExecutionPlan, expectedEpoch: Int) async {
+        if plan.unloadDecodersAfterPhase3 || epoch != expectedEpoch {
             residentVAE = nil
             await recordEvent(.unloaded(.vaeAndAudioMuxing))
         }
-        if plan.clearCacheBetweenPhases {
+        if plan.clearCacheBetweenPhases || epoch != expectedEpoch {
             Memory.clearCache()
             await recordEvent(.cacheCleared(after: .vaeAndAudioMuxing))
         }

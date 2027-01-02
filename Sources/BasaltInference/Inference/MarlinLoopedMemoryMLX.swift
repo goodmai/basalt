@@ -1,14 +1,43 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 public enum MarlinManifoldProjection {
     private static let rmsChunkRows = 8192
 
+    package static func isRealInferenceFloat(_ dtype: DType) -> Bool {
+        dtype == .float16 || dtype == .bfloat16 || dtype == .float32
+    }
+
+    package static func gatherEmbeddingRows(_ embedding: Embedding, flatIndices: MLXArray) -> MLXArray {
+        let idx = flatIndices.asType(.int32)
+        let kind = ObjectIdentifier(type(of: embedding))
+        if let qEmb = embedding as? QuantizedEmbedding,
+           kind == ObjectIdentifier(QuantizedEmbedding.self) || kind == ObjectIdentifier(SmallMQuantizedEmbedding.self) {
+            let gsRows: MLXArray? = qEmb.globalScale.map { gs in
+                UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: qEmb.weight.dim(0)) ? gs.take(idx, axis: 0) : gs
+            }
+            let spec = BaseConfiguration.Quantization(groupSize: qEmb.groupSize, bits: qEmb.bits, mode: qEmb.mode)
+            return UniversalSourceReader.dequantizeWithGlobalScale(
+                qEmb.weight.take(idx, axis: 0), scales: qEmb.scales.take(idx, axis: 0),
+                biases: qEmb.biases.map { $0.take(idx, axis: 0) }, globalScale: gsRows,
+                quantization: spec, dtype: .float32
+            )
+        }
+        return kind == ObjectIdentifier(Embedding.self)
+            ? embedding.weight.take(idx, axis: 0).asType(.float32)
+            : embedding(idx).asType(.float32)
+    }
+
     public static func referenceEmbeddingRMS(_ embeddings: MLXArray, eps: Float = 1e-12) -> MLXArray {
+        guard eps.isFinite, eps > 0, embeddings.ndim >= 2,
+              isRealInferenceFloat(embeddings.dtype),
+              embeddings.dim(0) > 0, embeddings.dim(-1) > 0 else {
+            return MLXArray(Float.nan, dtype: .float32)
+        }
         let vocabSize = embeddings.dim(0)
-        guard vocabSize > 0 else { return MLXArray(eps.squareRoot()) }
         if vocabSize <= rmsChunkRows * 2 {
             let e32 = embeddings.asType(.float32)
             let rowMeanSq = e32.square().mean(axis: -1)
@@ -27,9 +56,14 @@ public enum MarlinManifoldProjection {
     }
 
     public static func referenceEmbeddingRMS(embedding: Embedding, eps: Float = 1e-12) -> MLXArray {
+        guard eps.isFinite, eps > 0 else { return MLXArray(Float.nan, dtype: .float32) }
+        do {
+            try validateEmbedding(embedding)
+        } catch {
+            return MLXArray(Float.nan, dtype: .float32)
+        }
         let (vocabSize, hiddenDim) = embedding.shape
-        guard vocabSize > 0 else { return MLXArray(eps.squareRoot()) }
-        if !(embedding is QuantizedEmbedding),
+        if ObjectIdentifier(type(of: embedding)) == ObjectIdentifier(Embedding.self),
            embedding.weight.ndim == 2,
            embedding.weight.dim(0) == vocabSize,
            embedding.weight.dim(1) == hiddenDim
@@ -40,8 +74,7 @@ public enum MarlinManifoldProjection {
         var start = 0
         while start < vocabSize {
             let end = min(start + rmsChunkRows, vocabSize)
-            let ids = MLX.arange(start, end, dtype: .int32)
-            let rows = embedding(ids).asType(.float32)
+            let rows = gatherEmbeddingRows(embedding, flatIndices: MLX.arange(start, end, dtype: .int32))
             let rowRMS = MLX.sqrt(MLX.maximum(rows.square().mean(axis: -1), MLXArray(eps)))
             total = total + rowRMS.sum()
             start = end
@@ -60,10 +93,15 @@ public enum MarlinManifoldProjection {
         guard hidden.ndim >= 1, outputWeight.ndim == 2, inputEmbeddings.ndim == 2 else {
             throw .invalidRequestStructure(details: "marlin softDecodeTopK expects hidden [..., D], outputWeight [V, D], inputEmbeddings [V, D]")
         }
-        guard outputWeight.dim(0) == inputEmbeddings.dim(0),
+        guard isRealInferenceFloat(hidden.dtype),
+              isRealInferenceFloat(outputWeight.dtype),
+              isRealInferenceFloat(inputEmbeddings.dtype),
+              outputWeight.dim(0) > 0, outputWeight.dim(1) > 0, inputEmbeddings.dim(1) > 0,
+              outputWeight.dim(0) <= Int(Int32.max),
+              outputWeight.dim(0) == inputEmbeddings.dim(0),
               hidden.dim(-1) == outputWeight.dim(1)
         else {
-            throw .invalidRequestStructure(details: "marlin softDecodeTopK dimension mismatch")
+            throw .invalidRequestStructure(details: "marlin softDecodeTopK dimension or dtype mismatch")
         }
         let logits = MLX.matmul(hidden.asType(.float32), outputWeight.asType(.float32).T)
         return try softDecodeTopK(
@@ -83,8 +121,18 @@ public enum MarlinManifoldProjection {
         referenceRMS: MLXArray? = nil
     ) throws(BasaltError) -> MLXArray {
         let valid = try options.validated()
-        guard logits.ndim >= 1, inputEmbeddings.ndim == 2, logits.dim(-1) == inputEmbeddings.dim(0) else {
-            throw .invalidRequestStructure(details: "marlin softDecodeTopK logits/embeddings shape mismatch")
+        let outDType = targetDType ?? inputEmbeddings.dtype
+        guard logits.ndim >= 1, inputEmbeddings.ndim == 2,
+              isRealInferenceFloat(logits.dtype),
+              isRealInferenceFloat(inputEmbeddings.dtype),
+              isRealInferenceFloat(outDType),
+              logits.dim(-1) == inputEmbeddings.dim(0),
+              logits.dim(-1) > 0, inputEmbeddings.dim(1) > 0, logits.dim(-1) <= Int(Int32.max) else {
+            throw .invalidRequestStructure(details: "marlin softDecodeTopK logits/embeddings shape or dtype mismatch")
+        }
+        let hiddenDim = inputEmbeddings.dim(1)
+        if logits.size == 0 {
+            return MLXArray.zeros(Array(logits.shape.dropLast()) + [hiddenDim], dtype: outDType)
         }
         let vocabSize = logits.dim(-1)
         let kEff = min(valid.topK, vocabSize)
@@ -98,10 +146,9 @@ public enum MarlinManifoldProjection {
             let topLogits = takeAlong(logits32, topIndices, axis: -1)
             let probs = softmax(topLogits / MLXArray(valid.temperature), axis: -1, precise: true)
             let gathered = inputEmbeddings[topIndices.reshaped(-1).asType(.int32)].asType(.float32)
-            let topEmb = gathered.reshaped(topIndices.shape + [inputEmbeddings.dim(1)])
+            let topEmb = gathered.reshaped(topIndices.shape + [hiddenDim])
             z32 = (probs.expandedDimensions(axis: -1) * topEmb).sum(axis: -2)
         }
-        let outDType = targetDType ?? inputEmbeddings.dtype
         guard valid.matchEmbeddingRMS else { return z32.asType(outDType) }
         let ref = referenceRMS ?? valid.referenceRMS.map { MLXArray($0) } ?? referenceEmbeddingRMS(inputEmbeddings, eps: valid.eps)
         return applyRMSMatch(z32, referenceRMS: ref, eps: valid.eps, targetDType: outDType)
@@ -115,22 +162,29 @@ public enum MarlinManifoldProjection {
         referenceRMS: MLXArray? = nil
     ) throws(BasaltError) -> MLXArray {
         let valid = try options.validated()
-        let (vocabSize, _) = embedding.shape
-        guard logits.ndim >= 1, logits.dim(-1) == vocabSize else {
-            throw .invalidRequestStructure(details: "marlin softDecodeTopK logits/embedding vocab mismatch")
+        try validateEmbedding(embedding)
+        let (vocabSize, hiddenDim) = embedding.shape
+        guard logits.ndim >= 1,
+              isRealInferenceFloat(logits.dtype), isRealInferenceFloat(targetDType),
+              logits.dim(-1) == vocabSize else {
+            throw .invalidRequestStructure(details: "marlin softDecodeTopK logits/embedding vocab or dtype mismatch")
+        }
+        if logits.size == 0 {
+            return MLXArray.zeros(Array(logits.shape.dropLast()) + [hiddenDim], dtype: targetDType)
         }
         let kEff = min(valid.topK, vocabSize)
         let logits32 = logits.asType(.float32)
         let z32: MLXArray
         if kEff >= vocabSize {
             let probs = softmax(logits32 / MLXArray(valid.temperature), axis: -1, precise: true)
-            let embMatrix = embedding(MLX.arange(vocabSize, dtype: .int32)).asType(.float32)
+            let embMatrix = gatherEmbeddingRows(embedding, flatIndices: MLX.arange(vocabSize, dtype: .int32))
             z32 = MLX.matmul(probs, embMatrix)
         } else {
             let topIndices = argPartition(-logits32, kth: kEff - 1, axis: -1)[.ellipsis, ..<kEff]
             let topLogits = takeAlong(logits32, topIndices, axis: -1)
             let probs = softmax(topLogits / MLXArray(valid.temperature), axis: -1, precise: true)
-            let topEmb = embedding(topIndices.asType(.int32)).asType(.float32)
+            let topEmb = gatherEmbeddingRows(embedding, flatIndices: topIndices.reshaped(-1))
+                .reshaped(topIndices.shape + [hiddenDim])
             z32 = (probs.expandedDimensions(axis: -1) * topEmb).sum(axis: -2)
         }
         guard valid.matchEmbeddingRMS else { return z32.asType(targetDType) }
@@ -147,6 +201,83 @@ public enum MarlinManifoldProjection {
         let zMeanSq = z32.square().mean(axis: -1, keepDims: true)
         let zRMS = MLX.sqrt(MLX.maximum(zMeanSq, MLXArray(eps)))
         return (z32 * (referenceRMS.asType(.float32) / zRMS)).asType(targetDType)
+    }
+}
+
+extension MarlinManifoldProjection {
+    package static func validateEmbedding(_ embedding: Embedding) throws(BasaltError) {
+        guard embedding.weight.ndim == 2 else {
+            throw .invalidRequestStructure(details: "marlin embedding weight must be 2D, got ndim=\(embedding.weight.ndim)")
+        }
+        if let qEmb = embedding as? QuantizedEmbedding {
+            guard qEmb.bits > 0, qEmb.scales.ndim == 2, qEmb.scales.dim(0) == qEmb.weight.dim(0) else {
+                throw .invalidRequestStructure(details: "marlin quantized embedding scales rank or row count invalid")
+            }
+        }
+        let (vocabSize, hiddenDim) = embedding.shape
+        guard vocabSize > 0, hiddenDim > 0, vocabSize <= Int(Int32.max) else {
+            throw .invalidRequestStructure(details: "marlin embedding shape must be positive and within Int32.max")
+        }
+        if let qEmb = embedding as? QuantizedEmbedding {
+            if let gs = qEmb.globalScale {
+                guard isRealInferenceFloat(gs.dtype),
+                      gs.size == 1 || UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: vocabSize)
+                else {
+                    throw .invalidRequestStructure(
+                        details: "marlin embedding globalScale shape \(gs.shape) or dtype \(gs.dtype) invalid for vocab \(vocabSize)"
+                    )
+                }
+            }
+            return
+        }
+        if ObjectIdentifier(type(of: embedding)) == ObjectIdentifier(Embedding.self) {
+            guard isRealInferenceFloat(embedding.weight.dtype) else {
+                throw .invalidRequestStructure(
+                    details: "marlin plain embedding weight has unsupported dtype \(embedding.weight.dtype)"
+                )
+            }
+        }
+    }
+
+    package static func validateLinear(_ linear: Linear) throws(BasaltError) {
+        guard linear.weight.ndim == 2 else {
+            throw .invalidRequestStructure(details: "marlin linear weight must be 2D, got ndim=\(linear.weight.ndim)")
+        }
+        if let ql = linear as? QuantizedLinear {
+            guard ql.bits > 0, ql.scales.ndim == 2, ql.scales.dim(0) == ql.weight.dim(0) else {
+                throw .invalidRequestStructure(details: "marlin quantized lmHead scales rank or row count invalid")
+            }
+        }
+        let (vocabSize, hiddenDim) = linear.shape
+        guard vocabSize > 0, hiddenDim > 0, vocabSize <= Int(Int32.max) else {
+            throw .invalidRequestStructure(details: "marlin linear shape must be positive and within Int32.max")
+        }
+        if let bias = linear.bias {
+            guard isRealInferenceFloat(bias.dtype), bias.ndim == 1, bias.dim(0) == vocabSize else {
+                throw .invalidRequestStructure(
+                    details: "marlin linear bias shape \(bias.shape) or dtype \(bias.dtype) invalid for vocab \(vocabSize)"
+                )
+            }
+        }
+        if let ql = linear as? QuantizedLinear {
+            if let gs = ql.globalScale {
+                guard isRealInferenceFloat(gs.dtype),
+                      gs.size == 1 || UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: vocabSize)
+                else {
+                    throw .invalidRequestStructure(
+                        details: "marlin lmHead globalScale shape \(gs.shape) or dtype \(gs.dtype) invalid for vocab \(vocabSize)"
+                    )
+                }
+            }
+            return
+        }
+        if ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self) {
+            guard isRealInferenceFloat(linear.weight.dtype) else {
+                throw .invalidRequestStructure(
+                    details: "marlin plain linear weight has unsupported dtype \(linear.weight.dtype)"
+                )
+            }
+        }
     }
 }
 
@@ -250,7 +381,8 @@ public enum MarlinVirtualPrefixMemory {
 
     private static func leftPaddedOffset(mask: MLXArray, bosCount: Int, limit: Int) -> MLXArray {
         let bos = min(bosCount, limit)
-        let padding = (mask.asType(.int32).cumsum(axis: -1) .== Int32(0)).asType(.int32)
+        let active = (mask.asType(.float32) .> Float(0)).asType(.int32)
+        let padding = (active.cumsum(axis: -1) .== Int32(0)).asType(.int32)
         let padLen = padding.sum(axis: -1).reshaped(mask.dim(0), 1)
         return MLX.minimum(padLen, Int32(limit - bos)) + Int32(bos)
     }

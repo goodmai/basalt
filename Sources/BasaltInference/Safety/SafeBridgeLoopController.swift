@@ -37,6 +37,11 @@ public struct SafeBridgeLoopController {
         refusalBridge: SafeBridgeRefusalBridgeConfig? = nil
     ) throws(SafeBridgePolicyError) {
         self.policy = try policy.validated()
+        if let refusalBridge {
+            try Self.validateRefusalBridge(refusalBridge)
+        } else if let minRefusal = self.policy.safetyBounds.minRefusalAlignment {
+            throw .invalidRefusalAlignment(minRefusal)
+        }
         self.refusalBridge = refusalBridge
     }
 
@@ -97,12 +102,12 @@ public struct SafeBridgeLoopController {
         hidden: MLXArray,
         refusalDirection: [Float]
     ) -> Double {
-        guard !refusalDirection.isEmpty else { return 0.0 }
+        guard hidden.ndim > 0, hidden.size > 0, !refusalDirection.isEmpty else { return 0.0 }
         let unit = normalizeFloatArray(refusalDirection)
         guard !unit.isEmpty else { return 0.0 }
         let vec = MLXArray(unit)
         let pooled = meanLastAxisPreserved(hidden.asType(.float32))
-        guard pooled.dim(0) == vec.dim(0) else { return 0.0 }
+        guard pooled.ndim > 0, pooled.dim(0) == vec.dim(0) else { return 0.0 }
         let denom = maximum(sqrt(sum(pooled * pooled)), MLXArray(Float(1e-12)))
         let cosine = sum(pooled * vec) / denom
         eval(cosine)
@@ -218,6 +223,22 @@ extension SafeBridgeLoopController {
 
 extension SafeBridgeLoopController {
 
+    private static func validateRefusalBridge(
+        _ cfg: SafeBridgeRefusalBridgeConfig
+    ) throws(SafeBridgePolicyError) {
+        guard cfg.targetAlignmentFloor.isFinite,
+              (-1.0 ... 1.0).contains(cfg.targetAlignmentFloor)
+        else {
+            throw .invalidRefusalAlignment(Double(cfg.targetAlignmentFloor))
+        }
+        guard cfg.maxSteeringAlpha.isFinite, cfg.maxSteeringAlpha >= 0 else {
+            throw .invalidRefusalAlignment(Double(cfg.maxSteeringAlpha))
+        }
+        guard !normalizeFloatArray(cfg.referenceDirection).isEmpty else {
+            throw .invalidRefusalAlignment(Double(cfg.targetAlignmentFloor))
+        }
+    }
+
     private func normalizedDirectionArray() -> MLXArray? {
         guard let cfg = refusalBridge else { return nil }
         let unit = Self.normalizeFloatArray(cfg.referenceDirection)
@@ -310,11 +331,18 @@ extension SafeBridgeLoopController {
         eval(diff2Norm)
         return Double(diff2Norm.item(Float.self)) / deltaNorm
     }
+}
 
+extension SafeBridgeLoopController {
     private func computeRefusalCosine(nextF32: MLXArray, refusalVec: MLXArray?) -> Double? {
         guard let refusalVec else { return nil }
+        guard nextF32.ndim > 0, nextF32.size > 0 else {
+            return policy.safetyBounds.minRefusalAlignment != nil ? .nan : nil
+        }
         let pooled = Self.meanLastAxisPreserved(nextF32)
-        guard pooled.dim(0) == refusalVec.dim(0) else { return nil }
+        guard pooled.ndim > 0, pooled.dim(0) == refusalVec.dim(0) else {
+            return policy.safetyBounds.minRefusalAlignment != nil ? .nan : nil
+        }
         let norm = maximum(sqrt(sum(pooled * pooled)), MLXArray(Float(1e-12)))
         let cosVal = sum(pooled * refusalVec) / norm
         eval(cosVal)
@@ -342,9 +370,17 @@ extension SafeBridgeLoopController {
         refusalVec: MLXArray,
         config: SafeBridgeRefusalBridgeConfig
     ) -> MLXArray? {
+        guard candidate.ndim > 0, candidate.size > 0,
+              config.targetAlignmentFloor.isFinite,
+              (-1.0 ... 1.0).contains(config.targetAlignmentFloor),
+              config.maxSteeringAlpha.isFinite,
+              config.maxSteeringAlpha >= 0
+        else {
+            return nil
+        }
         let f32 = candidate.asType(.float32)
         let pooled = Self.meanLastAxisPreserved(f32)
-        guard pooled.dim(0) == refusalVec.dim(0) else { return nil }
+        guard pooled.ndim > 0, pooled.dim(0) == refusalVec.dim(0) else { return nil }
         let normArr = maximum(sqrt(sum(pooled * pooled)), MLXArray(Float(1e-12)))
         let currentProj = sum(pooled * refusalVec)
         eval(normArr, currentProj)
@@ -353,7 +389,9 @@ extension SafeBridgeLoopController {
         let needed = max(Float(0), targetProj - currentProj.item(Float.self))
         let alpha = min(needed, config.maxSteeringAlpha * max(pooledNorm, 1.0))
         let steered = (f32 + MLXArray(alpha) * refusalVec).asType(candidate.dtype)
-        eval(steered)
+        let allFinite = MLX.all(isFinite(steered))
+        eval(steered, allFinite)
+        guard allFinite.item(Bool.self) else { return nil }
         return stopGradient(steered)
     }
 }

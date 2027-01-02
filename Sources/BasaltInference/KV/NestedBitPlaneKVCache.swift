@@ -429,11 +429,18 @@ public final class NestedBitPlaneKVCache: KVCacheAttentionProtocol {
     public func copy() -> any KVCache {
         let copied = NestedBitPlaneKVCache(initialBits: initialBits)
         copied.maxResidentBits = maxResidentBits
-        copied.basePool = basePool; copied.scalePool = scalePool; copied.p2Pool = p2Pool; copied.p3Pool = p3Pool
-        copied.blockP2 = blockP2; copied.blockP3 = blockP3; copied.fallbackKeys = fallbackKeys; copied.fallbackValues = fallbackValues
-        copied.tokenCount = tokenCount; copied.capacityBlocks = capacityBlocks
-        copied.kvHeads = kvHeads; copied.headDim = headDim; copied.storedDType = storedDType
-        copied.nestedAttentionSteps = nestedAttentionSteps; copied.materializedForCaller = materializedForCaller
+        let blocks = blockCount
+        if blocks > 0, basePool != nil {
+            let sliceBlock: (MLXArray?) -> MLXArray? = { $0.map { stopGradient(contiguous($0[0 ..< blocks])) } }
+            copied.basePool = sliceBlock(basePool); copied.scalePool = sliceBlock(scalePool)
+            copied.p2Pool = sliceBlock(p2Pool); copied.p3Pool = sliceBlock(p3Pool)
+            copied.blockP2 = Array(blockP2.prefix(blocks)); copied.blockP3 = Array(blockP3.prefix(blocks))
+            copied.capacityBlocks = blocks
+        }
+        copied.fallbackKeys = fallbackKeys.map { stopGradient(contiguous($0)) }
+        copied.fallbackValues = fallbackValues.map { stopGradient(contiguous($0)) }
+        copied.tokenCount = tokenCount; copied.kvHeads = kvHeads; copied.headDim = headDim
+        copied.storedDType = storedDType; copied.nestedAttentionSteps = nestedAttentionSteps; copied.materializedForCaller = materializedForCaller
         return copied
     }
 

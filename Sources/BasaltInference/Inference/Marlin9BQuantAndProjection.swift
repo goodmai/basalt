@@ -77,6 +77,8 @@ public enum Marlin9BProjectionBridge {
         guard let (embedPath, embedMod) = embedMatch, let embedding = embedMod as? Embedding else {
             throw .modelConfigurationInvalid(path: "embed_tokens", reason: "marlin9b untied projection requires Embedding embed_tokens")
         }
+        try MarlinManifoldProjection.validateLinear(lmHead)
+        try MarlinManifoldProjection.validateEmbedding(embedding)
         guard lmHead.shape == embedding.shape else {
             throw .modelConfigurationInvalid(
                 path: lmHeadPath,
@@ -95,15 +97,13 @@ public enum Marlin9BProjectionBridge {
         guard chunkRows > 0 else {
             throw .invalidRequestStructure(details: "marlin9b chunkRows must be > 0, got \(chunkRows)")
         }
-        let (vocabSize, hiddenDim) = embedding.shape
-        guard vocabSize > 0, hiddenDim > 0 else {
-            throw .invalidRequestStructure(details: "marlin9b embedding shape must be positive")
-        }
+        try MarlinManifoldProjection.validateEmbedding(embedding)
+        let (vocabSize, _) = embedding.shape
         var total = MLXArray(Float(0), dtype: .float32)
         var start = 0
         while start < vocabSize {
             let end = min(start + chunkRows, vocabSize)
-            let rows32 = gatherEmbeddingRows(embedding, flatIndices: MLX.arange(start, end, dtype: .int32))
+            let rows32 = MarlinManifoldProjection.gatherEmbeddingRows(embedding, flatIndices: MLX.arange(start, end, dtype: .int32))
             total = total + MLX.sqrt(MLX.maximum(rows32.square().mean(axis: -1), MLXArray(eps, dtype: .float32))).sum()
             start = end
         }
@@ -125,16 +125,20 @@ public enum Marlin9BProjectionBridge {
         guard options.vocabChunkRows > 0 else {
             throw .invalidRequestStructure(details: "marlin9b vocabChunkRows must be > 0, got \(options.vocabChunkRows)")
         }
+        try MarlinManifoldProjection.validateLinear(lmHead)
+        try MarlinManifoldProjection.validateEmbedding(embedding)
         let (headVocab, headDim) = lmHead.shape
         let (embVocab, embDim) = embedding.shape
-        guard hidden.ndim >= 1, headVocab > 0, headDim > 0,
+        let outDType = options.targetDType ?? hidden.dtype
+        guard hidden.ndim >= 1,
+              MarlinManifoldProjection.isRealInferenceFloat(hidden.dtype),
+              MarlinManifoldProjection.isRealInferenceFloat(outDType),
               headVocab == embVocab, headDim == embDim, hidden.dim(-1) == headDim else {
             throw .invalidRequestStructure(
-                details: "marlin9b softDecodeTopK shape mismatch: hidden=\(hidden.shape), head=\(lmHead.shape), embed=\(embedding.shape)"
+                details: "marlin9b softDecodeTopK shape or dtype mismatch: hidden=\(hidden.shape), head=\(lmHead.shape), embed=\(embedding.shape)"
             )
         }
         let leadingShape = Array(hidden.shape.dropLast())
-        let outDType = options.targetDType ?? hidden.dtype
         let rows = hidden.size / headDim
         guard rows > 0 else { return MLXArray.zeros(leadingShape + [headDim], dtype: outDType) }
         let kEff = min(valid.topK, headVocab)
@@ -143,7 +147,8 @@ public enum Marlin9BProjectionBridge {
             kEff: kEff, vocabSize: headVocab, chunkRows: options.vocabChunkRows
         )
         let probs = softmax(top.logits / MLXArray(valid.temperature, dtype: .float32), axis: -1, precise: true)
-        let topEmb = gatherEmbeddingRows(embedding, flatIndices: top.indices.reshaped(-1)).reshaped(rows, kEff, headDim)
+        let topEmb = MarlinManifoldProjection.gatherEmbeddingRows(embedding, flatIndices: top.indices.reshaped(-1))
+            .reshaped(rows, kEff, headDim)
         let z32 = (probs.expandedDimensions(axis: -1) * topEmb).sum(axis: -2)
         let final2D: MLXArray
         if valid.matchEmbeddingRMS {
@@ -210,9 +215,8 @@ extension Marlin9BProjectionBridge {
                 transpose: true, groupSize: ql.groupSize, bits: ql.bits, mode: .affine
             ).asType(.float32)
         } else {
-            let xIn = isSupportedQuantizedDType(hidden2D.dtype) ? hidden2D : hidden2D.asType(.float32)
             chunk = MLX.quantizedMM(
-                xIn, wSlice, scales: sSlice, biases: nil,
+                hidden2D.asType(.float32), wSlice, scales: sSlice, biases: nil,
                 transpose: true, groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode
             ).asType(.float32)
         }
@@ -221,16 +225,12 @@ extension Marlin9BProjectionBridge {
         return chunk + bias[range].asType(.float32)
     }
 
-    private static func isSupportedQuantizedDType(_ dtype: DType) -> Bool {
-        dtype == .float16 || dtype == .bfloat16 || dtype == .float32
-    }
-
     private static func applyQuantizedGlobalScale(
         _ chunk: MLXArray, ql: QuantizedLinear, range: Range<Int>, vocabSize: Int
     ) -> MLXArray {
         guard let gs = ql.globalScale else { return chunk }
         let count = range.upperBound - range.lowerBound
-        let perRow = gs.ndim >= 1 && gs.dim(0) == vocabSize && (gs.size > 1 || vocabSize == 1)
+        let perRow = UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: vocabSize)
         let rawFactor = (perRow ? gs[range] : gs).asType(.float32)
         let factor = ql.mode == .nvfp4 ? (rawFactor / Float(448 * 6)) : rawFactor
         return chunk * factor.reshaped(factor.size == 1 ? [1, 1] : [1, count])
@@ -256,26 +256,6 @@ extension Marlin9BProjectionBridge {
         guard mergedVals.dim(-1) > kEff else { return (mergedVals, mergedIdx) }
         let keep = argPartition(-mergedVals, kth: kEff - 1, axis: -1)[0..., ..<kEff]
         return (takeAlong(mergedVals, keep, axis: -1), takeAlong(mergedIdx, keep, axis: -1))
-    }
-
-    private static func gatherEmbeddingRows(_ embedding: Embedding, flatIndices: MLXArray) -> MLXArray {
-        let idx = flatIndices.asType(.int32)
-        let kind = ObjectIdentifier(type(of: embedding))
-        if let qEmb = embedding as? QuantizedEmbedding,
-           kind == ObjectIdentifier(QuantizedEmbedding.self) || kind == ObjectIdentifier(SmallMQuantizedEmbedding.self) {
-            let gsRows: MLXArray? = qEmb.globalScale.map { gs in
-                UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: qEmb.weight.dim(0)) ? gs.take(idx, axis: 0) : gs
-            }
-            let spec = BaseConfiguration.Quantization(groupSize: qEmb.groupSize, bits: qEmb.bits, mode: qEmb.mode)
-            return UniversalSourceReader.dequantizeWithGlobalScale(
-                qEmb.weight.take(idx, axis: 0), scales: qEmb.scales.take(idx, axis: 0),
-                biases: qEmb.biases.map { $0.take(idx, axis: 0) }, globalScale: gsRows,
-                quantization: spec, dtype: .float32
-            )
-        }
-        return kind == ObjectIdentifier(Embedding.self)
-            ? embedding.weight.take(idx, axis: 0).asType(.float32)
-            : embedding(idx).asType(.float32)
     }
 
     private static func applyRMSMatch(
@@ -318,9 +298,12 @@ extension Marlin9BProjectionBridge {
     private static func extractConfigAudit(
         from decoded: Qwen35TextConfiguration, json: [String: Any], fallbackJSON: [String: Any]
     ) -> Marlin9BConfigAudit {
-        let fields = Dictionary(uniqueKeysWithValues: Mirror(reflecting: decoded).children.compactMap { child -> (String, Any)? in
-            child.label.map { ($0, child.value) }
-        })
+        let fields = Dictionary(
+            Mirror(reflecting: decoded).children.compactMap { child -> (String, Any)? in
+                child.label.map { ($0, child.value) }
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let modelType = (fields["modelType"] as? String) ?? (json["model_type"] as? String) ?? ""
         let tied = (fields["tieWordEmbeddings"] as? Bool) ?? (json["tie_word_embeddings"] as? Bool) ?? true
         return Marlin9BConfigAudit(
@@ -530,11 +513,16 @@ extension MarlinMACaQConversionRecipe {
             }
             return existing.bits
         }
+        guard ObjectIdentifier(type(of: embedding)) == ObjectIdentifier(Embedding.self) else {
+            throw .modelConfigurationInvalid(path: path, reason: "unsupported embed_tokens wrapper \(type(of: embedding))")
+        }
         let cols = embedding.shape.1
         guard cols > 0, cols.isMultiple(of: valid.groupSize) else {
             throw .modelConfigurationInvalid(path: path, reason: "embed_tokens width \(cols) is not divisible by groupSize \(valid.groupSize)")
         }
-        updates.append((path, QuantizedEmbedding(embedding, groupSize: valid.groupSize, bits: valid.embeddingBits, mode: .affine)))
+        let quantized = QuantizedEmbedding(embedding, groupSize: valid.groupSize, bits: valid.embeddingBits, mode: .affine)
+        quantized.freeze()
+        updates.append((path, quantized))
         return valid.embeddingBits
     }
 
@@ -547,11 +535,16 @@ extension MarlinMACaQConversionRecipe {
             }
             return existing.bits
         }
+        guard ObjectIdentifier(type(of: head)) == ObjectIdentifier(Linear.self) else {
+            throw .modelConfigurationInvalid(path: path, reason: "unsupported untied lm_head wrapper \(type(of: head))")
+        }
         let cols = head.shape.1
         guard cols > 0, cols.isMultiple(of: groupSize) else {
             throw .modelConfigurationInvalid(path: path, reason: "untied lm_head width \(cols) is not divisible by groupSize \(groupSize)")
         }
-        updates.append((path, QuantizedLinear(head, groupSize: groupSize, bits: requiredBits, mode: .affine)))
+        let quantized = QuantizedLinear(head, groupSize: groupSize, bits: requiredBits, mode: .affine)
+        quantized.freeze()
+        updates.append((path, quantized))
         return requiredBits
     }
 }

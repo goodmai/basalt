@@ -36,7 +36,10 @@ package enum TTSWaveformMetrics {
         guard !samples.isEmpty, sourceRate > 0, targetRate > 0, sourceRate != targetRate else {
             return samples
         }
-        let outCount = max(1, Int((Double(samples.count) * Double(targetRate) / Double(sourceRate)).rounded()))
+        let projected = Double(samples.count) * Double(targetRate) / Double(sourceRate)
+        guard projected.isFinite, projected >= 0 else { return [] }
+        let clamped = min(projected, Double(AudioChunk.maxResampledSamples))
+        let outCount = max(1, Int(clamped.rounded()))
         if samples.count == 1 { return Array(repeating: samples[0], count: outCount) }
         let ratio = Double(samples.count - 1) / Double(max(1, outCount - 1))
         return (0 ..< outCount).map { idx in
@@ -58,6 +61,12 @@ package enum ReferenceAudioConditioner {
         maxSeconds: Double = 10.0
     ) throws(BasaltError) -> [Float] {
         try SpeechRequest.validateReferenceAudio(path)
+        guard AudioChunk.validSampleRateRange.contains(targetSampleRate) else {
+            throw .invalidRequestStructure(details: "speech: reference_audio target sample rate must be in \(AudioChunk.validSampleRateRange) Hz")
+        }
+        guard maxSeconds.isFinite, maxSeconds > 0, maxSeconds <= 120.0 else {
+            throw .invalidRequestStructure(details: "speech: reference_audio maxSeconds must be finite in (0, 120]")
+        }
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw .invalidRequestStructure(details: "speech: reference_audio file cannot be opened at '\(path)'")
@@ -80,7 +89,20 @@ package enum ReferenceAudioConditioner {
         guard !data.isEmpty, data.count <= maxReferenceBytes else {
             throw .invalidRequestStructure(details: "speech: reference_audio must be non-empty and at most 16 MB")
         }
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return try decodeAndResampleReference(
+            data: data,
+            ext: URL(fileURLWithPath: path).pathExtension.lowercased(),
+            targetSampleRate: targetSampleRate,
+            maxSeconds: maxSeconds
+        )
+    }
+
+    private static func decodeAndResampleReference(
+        data: Data,
+        ext: String,
+        targetSampleRate: Int,
+        maxSeconds: Double
+    ) throws(BasaltError) -> [Float] {
         let rawSamples: [Float]
         let rawRate: Int
         if ext == "wav" {
@@ -93,7 +115,19 @@ package enum ReferenceAudioConditioner {
             rawSamples = decodeByteEnvelope(data)
             rawRate = targetSampleRate
         }
-        let resampled = TTSWaveformMetrics.resampleLinear(rawSamples, from: rawRate, to: targetSampleRate)
+        guard AudioChunk.validSampleRateRange.contains(rawRate) else {
+            throw .invalidRequestStructure(details: "speech: reference_audio sample rate \(rawRate) outside valid range \(AudioChunk.validSampleRateRange) Hz")
+        }
+        let maxSourceSamples = max(1, Int((maxSeconds * Double(rawRate)).rounded(.up)) + 1)
+        let boundedRaw = rawSamples.count > maxSourceSamples ? Array(rawSamples.prefix(maxSourceSamples)) : rawSamples
+        guard let projected = AudioChunk.projectedSampleCount(
+            inputSamples: boundedRaw.count,
+            sourceRate: rawRate,
+            targetRate: targetSampleRate
+        ), projected <= AudioChunk.maxResampledSamples else {
+            throw .invalidRequestStructure(details: "speech: reference_audio projected sample count exceeds limit")
+        }
+        let resampled = TTSWaveformMetrics.resampleLinear(boundedRaw, from: rawRate, to: targetSampleRate)
         let maxSamples = max(1, Int((maxSeconds * Double(targetSampleRate)).rounded()))
         return Array(resampled.prefix(maxSamples))
     }
@@ -278,26 +312,22 @@ package enum ISTFTNetSynthesizer {
 
     package static func loadSafetensorsIfPresent(in directory: URL, into module: Module) throws(BasaltError) {
         let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "safetensors" }
+            .filter { $0.pathExtension == "safetensors" && TTSStrictWeightLoader.isRegularFile($0) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard !files.isEmpty else { return }
         let existing = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
         var matched: [(String, MLXArray)] = []
-        do {
-            for file in files {
-                let loaded = try MLX.loadArrays(url: file)
-                for (key, tensor) in loaded {
-                    if let target = existing[key], target.shape == tensor.shape {
-                        matched.append((key, tensor.asType(target.dtype)))
-                    }
+        for file in files {
+            let loaded = try TTSStrictWeightLoader.loadSafetensors(at: file, family: "istft")
+            for (key, tensor) in loaded {
+                if let target = existing[key], target.shape == tensor.shape {
+                    matched.append((key, tensor.asType(target.dtype)))
                 }
             }
-            if !matched.isEmpty {
-                module.update(parameters: ModuleParameters.unflattened(matched))
-            }
-            eval(module)
-        } catch {
-            throw .weightsCorrupted(path: directory.path, reason: error.localizedDescription)
         }
+        if !matched.isEmpty {
+            module.update(parameters: ModuleParameters.unflattened(matched))
+        }
+        eval(module)
     }
 }

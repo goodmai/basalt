@@ -230,13 +230,11 @@ enum PartitionedTopKSamplerMSL {
                     if (sel_lg[i] < thresh) { n_keep = max(1u, i); break; }
                 }
             }
-            float smx = sel_lg[0] * inv_t;
-            for (uint i = 1u; i < n_keep; ++i) {
-                if (sel_lg[i] > -INFINITY) { smx = max(smx, sel_lg[i] * inv_t); }
-            }
+            float rmx = -INFINITY;
+            for (uint i = 0u; i < n_keep; ++i) { if (sel_lg[i] > rmx) { rmx = sel_lg[i]; } }
             float sum = 0.0f;
             for (uint i = 0u; i < n_keep; ++i) {
-                if (sel_lg[i] > -INFINITY) { sum += metal::exp(sel_lg[i] * inv_t - smx); }
+                if (rmx > -INFINITY && sel_lg[i] > -INFINITY) { sum += metal::exp((sel_lg[i] - rmx) * inv_t); }
             }
             pick = sel_id[n_keep - 1u];
             if (sum > 0.0f) {
@@ -246,7 +244,7 @@ enum PartitionedTopKSamplerMSL {
                 float cum = 0.0f;
                 for (uint i = 0u; i < n_keep; ++i) {
                     if (sel_lg[i] > -INFINITY) {
-                        cum += metal::exp(sel_lg[i] * inv_t - smx) / sum;
+                        cum += metal::exp((sel_lg[i] - rmx) * inv_t) / sum;
                     }
                     if (u < cum) { pick = sel_id[i]; break; }
                 }

@@ -28,10 +28,17 @@ public struct RequestGuardMiddleware: RouterMiddleware {
 
     private static let privilegedLocalPrefixes: [String] = [
         "/admin", "/mcp", "/v1/mcp", "/api/v1/mcp",
-        "/v1/audio/duplex", "/api/v1/audio/duplex",
+        "/v1/audio/duplex", "/api/v1/audio/duplex", "/v1/audio/live",
         "/v1/xray", "/api/v1/xray",
         "/v1/graphql", "/api/v1/graphql",
-        "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
+        "/v1/models/load", "/v1/models/download", "/v1/models/publish",
+        "/v1/models/convert", "/api/v1/models/convert",
+        "/v1/models/compose", "/api/v1/models/compose",
+        "/v1/models/sleep", "/v1/models/wake",
+        "/v1/memory/cap", "/v1/vram", "/v1/memory/elastic",
+        "/v1/cale/cartridges", "/api/v1/cale/cartridges", "/v1/cartridges", "/api/v1/cartridges",
+        "/v1/compose", "/api/v1/compose", "/v1/containers", "/api/v1/containers",
+        "/v1/solver/chess", "/v1/world/simready/inspect",
         "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado", "/api/v1/adapters/cutstorm",
     ]
 
@@ -96,8 +103,9 @@ public struct RequestGuardMiddleware: RouterMiddleware {
         let values = request.headers[values: .origin]
         let isPrivileged = Self.isPrivilegedLocalPath(request.uri.path)
         if isPrivileged,
-           let fetchSite = request.headers[values: Self.secFetchSiteField].first?.lowercased(),
-           fetchSite == "cross-site" {
+           request.headers[values: Self.secFetchSiteField].contains(where: {
+               $0.trimmingCharacters(in: .whitespaces).lowercased() == "cross-site"
+           }) {
             return false
         }
         guard !values.isEmpty else { return true }
@@ -165,7 +173,7 @@ public struct RequestGuardMiddleware: RouterMiddleware {
 
     private static func validatePostMediaType(_ request: Request) -> Response? {
         guard request.method == .post else { return nil }
-        let path = request.uri.path
+        let path = APIKeyAuthenticator<BasicRequestContext>.normalizedPath(request.uri.path)
         if path == TranscriptionsController.path {
             return has(.multipartForm, request)
                 ? nil

@@ -244,8 +244,8 @@ package enum FusedMoEReLU2Kernel {
             projected = projected + bias.asType(.float32).take(safeIdx, axis: 0)
         }
         let rw = req.routerWeights.asType(.float32)
-        let finite = validMask .&& isFinite(projected.max(axis: -1)) .&& isFinite(rw)
-        let masked = which(finite.expandedDimensions(axis: -1), projected * rw.expandedDimensions(axis: -1), MLXArray(Float(0)))
+        let rowValid = (validMask .&& isFinite(rw)).expandedDimensions(axis: -1)
+        let masked = which(rowValid .&& isFinite(projected), projected * rw.expandedDimensions(axis: -1), MLXArray(Float(0)))
         return sum(masked, axis: -2).asType(origType)
     }
 }

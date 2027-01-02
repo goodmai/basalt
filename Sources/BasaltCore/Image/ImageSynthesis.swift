@@ -189,6 +189,32 @@ public struct ImageGenerationRequest: Sendable, Codable, Equatable {
         if let scale = config.upscaleFactor, ![1, 2, 4].contains(scale) {
             throw .invalidRequestStructure(details: "image: upscale_factor must be 1, 2 or 4")
         }
+        try validateConfigParameters()
+    }
+
+    private func validateConfigParameters() throws(BasaltError) {
+        guard config.guidanceScale.isFinite, config.guidanceScale >= 0 else {
+            throw .invalidRequestStructure(details: "image: guidance_scale must be finite and non-negative")
+        }
+        guard config.teacacheThreshold.isFinite, config.teacacheThreshold >= 0 else {
+            throw .invalidRequestStructure(details: "image: teacache_threshold must be finite and non-negative")
+        }
+        guard config.previewEverySteps >= 0 else {
+            throw .invalidRequestStructure(details: "image: preview_every_steps must be non-negative")
+        }
+        if let audioStrength = config.audioStrength {
+            guard audioStrength.isFinite, audioStrength >= 0 else {
+                throw .invalidRequestStructure(details: "image: audio_strength must be finite and non-negative")
+            }
+        }
+        guard config.bboxLayout.allSatisfy(Self.isValidBox) else {
+            throw .invalidRequestStructure(details: "image: bbox_layout coordinates must be finite with non-negative size")
+        }
+    }
+
+    private static func isValidBox(_ box: ImageBoundingBox) -> Bool {
+        box.x.isFinite && box.y.isFinite && box.width.isFinite && box.height.isFinite
+            && box.width >= 0 && box.height >= 0
     }
 
     public static func parseSize(_ size: String) throws(BasaltError) -> ImageDimensions {

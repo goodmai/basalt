@@ -18,9 +18,8 @@ private enum FusedPrefillD512MSL {
         #include <metal_simdgroup_matrix>
         #include <metal_math>
 
-        static inline float fused_d512_nan_max(float a, float b) {
-            return (isnan(a) || isnan(b)) ? NAN : max(a, b);
-        }
+        static inline bool fused_d512_is_nan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+        static inline float fused_d512_nan_max(float a, float b) { return (fused_d512_is_nan(a) || fused_d512_is_nan(b)) ? NAN : max(a, b); }
 
         static inline float fused_d512_apply_mask(
             float score,
@@ -158,7 +157,6 @@ private enum FusedPrefillD512MSL {
         constexpr int KV_VEC = (sizeof(T) == 2) ? 8 : 4;
         constexpr int KV_T_PER_ROW = D / KV_VEC;
         constexpr float kLog2E = 1.4426950408889634f;
-        constexpr bool USE_PRE_LOG2 = (!HAS_MASK || BOOL_MASK);
 
         const int B = shapes[0];
         const int H_q = shapes[1];
@@ -225,8 +223,7 @@ private enum FusedPrefillD512MSL {
         threadgroup T kv_smem[BK * LD_KV];
         threadgroup float2 s_xchg[WM * TK * WN * 32];
 
-        const float scale = scale_arr[0];
-        const float score_scale = USE_PRE_LOG2 ? (scale * kLog2E) : scale;
+        const float score_scale = scale_arr[0];
         float m_run = -INFINITY;
         float l_run = 0.0f;
 
@@ -327,12 +324,12 @@ private enum FusedPrefillD512MSLLoop {
             tile_max = fused_d512_nan_max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
             tile_max = fused_d512_nan_max(tile_max, simd_shuffle_xor(tile_max, ushort(8)));
             const float m_new = fused_d512_nan_max(m_run, tile_max);
-            const bool bad_row = isnan(m_new);
+            const bool bad_row = fused_d512_is_nan(m_new);
             const bool active_row = bad_row || (m_new != -INFINITY);
             const float alpha = bad_row
                 ? NAN
                 : ((m_run != -INFINITY && active_row)
-                    ? (USE_PRE_LOG2 ? fast::exp2(m_run - m_new) : fast::exp2((m_run - m_new) * kLog2E))
+                    ? fast::exp2((m_run - m_new) * kLog2E)
                     : 0.0f);
             float tile_sum = 0.0f;
             simdgroup_float8x8 p_mat[TK];
@@ -341,12 +338,12 @@ private enum FusedPrefillD512MSLLoop {
                 const float p0 = bad_row
                     ? NAN
                     : ((active_row && s_full[ik][0] != -INFINITY)
-                        ? (USE_PRE_LOG2 ? fast::exp2(s_full[ik][0] - m_new) : fast::exp2((s_full[ik][0] - m_new) * kLog2E))
+                        ? fast::exp2((s_full[ik][0] - m_new) * kLog2E)
                         : 0.0f);
                 const float p1 = bad_row
                     ? NAN
                     : ((active_row && s_full[ik][1] != -INFINITY)
-                        ? (USE_PRE_LOG2 ? fast::exp2(s_full[ik][1] - m_new) : fast::exp2((s_full[ik][1] - m_new) * kLog2E))
+                        ? fast::exp2((s_full[ik][1] - m_new) * kLog2E)
                         : 0.0f);
                 p_mat[ik].thread_elements()[0] = p0;
                 p_mat[ik].thread_elements()[1] = p1;

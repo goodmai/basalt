@@ -314,8 +314,8 @@ extension Marlin9BCheckpointSpec {
 }
 
 extension MarlinModelPreset {
-    public var usesUntiedLMHead: Bool { self == .marlin9B }
-    public var effectiveTieWordEmbeddings: Bool { !usesUntiedLMHead }
+    public var usesUntiedLMHead: Bool { !tieWordEmbeddings }
+    public var effectiveTieWordEmbeddings: Bool { tieWordEmbeddings }
     public var pinnedUpstreamRevision: String { self == .marlin9B ? Marlin9BCheckpointSpec.upstreamRevision : Self.upstreamRevision }
 }
 
@@ -490,6 +490,9 @@ public enum MarlinUntiedProjectionCPU: Sendable {
         logits: [Float], inputEmbeddings: MarlinAffineQuantizedMatrixCPU, options: MarlinSoftDecodeOptions, refRMS: Double?
     ) throws(BasaltError) -> [Float] {
         let (vocab, dim) = (logits.count, inputEmbeddings.cols)
+        guard logits.allSatisfy(\.isFinite) else {
+            throw .nonFiniteLogits
+        }
         let kEff = min(options.topK, vocab)
         let ranked = (0 ..< vocab).sorted { logits[$0] != logits[$1] ? logits[$0] > logits[$1] : $0 < $1 }
         let topIdx = Array(ranked.prefix(kEff))
@@ -504,11 +507,17 @@ public enum MarlinUntiedProjectionCPU: Sendable {
             weights.append(w)
             weightSum += w
         }
+        guard weightSum.isFinite, weightSum > 0 else {
+            throw .nonFiniteLogits
+        }
         var z = [Double](repeating: 0, count: dim)
         for (pos, idx) in topIdx.enumerated() {
             let prob = weights[pos] / weightSum
             let embRow = try inputEmbeddings.dequantizeRow(idx)
             for d in 0 ..< dim { z[d] += prob * Double(embRow[d]) }
+        }
+        guard z.allSatisfy(\.isFinite) else {
+            throw .nonFiniteLogits
         }
         if let refRMS {
             let meanSq = z.reduce(0.0) { $0 + $1 * $1 } / Double(dim)

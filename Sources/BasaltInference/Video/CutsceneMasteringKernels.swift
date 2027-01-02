@@ -199,11 +199,7 @@ private extension CutsceneMasteringKernels {
         guard height <= maxPixels / width else {
             throw .invalidRequestStructure(details: "tiledUpscale scaled frame exceeds MLX index capacity")
         }
-        guard MLX.all(MLX.isFinite(frame)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "tiledUpscale received non-finite frame values"
-            )
-        }
+        try validateRealFinite(frame, caller: "tiledUpscale")
     }
 
     static func validateUpscaledTile(
@@ -221,11 +217,7 @@ private extension CutsceneMasteringKernels {
                 details: "tiledUpscale tileTransform returned shape \(tile.shape), expected [\(expectedHeight), \(expectedWidth), \(channels)]"
             )
         }
-        guard MLX.all(MLX.isFinite(tile)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "tiledUpscale tileTransform produced non-finite values"
-            )
-        }
+        try validateRealFinite(tile, caller: "tiledUpscale tileTransform")
     }
 
     static func fitsAreaWeights(input: Int, output: Int) -> Bool {
@@ -260,11 +252,7 @@ private extension CutsceneMasteringKernels {
               fitsAreaWeights(input: width, output: targetWidth) else {
             throw .invalidRequestStructure(details: "areaDownsample input exceeds mastering dimensions")
         }
-        guard MLX.all(MLX.isFinite(frame)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "areaDownsample received non-finite frame values"
-            )
-        }
+        try validateRealFinite(frame, caller: "areaDownsample")
     }
 
     static func validateVideoFrames(
@@ -285,10 +273,21 @@ private extension CutsceneMasteringKernels {
                 details: "\(caller) requires non-empty [T, H, W, C], got [\(frameCount), \(height), \(width), \(channels)]"
             )
         }
-        guard MLX.all(MLX.isFinite(frames)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "\(caller) received non-finite frame values"
-            )
+        try validateRealFinite(frames, caller: caller)
+    }
+}
+
+extension CutsceneMasteringKernels {
+    package static func isRealFloat(_ dtype: DType) -> Bool {
+        dtype == .float16 || dtype == .bfloat16 || dtype == .float32
+    }
+
+    package static func validateRealFinite(_ tensor: MLXArray, caller: String) throws(BasaltError) {
+        guard isRealFloat(tensor.dtype) else {
+            throw .invalidRequestStructure(details: "\(caller) requires float16, bfloat16, or float32 frames, got \(tensor.dtype)")
+        }
+        guard MLX.all(MLX.isFinite(tensor)).item(Bool.self) else {
+            throw .invalidRequestStructure(details: "\(caller) received non-finite frame values")
         }
     }
 }

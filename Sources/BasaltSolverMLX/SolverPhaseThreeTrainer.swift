@@ -29,7 +29,7 @@ public final class DepthRegulatorModule: Module {
         let diff = bins - MLXArray(Float(5)) * p
         let logits = -(diff * diff) / MLXArray(Float(2) * sigmaD * sigmaD)
         let masked = MLX.where(allowedMask, logits, MLXArray(-Float.infinity, dtype: .float32))
-        let maxL = stopGradient(MLX.max(MLX.where(allowedMask, masked, MLXArray(-1e9, dtype: .float32)), axis: -1, keepDims: true))
+        let maxL = stopGradient(MLX.max(MLX.where(allowedMask, masked, MLXArray(-Float.greatestFiniteMagnitude, dtype: .float32)), axis: -1, keepDims: true))
         let sumExp = MLX.sum(MLX.where(allowedMask, MLX.exp(masked - maxL), MLXArray(Float(0))), axis: -1, keepDims: true)
         let logZ = maxL + MLX.log(MLX.maximum(sumExp, MLXArray(Float(1e-12))))
         return masked - logZ
@@ -75,8 +75,12 @@ public enum SolverPhaseThreeTrainer {
             let klLoss: MLXArray
             if let tProbs = batch.teacherProbs, betaKL > 0 {
                 let tp = MLX.where(batch.allowedMask, tProbs.asType(.float32), MLXArray(Float(0)))
-                let logTP = MLX.log(MLX.maximum(tp, MLXArray(Float(1e-8))))
-                let kl = MLX.sum(MLX.where(batch.allowedMask, tp * (logTP - safeLogP), MLXArray(Float(0))), axis: -1)
+                let tpPos = batch.allowedMask .&& (tp .> MLXArray(Float(0)))
+                let safeTP = MLX.where(tpPos, tp, MLXArray(Float(1)))
+                let safeQ = MLX.where(tpPos, safeLogP, MLXArray(Float(0)))
+                let nanProp = MLX.isNaN(tp) .|| MLX.isNaN(safeLogP)
+                let term = MLX.where(tpPos, tp * (MLX.log(safeTP) - safeQ), MLX.where(nanProp, MLXArray(Float.nan), MLXArray(Float(0))))
+                let kl = MLX.sum(MLX.where(batch.allowedMask, term, MLXArray(Float(0))), axis: -1)
                 klLoss = MLXArray(betaKL) * MLX.mean(kl)
             } else {
                 klLoss = MLXArray(Float(0))

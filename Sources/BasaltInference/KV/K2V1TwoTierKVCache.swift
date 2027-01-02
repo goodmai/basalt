@@ -120,19 +120,22 @@ public final class K2V1TwoTierKVCache: KVCacheAttentionProtocol {
 
     public func copy() -> any KVCache {
         let copied = K2V1TwoTierKVCache(config: config, tempDirectory: tempDirectory)
-        copied.k2Codes = k2Codes
-        copied.k2Scales = k2Scales
-        copied.v1Codes = v1Codes
-        copied.v1Scales = v1Scales
-        copied.q8KCodes = q8KCodes
-        copied.q8KScales = q8KScales
-        copied.q8VCodes = q8VCodes
-        copied.q8VScales = q8VScales
-        copied.fallbackKeys = fallbackKeys
-        copied.fallbackValues = fallbackValues
+        if tokenCount > 0, k2Codes != nil {
+            let n = tokenCount
+            copied.k2Codes = k2Codes.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.k2Scales = k2Scales.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n])) }
+            copied.v1Codes = v1Codes.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.v1Scales = v1Scales.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n])) }
+            copied.q8KCodes = q8KCodes.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.q8KScales = q8KScales.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.q8VCodes = q8VCodes.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.q8VScales = q8VScales.map { stopGradient(contiguous($0[0..., 0..., 0 ..< n, 0...])) }
+            copied.capacity = n
+        }
+        copied.fallbackKeys = fallbackKeys.map { stopGradient(contiguous($0)) }
+        copied.fallbackValues = fallbackValues.map { stopGradient(contiguous($0)) }
         copied.diskSlot = try? diskSlot?.clone()
         copied.tokenCount = tokenCount
-        copied.capacity = capacity
         copied.kvHeads = kvHeads
         copied.headDim = headDim
         copied.storedDType = storedDType

@@ -146,7 +146,8 @@ enum ReferenceKVProjector {
         refImages: [MLXArray],
         module: FluxKleinDiTModule
     ) -> CachedReferenceSnapshot {
-        let refLatents = refImages.map { module.vae.encode($0) }
+        let (hLat, wLat) = alignedLatentGrid(height: key.height, width: key.width, patchSize: key.patchSize)
+        let refLatents = encodeAlignedRefLatents(refImages, vae: module.vae, targetHeight: hLat, targetWidth: wLat)
         let refTokens = encodeRefPatchTokens(refLatents: refLatents, refPatchIn: module.refPatchIn, hiddenSize: module.config.hiddenSize)
         let (midRef, dualKV) = projectDualBlocks(
             refTokens: refTokens,
@@ -177,7 +178,8 @@ enum ReferenceKVProjector {
         refImages: [MLXArray],
         module: S3DiTModule
     ) -> CachedReferenceSnapshot {
-        let refLatents = refImages.map { module.vae.encode($0) }
+        let (hLat, wLat) = alignedLatentGrid(height: key.height, width: key.width, patchSize: key.patchSize)
+        let refLatents = encodeAlignedRefLatents(refImages, vae: module.vae, targetHeight: hLat, targetWidth: wLat)
         let refTokens = encodeRefPatchTokens(refLatents: refLatents, refPatchIn: module.refPatchIn, hiddenSize: module.config.hiddenSize)
         let singleKV = projectSingleBlocks(
             refTokens: refTokens,
@@ -195,6 +197,43 @@ enum ReferenceKVProjector {
             dualLayerKV: [],
             singleLayerKV: singleKV
         )
+    }
+
+    static func alignedLatentGrid(height: Int, width: Int, patchSize: Int) -> (height: Int, width: Int) {
+        let p = max(1, patchSize)
+        return (
+            max(p, ((height / 8 + p - 1) / p) * p),
+            max(p, ((width / 8 + p - 1) / p) * p)
+        )
+    }
+
+    static func encodeAlignedRefLatents(
+        _ refImages: [MLXArray],
+        vae: DiffusionAutoencoderKL,
+        targetHeight: Int,
+        targetWidth: Int
+    ) -> [MLXArray] {
+        refImages.map { alignLatent(vae.encode($0), targetHeight: targetHeight, targetWidth: targetWidth) }
+    }
+
+    static func alignLatent(_ latent: MLXArray, targetHeight: Int, targetWidth: Int) -> MLXArray {
+        let curH = latent.dim(1)
+        let curW = latent.dim(2)
+        if curH == targetHeight && curW == targetWidth { return latent }
+        var aligned = latent
+        if curH > targetHeight || curW > targetWidth {
+            aligned = aligned[0..., ..<min(curH, targetHeight), ..<min(curW, targetWidth), 0...]
+        }
+        let padH = max(0, targetHeight - aligned.dim(1))
+        let padW = max(0, targetWidth - aligned.dim(2))
+        if padH > 0 || padW > 0 {
+            aligned = MLX.padded(
+                aligned,
+                widths: [IntOrPair(0), IntOrPair((0, padH)), IntOrPair((0, padW)), IntOrPair(0)],
+                mode: .edge
+            )
+        }
+        return aligned
     }
 
     static func encodeRefPatchTokens(

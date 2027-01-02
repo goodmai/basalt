@@ -221,6 +221,11 @@ public enum SurvFDSolver1202: Sendable {
         gridWeights: [Double]? = nil
     ) throws(BasaltError) -> [SurvFDComponent1202] {
         guard !horizons.isEmpty else { throw .invalidRequestStructure(details: "SurvFD requires at least one time horizon") }
+        for horizon in horizons {
+            guard horizon.entries.allSatisfy({ $0.value.isFinite }) else {
+                throw .invalidRequestStructure(details: "SurvFD horizon contains non-finite attribution value")
+            }
+        }
         let weights = try resolvedWeights(count: horizons.count, explicit: gridWeights)
         let subsets = horizons[0].entries.map(\.subset)
         let components: [SurvFDComponent1202] = subsets.map { subset in

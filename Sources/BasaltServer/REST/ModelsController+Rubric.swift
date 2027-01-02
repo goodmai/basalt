@@ -49,6 +49,7 @@ struct ModelsRubricController: Sendable {
         let data = try await collectBody(request)
         let rubric: RubricDefinition
         do {
+            try ProbabilisticCircuitSpec.rejectDuplicateJSONKeys(in: data, prefix: "rubric")
             if let root = OrderedJSON.parse(data), root["rubric"] != nil {
                 let envelope = try JSONDecoder().decode(ValidateEnvelope.self, from: data)
                 rubric = envelope.rubric
@@ -73,6 +74,7 @@ struct ModelsRubricController: Sendable {
         let data = try await collectBody(request)
         let req: ScoreRequest
         do {
+            try ProbabilisticCircuitSpec.rejectDuplicateJSONKeys(in: data, prefix: "rubric")
             req = try JSONDecoder().decode(ScoreRequest.self, from: data)
             try req.rubric.validate(prefix: "rubric")
             if req.rubric.containsCodeCriterion {

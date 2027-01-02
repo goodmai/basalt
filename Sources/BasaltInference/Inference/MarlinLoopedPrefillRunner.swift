@@ -9,11 +9,18 @@ public struct MarlinLoopedPrefillOutput {
     public let logits: MLXArray
     public let cache: [any KVCache]
     public let telemetry: MarlinLoopTelemetry
+    public let state: LMOutput.State?
 
-    public init(logits: MLXArray, cache: [any KVCache], telemetry: MarlinLoopTelemetry) {
+    public init(
+        logits: MLXArray,
+        cache: [any KVCache],
+        telemetry: MarlinLoopTelemetry,
+        state: LMOutput.State? = nil
+    ) {
         self.logits = logits
         self.cache = cache
         self.telemetry = telemetry
+        self.state = state
     }
 }
 
@@ -81,11 +88,14 @@ public enum MarlinLoopedPrefillRunner {
             return try runStockSinglePass(model: model, batchTokens: batchTokens, attentionMask: attentionMask, parameters: parameters)
         }
         let slots = try resolveModelSlots(in: model as Module)
+        try MarlinManifoldProjection.validateEmbedding(slots.embed)
         let refRMS: MLXArray? = validated.matchEmbeddingRMS ? MarlinManifoldProjection.referenceEmbeddingRMS(embedding: slots.embed) : nil
         let refRMSValue: Float?
         if let refRMS {
             eval(refRMS)
-            refRMSValue = refRMS.item(Float.self)
+            let value = refRMS.item(Float.self)
+            guard value.isFinite, value > 0 else { throw .nonFiniteLogits }
+            refRMSValue = value
         } else {
             refRMSValue = nil
         }
@@ -125,6 +135,12 @@ public enum MarlinLoopedPrefillRunner {
         var lastSlots: MLXArray?
     }
 
+    private struct ForwardPassResult {
+        let logits: MLXArray
+        let residual: MLXArray?
+        let state: LMOutput.State?
+    }
+
     private static func executeRecurrentLoops(
         model: any LanguageModel,
         batchTokens: MLXArray,
@@ -153,7 +169,7 @@ public enum MarlinLoopedPrefillRunner {
             )
             if isFinal {
                 return try finalizeLoopedPrefill(
-                    logits: pass.logits,
+                    pass: pass,
                     cache: loopCache ?? [],
                     carry: carry,
                     promptLen: promptLen,
@@ -173,7 +189,7 @@ public enum MarlinLoopedPrefillRunner {
 
     private static func advanceLoopCarry(
         _ carry: inout LoopCarry,
-        pass: (logits: MLXArray, residual: MLXArray?),
+        pass: ForwardPassResult,
         promptEmbeds: MLXArray,
         slots: MarlinModelSlots,
         state: RecurrentLoopRequest
@@ -217,14 +233,14 @@ public enum MarlinLoopedPrefillRunner {
     }
 
     private static func finalizeLoopedPrefill(
-        logits: MLXArray,
+        pass: ForwardPassResult,
         cache: [any KVCache],
         carry: LoopCarry,
         promptLen: Int,
         state: RecurrentLoopRequest
     ) throws(BasaltError) -> MarlinLoopedPrefillOutput {
-        eval([logits] + cache.flatMap { $0.innerState() })
-        try requireFinite(logits)
+        eval([pass.logits] + cache.flatMap { $0.innerState() })
+        try requireFinite(pass.logits)
         let lastSlotRMS: Float?
         if let lastSlots = carry.lastSlots {
             let rmsScalar = MLX.sqrt(MLX.maximum(lastSlots.asType(.float32).square().mean(axis: -1), MLXArray(Float(1e-12)))).mean()
@@ -241,7 +257,7 @@ public enum MarlinLoopedPrefillRunner {
             referenceEmbeddingRMS: state.refRMSValue,
             lastSlotRMS: lastSlotRMS
         )
-        return MarlinLoopedPrefillOutput(logits: logits, cache: cache, telemetry: telemetry)
+        return MarlinLoopedPrefillOutput(logits: pass.logits, cache: cache, telemetry: telemetry, state: pass.state)
     }
 }
 
@@ -263,7 +279,7 @@ extension MarlinLoopedPrefillRunner {
             promptTokens: promptLen,
             effectivePrefixLength: promptLen
         )
-        return MarlinLoopedPrefillOutput(logits: output.logits, cache: cache, telemetry: telemetry)
+        return MarlinLoopedPrefillOutput(logits: output.logits, cache: cache, telemetry: telemetry, state: output.state)
     }
 
     private static func runForwardPass(
@@ -273,13 +289,13 @@ extension MarlinLoopedPrefillRunner {
         prefixEmbeds: MLXArray?,
         mask: MLXArray?,
         cache: [any KVCache]?
-    ) -> (logits: MLXArray, residual: MLXArray?) {
+    ) -> ForwardPassResult {
         let probe = MarlinResidualProbe()
         guard let prefixEmbeds else {
             let out = withBasaltForwardProbe(probe) {
                 model(LMInput.Text(tokens: tokens, mask: mask), cache: cache, state: nil)
             }
-            return (out.logits, probe.hidden)
+            return ForwardPassResult(logits: out.logits, residual: probe.hidden, state: out.state)
         }
         let root = model as Module
         let wrapped = MarlinScopedPrefixEmbedding(wrapping: slots.embed, overrideEmbeddings: prefixEmbeds)
@@ -293,7 +309,7 @@ extension MarlinLoopedPrefillRunner {
         let out = withBasaltForwardProbe(probe) {
             model(LMInput.Text(tokens: dummyTokens, mask: mask), cache: cache, state: nil)
         }
-        return (out.logits, probe.hidden)
+        return ForwardPassResult(logits: out.logits, residual: probe.hidden, state: out.state)
     }
 
     private static func extractSlotLogits(
@@ -329,19 +345,28 @@ extension MarlinLoopedPrefillRunner {
     private static func resolveModelSlots(in root: Module) throws(BasaltError) -> MarlinModelSlots {
         let modules = root.namedModules()
         let embedPaths = ["language_model.model.embed_tokens", "model.embed_tokens", "embed_tokens"]
-        let embedPair = embedPaths.compactMap { path in modules.first { $0.0 == path } }.first
+        let embedPair = embedPaths.compactMap { path in modules.first { $0.0 == path && $0.1 is Embedding } }.first
             ?? modules.first { $0.0.split(separator: ".").last == "embed_tokens" && $0.1 is Embedding }
         guard let (embedPath, embedMod) = embedPair, let embed = embedMod as? Embedding else {
             throw .modelConfigurationInvalid(path: "embed_tokens", reason: "marlin looped memory requires an Embedding layer at embed_tokens")
         }
-        let normPaths = ["language_model.model.norm", "model.norm", "norm"]
-        let normPair = normPaths.compactMap { path in modules.first { $0.0 == path } }.first
-            ?? modules.first { $0.0.split(separator: ".").last == "norm" && $0.1 is any UnaryLayer }
+        let normPaths = [
+            "language_model.model.norm", "model.norm", "norm",
+            "language_model.model.norm_f", "model.norm_f", "norm_f",
+            "language_model.model.ln_f", "model.ln_f", "ln_f",
+        ]
+        let normSuffixes: Set<Substring> = ["norm", "norm_f", "ln_f"]
+        let normPair = normPaths.compactMap { path in modules.first { $0.0 == path && $0.1 is any UnaryLayer } }.first
+            ?? modules.first {
+                !$0.0.contains(".layers.")
+                    && $0.0.split(separator: ".").last.map(normSuffixes.contains) == true
+                    && $0.1 is any UnaryLayer
+            }
         guard let norm = normPair?.1 as? any UnaryLayer else {
             throw .modelConfigurationInvalid(path: "norm", reason: "marlin looped memory requires a final norm UnaryLayer")
         }
         let headPaths = ["language_model.lm_head", "lm_head"]
-        let lmHead = headPaths.compactMap { path in modules.first { $0.0 == path } }.first?.1 as? any UnaryLayer
+        let lmHead = headPaths.compactMap { path in modules.first { $0.0 == path && $0.1 is any UnaryLayer } }.first?.1 as? any UnaryLayer
         return MarlinModelSlots(embedPath: embedPath, embed: embed, norm: norm, lmHead: lmHead)
     }
 
@@ -394,9 +419,14 @@ extension MLXInferenceEngine {
         launchParams: GenerateParameters
     ) throws -> GenerationLaunch? {
         guard let marlin = options.marlinMemory, marlin.isActive else { return nil }
-        guard !carriesMoreThanTokens(input), options.ringShards == nil, FWEMRequestContext.current?.enabled != true else {
+        guard !carriesMoreThanTokens(input),
+              options.batch == nil,
+              !options.mtp,
+              options.ringShards == nil,
+              FWEMRequestContext.current?.enabled != true
+        else {
             throw BasaltError.invalidRequestStructure(
-                details: "marlin looped memory cannot run with multimodal/masked inputs, FWEM, or ring attention"
+                details: "marlin looped memory cannot run with multimodal/masked inputs, batched decode, MTP, FWEM, or ring attention"
             )
         }
         try options.components.validate(parameters: launchParams)
@@ -419,7 +449,7 @@ extension MLXInferenceEngine {
             prefilledToken: firstToken,
             model: context.model,
             cache: prefill.cache,
-            state: nil,
+            state: prefill.state,
             decoding: decoding
         )
         return start.uncached(iterator, layers: prefill.cache)

@@ -376,12 +376,9 @@ extension MoshiDuplexProvider {
 
     private static func loadModels(from directory: URL) throws(BasaltError) -> (MoshiModel, MimiStreamingCodec, Int) {
         let configURL = directory.appending(component: "config.json")
-        guard FileManager.default.fileExists(atPath: configURL.path) else {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "moshi: missing config.json")
-        }
+        let data = try HubPathContainment.readContainedFile(configURL, under: directory)
         let moshiConfig: MoshiConfiguration
         do {
-            let data = try Data(contentsOf: configURL)
             moshiConfig = try JSONDecoder.json5().decode(MoshiConfiguration.self, from: data).validated(path: configURL.path)
         } catch let err as BasaltError {
             throw err
@@ -437,6 +434,7 @@ extension MoshiDuplexProvider {
 }
 
 public actor MoshiDuplexSession: DuplexSpeechSession {
+    private enum WaiterSlot { case pendingRegistration, waiting(CheckedContinuation<Bool, any Error>) }
     private let sessionID: UInt64
     private let provider: MoshiDuplexProvider
     public let sampleRate: Int
@@ -445,7 +443,8 @@ public actor MoshiDuplexSession: DuplexSpeechSession {
     private var epoch: UInt64 = 0
     private var busy = false
     private var streaming = false
-    private var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
+    private var waiterOrder: [UInt64] = []
+    private var waiters: [UInt64: WaiterSlot] = [:]
     private var nextWaiterID: UInt64 = 1
 
     init(sessionID: UInt64, provider: MoshiDuplexProvider, sampleRate: Int, frameSamples: Int) {
@@ -510,10 +509,12 @@ public actor MoshiDuplexSession: DuplexSpeechSession {
         closed = true
         streaming = false
         epoch &+= 1
+        let order = waiterOrder
         let pending = waiters
+        waiterOrder.removeAll()
         waiters.removeAll()
-        for (_, cont) in pending {
-            cont.resume(throwing: BasaltError.modelNotLoaded)
+        for id in order {
+            if case .waiting(let cont) = pending[id] { cont.resume(throwing: BasaltError.modelNotLoaded) }
         }
         await withTaskCancellationShield {
             await provider.closeSession(sessionID: sessionID)
@@ -529,50 +530,51 @@ extension MoshiDuplexSession {
     }
 
     private func acquireTurn() async throws(BasaltError) {
-        if !busy {
-            busy = true
-            return
-        }
+        guard !Task.isCancelled else { throw .cancelled }
+        if !busy { busy = true; return }
         let id = nextWaiterID
         nextWaiterID &+= 1
+        waiters[id] = .pendingRegistration
+        let acquired: Bool
         do {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            acquired = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Bool, any Error>) in
                     if closed {
+                        waiters.removeValue(forKey: id)
                         cont.resume(throwing: BasaltError.modelNotLoaded)
-                    } else if !busy {
-                        busy = true
-                        cont.resume()
+                    } else if case .pendingRegistration = waiters[id], !Task.isCancelled {
+                        if !busy {
+                            waiters.removeValue(forKey: id)
+                            busy = true
+                            cont.resume(returning: true)
+                        } else {
+                            waiterOrder.append(id)
+                            waiters[id] = .waiting(cont)
+                        }
                     } else {
-                        waiters.append((id, cont))
+                        waiters.removeValue(forKey: id)
+                        cont.resume(returning: false)
                     }
                 }
-            } onCancel: {
-                Task { await cancelWaiter(id: id) }
-            }
-        } catch let err as BasaltError {
-            throw err
-        } catch {
-            throw .inferenceError(error.localizedDescription)
-        }
+            } onCancel: { Task { await cancelWaiter(id: id) } }
+        } catch let err as BasaltError { throw err }
+        catch is CancellationError { throw .cancelled }
+        catch { throw .inferenceError(error.localizedDescription) }
+        guard acquired else { throw .cancelled }
+        if Task.isCancelled { releaseTurn(); throw .cancelled }
     }
 
     private func cancelWaiter(id: UInt64) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let (_, cont) = waiters.remove(at: idx)
-            cont.resume(throwing: CancellationError())
-        }
+        guard let slot = waiters.removeValue(forKey: id) else { return }
+        waiterOrder.removeAll { $0 == id }
+        if case .waiting(let cont) = slot { cont.resume(returning: false) }
     }
 
     private func releaseTurn() {
-        while !waiters.isEmpty {
-            let (_, cont) = waiters.removeFirst()
-            if closed {
-                cont.resume(throwing: BasaltError.modelNotLoaded)
-            } else {
-                cont.resume()
-                return
-            }
+        while !waiterOrder.isEmpty {
+            let id = waiterOrder.removeFirst()
+            guard let slot = waiters.removeValue(forKey: id), case .waiting(let cont) = slot else { continue }
+            if closed { cont.resume(throwing: BasaltError.modelNotLoaded) } else { cont.resume(returning: true); return }
         }
         busy = false
     }

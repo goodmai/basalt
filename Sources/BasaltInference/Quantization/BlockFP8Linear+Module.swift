@@ -33,14 +33,14 @@ package final class BlockFP8Linear: Linear, Quantized {
                 reason: "BlockFP8Linear requires uint8 FP8 weight, got \(weight.dtype)"
             )
         }
-        guard weightScaleInv.dtype.isFloatingPoint else {
+        guard weightScaleInv.dtype.isFloatingPoint, !weightScaleInv.dtype.isComplex else {
             throw .modelConfigurationInvalid(
                 path: "weight_scale_inv",
                 reason: "BlockFP8Linear requires floating-point scale, got \(weightScaleInv.dtype)"
             )
         }
         let normalizedScale = weightScaleInv.dtype == .float64
-            ? weightScaleInv.asType(.float32)
+            ? weightScaleInv.asType(.float32, stream: .cpu)
             : weightScaleInv
         let resolved = try BlockFP8Layout.resolve(
             weightShape: weight.shape,
@@ -49,7 +49,7 @@ package final class BlockFP8Linear: Linear, Quantized {
             blockN: blockN,
             format: format
         )
-        if let bias, (!bias.dtype.isFloatingPoint || bias.ndim != 1 || bias.dim(0) != resolved.rows) {
+        if let bias, (!bias.dtype.isFloatingPoint || bias.dtype.isComplex || bias.ndim != 1 || bias.dim(0) != resolved.rows) {
             throw .modelConfigurationInvalid(
                 path: "bias",
                 reason: "BlockFP8Linear bias dtype/shape \(bias.dtype)/\(bias.shape) invalid for outFeatures \(resolved.rows)"
@@ -182,16 +182,16 @@ extension BlockFP8Linear {
                 path: "weight", reason: "BlockFP8Linear requires uint8 FP8 weight, got \(prospectiveWeight.dtype)"
             )
         }
-        guard prospectiveScaleRaw.dtype.isFloatingPoint else {
+        guard prospectiveScaleRaw.dtype.isFloatingPoint, !prospectiveScaleRaw.dtype.isComplex else {
             throw BasaltError.modelConfigurationInvalid(
                 path: "weight_scale_inv", reason: "BlockFP8Linear requires floating-point scale, got \(prospectiveScaleRaw.dtype)"
             )
         }
-        let normScale = prospectiveScaleRaw.dtype == .float64 ? prospectiveScaleRaw.asType(.float32) : prospectiveScaleRaw
+        let normScale = prospectiveScaleRaw.dtype == .float64 ? prospectiveScaleRaw.asType(.float32, stream: .cpu) : prospectiveScaleRaw
         let refreshed = try BlockFP8Layout.resolve(
             weightShape: prospectiveWeight.shape, scaleShape: normScale.shape, blockM: blockM, blockN: blockN, format: layout.format
         )
-        if let b = prospectiveBias, (!b.dtype.isFloatingPoint || b.ndim != 1 || b.dim(0) != refreshed.rows) {
+        if let b = prospectiveBias, (!b.dtype.isFloatingPoint || b.dtype.isComplex || b.ndim != 1 || b.dim(0) != refreshed.rows) {
             throw BasaltError.modelConfigurationInvalid(
                 path: "bias", reason: "BlockFP8Linear bias dtype/shape \(b.dtype)/\(b.shape) invalid for outFeatures \(refreshed.rows)"
             )

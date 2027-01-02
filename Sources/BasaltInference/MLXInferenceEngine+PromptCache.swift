@@ -74,16 +74,34 @@ extension MLXInferenceEngine {
         try read(promptCaches)
     }
 
+    private static func hasRecurrentCacheLayer(_ cache: [any KVCache]) -> Bool {
+        cache.contains { layer in
+            layer is ArraysCache
+                || layer is NemotronMambaCache
+                || layer is GigaChat4LinearCache
+                || layer is AliceAIKDACache
+                || layer is Qwen4GDNCache
+                || layer is RWKV7LayerCache
+                || layer is XLSTMLayerCache
+                || layer is FastWeightLayerCache
+                || layer is HNetCache
+                || layer is MirageEngramCache
+        }
+    }
+
+    private static func isRecurrentModel(_ model: any LanguageModel) -> Bool {
+        model is BailingHybridModel
+            || model is Mamba3Model
+            || model is GatedDeltaNet2Model
+            || model is Raon1NanoModel
+            || model is Raon1MiniModel
+    }
+
     func cacheIsHybrid(_ container: ModelContainer, epoch: ModelEpoch) async -> Bool {
         if epoch == modelEpoch, let known = modelIsHybrid { return known }
         let kinds = (try? await container.perform { context -> (hybrid: Bool, recurrent: Bool, tailFamily: PrefillTailModelFamily?) in
             let cache = try context.model.newCache(parameters: nil)
-            let recurrent = cache.contains { $0 is MambaCache || $0 is NemotronMambaCache || $0 is Qwen4GDNCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }
-                || context.model is BailingHybridModel
-                || context.model is Mamba3Model
-                || context.model is GatedDeltaNet2Model
-                || context.model is Raon1NanoModel
-                || context.model is Raon1MiniModel
+            let recurrent = Self.hasRecurrentCacheLayer(cache) || Self.isRecurrentModel(context.model)
             let tailFamily = (context.model as? any PrefillTailObservable)?.tailModelFamily
             return (PromptCache(cache).isHybrid, recurrent, tailFamily)
         }) ?? (hybrid: false, recurrent: false, tailFamily: nil)

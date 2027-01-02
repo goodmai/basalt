@@ -47,13 +47,21 @@ final class Dory2LoopConditioner: Module {
     }
 
     private var parameterDType: DType {
-        if let linear = mlp.first as? Linear {
-            return linear.bias?.dtype ?? linear.weight.dtype
-        }
         if let quantized = mlp.first as? QuantizedLinear {
-            return quantized.bias?.dtype ?? quantized.scales.dtype
+            if let biasDType = quantized.bias?.dtype, Self.isRealInferenceFloat(biasDType) {
+                return biasDType
+            }
+            return Self.isRealInferenceFloat(quantized.scales.dtype) ? quantized.scales.dtype : .float32
+        }
+        if let linear = mlp.first as? Linear {
+            let candidate = linear.bias?.dtype ?? linear.weight.dtype
+            return Self.isRealInferenceFloat(candidate) ? candidate : .float32
         }
         return .float32
+    }
+
+    private static func isRealInferenceFloat(_ dtype: DType) -> Bool {
+        dtype == .float16 || dtype == .bfloat16 || dtype == .float32
     }
 
     private static func sinusoidal(_ values: MLXArray, dim: Int) -> MLXArray {
@@ -247,8 +255,8 @@ final class Dory2LinearAttention: Module {
         let batch = x.dim(0)
         let steps = x.dim(1)
         let dtype = x.dtype
-        guard steps > 0 else {
-            return MLXArray.zeros([batch, 0, x.dim(2)], dtype: dtype)
+        guard batch > 0, steps > 0 else {
+            return MLXArray.zeros([batch, steps, x.dim(2)], dtype: dtype)
         }
         let ssmMask = cache?.makeMask(N: steps)
         let gateZ = zProj(x)
@@ -397,8 +405,8 @@ final class Dory2FullAttention: Module {
     func callAsFunction(_ x: MLXArray, cache: (any KVCache)?) -> MLXArray {
         let batch = x.dim(0)
         let steps = x.dim(1)
-        guard steps > 0 else {
-            return MLXArray.zeros([batch, 0, x.dim(2)], dtype: x.dtype)
+        guard batch > 0, steps > 0 else {
+            return MLXArray.zeros([batch, steps, x.dim(2)], dtype: x.dtype)
         }
         let queries = qProj(x).reshaped(batch, steps, numHeads, headDim).transposed(0, 2, 1, 3)
         let keys = kProj(x).reshaped(batch, steps, numKVHeads, headDim).transposed(0, 2, 1, 3)

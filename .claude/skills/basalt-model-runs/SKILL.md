@@ -20,6 +20,9 @@ Bash only starts one of these. Don't write `for model in …; do …; done | tai
 ## What the runner does
 
 - Calls `basalt models inspect <repo> --json` first and fails when `intact` is false.
+- Before loading weights, record the worst simultaneous allocation for the selected path. Use header shapes and actual dtypes. Include resident weights, conversion copies, lazy initializers, KV and scratch. Apply `IOGPUMemoryGuard.live()` to the increment and current usage, counting each allocation once. Check host headroom too. If the peak is unknown or exceeds either budget, stop at metadata inspection and report Gate C pending (DJ-16, DJ-21).
+- For SSD-backed PLE, verify on a tiny fixture that every omitted table binds its row store and becomes a `[1]` placeholder before `eval(model)` (PM-8). Otherwise budget the full initializer. Count only resident pages and buffers of a proven streaming path.
+- Monitor pressure and `vm.swapusage` during loading. On worsening pressure with growing swap, stop the run, preserve diagnostics and resolve the cause before retrying.
 - Appends one line per step to `logs/<runner>-<date>.log` and prints it: timestamp, model, mode, parameters, result.
 - Catches every error per step, logs `FAIL <step> <error>`, carries on to the next step only when the steps are independent, and exits non-zero if anything failed.
 - Writes a header line with `git rev-parse HEAD`, the model repo and snapshot revision, and the chip and memory.

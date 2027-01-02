@@ -393,6 +393,9 @@ public enum MoshiPersonaDuplexReducer {
         case .modelTokens(let textToken, let rawAgentCodes):
             return handleModelTokens(&state, textToken: textToken, rawAgentCodes: rawAgentCodes)
         case .requestToolCall(let callID, let toolName, let args):
+            if case .awaitingToolCall = state.phase {
+                state.sessionEpoch &+= 1
+            }
             let call = DuplexToolInvocation(
                 callID: callID,
                 toolName: toolName,
@@ -564,7 +567,15 @@ public actor MoshiPersonaDuplexCoordinator {
             throw error
         }
         guard !closed else { throw .modelNotLoaded }
-        return MoshiPersonaDuplexReducer.reduce(&state, event: .completeToolCall(result))
+        let fencedResult = (call.sessionEpoch == state.sessionEpoch)
+            ? result
+            : DuplexToolResult(
+                callID: result.callID,
+                outputText: result.outputText,
+                succeeded: result.succeeded,
+                sessionEpoch: call.sessionEpoch
+            )
+        return MoshiPersonaDuplexReducer.reduce(&state, event: .completeToolCall(fencedResult))
     }
 
     public func close() {

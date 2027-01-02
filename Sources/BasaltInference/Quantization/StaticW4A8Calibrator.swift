@@ -168,15 +168,9 @@ package enum StaticW4A8Calibrator {
     }
 
     private static func resolvedActScaleKey(modulePath: String, shardArrays: [String: MLXArray]) -> String? {
-        for candidate in [modulePath, "language_model.\(modulePath)"] {
+        for candidate in LayerPathCandidates.candidates(for: modulePath) {
             if shardArrays["\(candidate).weight"] != nil || shardArrays["\(candidate).act_scales"] != nil {
                 return "\(candidate).act_scales"
-            }
-        }
-        if modulePath.hasPrefix("language_model.") {
-            let stripped = String(modulePath.dropFirst("language_model.".count))
-            if shardArrays["\(stripped).weight"] != nil || shardArrays["\(stripped).act_scales"] != nil {
-                return "\(stripped).act_scales"
             }
         }
         return nil

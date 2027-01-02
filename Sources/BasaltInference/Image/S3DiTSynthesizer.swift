@@ -296,7 +296,9 @@ extension S3DiTSynthesizer {
     ) throws(BasaltError) -> (CachedReferenceSnapshot?, [MLXArray], MLXArray?, MLXArray?, Bool) {
         guard !request.config.referenceImages.isEmpty, request.config.reuseReferenceKV, !module.useReasonAdapter else {
             let (refs, mask) = try ImageRunnerCore.decodeReferencesAndMask(request: request)
-            return (nil, refs.map { module.vae.encode($0) }, refs.first, mask, false)
+            let (hLat, wLat) = ReferenceKVProjector.alignedLatentGrid(height: request.height, width: request.width, patchSize: config.patchSize)
+            let latents = ReferenceKVProjector.encodeAlignedRefLatents(refs, vae: module.vae, targetHeight: hLat, targetWidth: wLat)
+            return (nil, latents, refs.first, mask, false)
         }
         let key = ReferenceKVCacheKey(
             modelID: modelIdentifier,

@@ -13,10 +13,10 @@ public enum KnowledgeResurrectionGate {
         guard weight.ndim == 2 || weight.ndim == 3 else {
             throw .shapeMismatch(expected: "2D or 3D weight matrix", actual: "\(weight.shape)")
         }
-        guard config.quantizationBits == 4 else {
-            throw .unsupportedQuantizedFormat(format: "resurrection gate requires 4-bit quantization, got \(config.quantizationBits)")
+        guard config.quantizationBits == 4, config.groupSize > 0 else {
+            throw .unsupportedQuantizedFormat(format: "resurrection gate requires 4-bit quantization with groupSize > 0, got bits=\(config.quantizationBits) groupSize=\(config.groupSize)")
         }
-        let src = weight.asType(.float32)
+        let src = toFloat32Safe(weight)
         let inDim = src.dim(-1)
         let effectiveGroup = resolveGroupSize(requested: config.groupSize, width: inDim)
         let paddedWidth = ((inDim + effectiveGroup - 1) / effectiveGroup) * effectiveGroup
@@ -153,7 +153,9 @@ public enum KnowledgeResurrectionGate {
             config: config
         )
     }
+}
 
+extension KnowledgeResurrectionGate {
     private static func resolveGroupSize(requested: Int, width: Int) -> Int {
         let validGroups = [128, 64, 32]
         if validGroups.contains(requested), width >= requested, width % requested == 0 {
@@ -165,12 +167,35 @@ public enum KnowledgeResurrectionGate {
         return validGroups.contains(requested) ? requested : 32
     }
 
+    private static func toFloat32Safe(_ array: MLXArray) -> MLXArray {
+        guard array.dtype == .float64 else { return array.asType(.float32) }
+        return Device.withDefaultDevice(.cpu) {
+            let cast = array.asType(.float32)
+            eval(cast)
+            return cast
+        }
+    }
+
     private static func orthonormalizeBasisRows(_ basis: MLXArray) throws(HardExcisionError) -> MLXArray {
-        let b32 = basis.asType(.float32)
-        let (qMat, _) = MLXLinalg.qr(b32.T, stream: .cpu)
+        let k = basis.dim(0)
+        let d = basis.dim(1)
+        guard k >= 1, k <= d else {
+            throw .shapeMismatch(expected: "2D eraseBasis [k, d] with 1 <= k <= d", actual: "\(basis.shape)")
+        }
+        let b32 = toFloat32Safe(basis)
+        let (qMat, rMat) = MLXLinalg.qr(b32.T, stream: .cpu)
         let ortho = qMat.T
-        eval(ortho)
+        eval(ortho, rMat)
         try MoEHardExcision.validateFinite(ortho, name: "orthonormalBasis")
+        try MoEHardExcision.validateFinite(rMat, name: "orthonormalR")
+        let rCols = rMat.dim(1)
+        let rFlat = rMat.asType(.float32).asArray(Float.self)
+        let diagAbs = (0 ..< k).map { abs(Double(rFlat[$0 * rCols + $0])) }
+        let maxDiag = diagAbs.max() ?? 0.0
+        let minDiag = diagAbs.min() ?? 0.0
+        guard maxDiag.isFinite, maxDiag > 1e-7, minDiag.isFinite, minDiag > max(1e-6 * maxDiag, 1e-7) else {
+            throw .evaluationFailed(details: "eraseBasis is zero or rank-deficient (min |R_ii| = \(minDiag), max |R_ii| = \(maxDiag))")
+        }
         return ortho
     }
 
@@ -179,7 +204,7 @@ public enum KnowledgeResurrectionGate {
         basis: MLXArray,
         side: AblationSide
     ) throws(HardExcisionError) -> Double {
-        let w = weight.asType(.float32)
+        let w = toFloat32Safe(weight)
         let proj: MLXArray
         switch side {
         case .write:

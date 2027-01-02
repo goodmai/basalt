@@ -11,7 +11,8 @@ public enum SolverMath {
 
     public static func l2Normalize(_ x: MLXArray, eps: Float = 1e-12) -> MLXArray {
         let f = x.asType(.float32)
-        let norm = MLX.maximum(MLX.sqrt(MLX.sum(f * f, axis: -1, keepDims: true)), MLXArray(eps))
+        let safeEps = max(eps, Float(1e-12))
+        let norm = MLX.sqrt(MLX.maximum(MLX.sum(f * f, axis: -1, keepDims: true), MLXArray(safeEps * safeEps)))
         return f / norm
     }
 

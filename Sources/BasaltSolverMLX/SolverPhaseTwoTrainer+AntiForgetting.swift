@@ -61,12 +61,13 @@ extension SolverPhaseTwoTrainer {
     }
 
     public static func maskedLogProbs(logits: MLXArray, legalBoolMask: MLXArray) -> MLXArray {
-        let safeLogits = MLX.where(legalBoolMask, logits.asType(.float32), MLXArray(-1e9, dtype: .float32))
+        let negMax = MLXArray(-Float.greatestFiniteMagnitude, dtype: .float32)
+        let safeLogits = MLX.where(legalBoolMask, logits.asType(.float32), negMax)
         let maxL = stopGradient(MLX.max(safeLogits, axis: -1, keepDims: true))
-        let shifted = MLX.where(legalBoolMask, safeLogits - maxL, MLXArray(-1e9, dtype: .float32))
+        let shifted = MLX.where(legalBoolMask, safeLogits - maxL, MLXArray(-Float.infinity, dtype: .float32))
         let sumExp = MLX.sum(MLX.where(legalBoolMask, MLX.exp(shifted), MLXArray(Float(0))), axis: -1, keepDims: true)
-        let logZ = maxL + MLX.log(MLX.maximum(sumExp, MLXArray(Float(1e-12))))
-        return MLX.where(legalBoolMask, safeLogits - logZ, MLXArray(Float(0)))
+        let logSumExp = MLX.log(MLX.maximum(sumExp, MLXArray(Float(1e-12))))
+        return MLX.where(legalBoolMask, shifted - logSumExp, MLXArray(Float(0)))
     }
 
     public static func maskedPolicyKL(
@@ -78,7 +79,12 @@ extension SolverPhaseTwoTrainer {
         let logQ = maskedLogProbs(logits: studentLogits, legalBoolMask: legalBoolMask)
         let logP = stopGradient(maskedLogProbs(logits: teacherLogits, legalBoolMask: legalBoolMask))
         let p = stopGradient(MLX.where(legalBoolMask, MLX.exp(logP), MLXArray(Float(0))))
-        let klPerRow = MLX.sum(MLX.where(legalBoolMask, p * (logP - logQ), MLXArray(Float(0))), axis: -1)
+        let pPos = legalBoolMask .&& (p .> MLXArray(Float(0)))
+        let safeLogP = MLX.where(pPos, logP, MLXArray(Float(0)))
+        let safeLogQ = MLX.where(pPos, logQ, MLXArray(Float(0)))
+        let nanProp = MLX.isNaN(p) .|| MLX.isNaN(logQ)
+        let activeTerm = MLX.where(pPos, p * (safeLogP - safeLogQ), MLX.where(nanProp, MLXArray(Float.nan), MLXArray(Float(0))))
+        let klPerRow = MLX.sum(MLX.where(legalBoolMask, activeTerm, MLXArray(Float(0))), axis: -1)
         if let sampleWeights {
             return SolverLosses.maskedMean(klPerRow, mask: sampleWeights)
         }

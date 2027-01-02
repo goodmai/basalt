@@ -65,8 +65,9 @@ public enum PHOTONStepJEPA {
     static func cosineSimilarity(_ a: MLXArray, _ b: MLXArray) -> MLXArray {
         let fa = a.asType(.float32)
         let fb = b.asType(.float32)
-        let normA = maximum(sqrt((fa * fa).sum(axis: -1)), MLXArray(Float(1e-8)))
-        let normB = maximum(sqrt((fb * fb).sum(axis: -1)), MLXArray(Float(1e-8)))
+        let floorSq = MLXArray(Float(1e-16))
+        let normA = sqrt(maximum((fa * fa).sum(axis: -1), floorSq))
+        let normB = sqrt(maximum((fb * fb).sum(axis: -1), floorSq))
         return (fa * fb).sum(axis: -1) / (normA * normB)
     }
 }

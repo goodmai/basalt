@@ -59,7 +59,7 @@ package enum FP8MetalKernels {
         let gridX = ((cols + tgX - 1) / tgX) * tgX
         let meta = MLXArray([UInt32(rows), UInt32(cols), 0, 0])
         return fp8DequantKernel(
-            [contiguous(codes), contiguous(scales.asType(.float32).reshaped([-1])), meta],
+            [contiguous(codes), contiguous(scales.asType(.float32, stream: scales.dtype == .float64 ? .cpu : .default).reshaped([-1])), meta],
             template: [
                 ("T", outputDType),
                 ("FMT", format.templateCode),
@@ -101,7 +101,7 @@ package enum FP8MetalKernels {
             [
                 contiguous(x.reshaped([batch, cols])),
                 contiguous(codes),
-                contiguous(scales.asType(.float32).reshaped([-1])),
+                contiguous(scales.asType(.float32, stream: scales.dtype == .float64 ? .cpu : .default).reshaped([-1])),
                 meta,
             ],
             template: [

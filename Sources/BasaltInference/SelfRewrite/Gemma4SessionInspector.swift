@@ -315,6 +315,7 @@ private final class RouterHistogramProbe: ForwardProbe {
 
     func routerTopK(layer: Int, indices: MLXArray, gates: MLXArray) {
         if let layerFilter, !layerFilter.contains(layer) { return }
+        guard indices.ndim > 0, indices.size > 0 else { return }
         eval(indices)
         let topK = max(1, indices.dim(-1))
         tokenCounts[layer, default: 0] += indices.size / topK

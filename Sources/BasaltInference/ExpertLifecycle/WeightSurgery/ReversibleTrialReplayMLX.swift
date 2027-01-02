@@ -38,6 +38,13 @@ public struct TensorBaselineEntry: Sendable, Equatable {
     }
 
     public func materializeArray() -> MLXArray {
+        if dtype == .float64 {
+            return Device.withDefaultDevice(.cpu) {
+                let arr = bytes.isEmpty ? MLXArray.zeros(shape, dtype: .float64) : MLXArray(bytes, shape, dtype: .float64)
+                eval(arr)
+                return MLX.stopGradient(arr)
+            }
+        }
         if bytes.isEmpty {
             return MLX.stopGradient(MLXArray.zeros(shape, dtype: dtype))
         }
@@ -331,11 +338,23 @@ extension ReversibleTrialReplayMLX {
             guard updated.shape == entry.shape else {
                 throw .shapeMismatch(path: patch.path, expected: entry.shape, actual: updated.shape)
             }
-            let cast = MLX.stopGradient(updated.dtype == entry.dtype ? updated : updated.asType(entry.dtype))
+            let cast: MLXArray
+            if updated.dtype == entry.dtype {
+                cast = MLX.stopGradient(updated)
+            } else if updated.dtype == .float64 || entry.dtype == .float64 {
+                cast = Device.withDefaultDevice(.cpu) {
+                    let converted = updated.asType(entry.dtype)
+                    eval(converted)
+                    return MLX.stopGradient(converted)
+                }
+            } else {
+                cast = MLX.stopGradient(updated.asType(entry.dtype))
+            }
             try validateFiniteIfFloat(cast, path: patch.path)
             candidates.append((patch.path, cast))
         }
-        eval(candidates.map(\.1))
+        let nonFloat64 = candidates.map(\.1).filter { $0.dtype != .float64 }
+        if !nonFloat64.isEmpty { eval(nonFloat64) }
         return candidates
     }
 
@@ -350,6 +369,13 @@ extension ReversibleTrialReplayMLX {
                 throw .shapeMismatch(path: patch.path, expected: entry.shape, actual: delta.shape)
             }
             try validateFiniteIfFloat(delta, path: patch.path)
+            if base.dtype == .float64 || delta.dtype == .float64 {
+                return Device.withDefaultDevice(.cpu) {
+                    let sum = base.asType(.float64) + delta.asType(.float64)
+                    eval(sum)
+                    return sum
+                }
+            }
             return base.asType(.float32) + delta.asType(.float32)
         case .replacement(let replacement):
             guard replacement.shape == entry.shape else {
@@ -378,6 +404,10 @@ extension ReversibleTrialReplayMLX {
         _ pairs: [(String, MLXArray)],
         to module: Module
     ) throws(ReversibleTrialReplayError) {
+        defer {
+            QATAdapterApplicator.invalidateInferenceCache(in: module)
+            BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
+        }
         do {
             try module.update(
                 parameters: ModuleParameters.unflattened(pairs),
@@ -386,8 +416,6 @@ extension ReversibleTrialReplayMLX {
         } catch {
             throw .updateFailed(details: "\(error)")
         }
-        QATAdapterApplicator.invalidateInferenceCache(in: module)
-        BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
         let flat = Dictionary(module.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         var updatedArrays: [MLXArray] = []
         updatedArrays.reserveCapacity(pairs.count)

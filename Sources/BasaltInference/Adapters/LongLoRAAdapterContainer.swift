@@ -95,7 +95,8 @@ public final class LongLoRAAdapterContainer: ModelAdapter, Sendable {
                 throw BasaltError.invalidRequestStructure(details: "longlora: extra weight '\(name)' shape \(extra.shape) does not fit model \(target.shape)")
             }
             let owner = name.split(separator: ".").dropLast().joined(separator: ".")
-            guard target.dtype.isFloatingPoint, !(modules[owner] is Quantized) else {
+            let isQuantized = modules[owner].map(FullRankTrainer.isQuantizedModule) ?? false
+            guard target.dtype.isFloatingPoint, !isQuantized else {
                 throw BasaltError.invalidRequestStructure(details: "longlora: extra weight '\(name)' targets quantized or non-floating layer")
             }
         }

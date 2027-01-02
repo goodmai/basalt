@@ -97,8 +97,9 @@ public final class Qwen3ASRModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var sanitized: [String: MLXArray] = [:]
-        sanitized.reserveCapacity(weights.count)
+        var canonicalized: [(String, MLXArray)] = []
+        canonicalized.reserveCapacity(weights.count)
+        var convShapes: [String: [Int]] = [:]
         var sawAudioTowerWeights = false
         var sawPostLayerNorm = false
         for (rawKey, rawValue) in weights {
@@ -115,11 +116,24 @@ public final class Qwen3ASRModel: Module, LLMModel, KVCacheDimensionProvider, Lo
             if canonical == "audio_tower.ln_post.weight" {
                 sawPostLayerNorm = true
             }
+            if canonical.hasPrefix("audio_tower.conv2d"), canonical.hasSuffix(".weight") {
+                convShapes[canonical] = rawValue.shape
+            }
+            canonicalized.append((canonical, rawValue))
+        }
+        let checkpointIsOIHW = Qwen3ASRWeightKeyMapper.inferConv2dOIHWLayout(
+            shapesByCanonicalKey: convShapes,
+            audioConfig: configuration.audioConfig
+        )
+        var sanitized: [String: MLXArray] = [:]
+        sanitized.reserveCapacity(canonicalized.count)
+        for (canonical, rawValue) in canonicalized {
             var value = rawValue
             if Qwen3ASRWeightKeyMapper.needsConv2dOIHWToOHWITranspose(
                 canonicalKey: canonical,
                 tensorShape: value.shape,
-                audioConfig: configuration.audioConfig
+                audioConfig: configuration.audioConfig,
+                checkpointIsOIHW: checkpointIsOIHW
             ) {
                 value = value.transposed(0, 2, 3, 1)
             }
@@ -218,6 +232,9 @@ extension Qwen3ASRModel {
         words: [String]? = nil,
         maxDurationMs: Double? = nil
     ) throws(BasaltError) -> (logits: MLXArray, timestamps: [Qwen3AlignedWordTimestamp]) {
+        guard melFeatures.size > 0, MLX.isFinite(melFeatures).all().item(Bool.self) else {
+            throw .invalidRequestStructure(details: "qwen3_asr melFeatures must be non-empty and finite")
+        }
         let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
         let logits = try predictTimestampLogits(inputIds: ids, melFeatures: melFeatures)
         guard ids.dim(0) == 1 else {
@@ -241,8 +258,11 @@ extension Qwen3ASRModel {
             resolvedWords = (0 ..< (positions.count / 2)).map { "word_\($0)" }
         }
         guard !positions.isEmpty else { return (logits, []) }
-        let selected = logits[0].take(MLXArray(positions.map(Int32.init)), axis: 0)
-        let predicted = argMax(selected.asType(.float32), axis: -1).asType(.int32).asArray(Int32.self).map(Int.init)
+        let selected = logits[0].take(MLXArray(positions.map(Int32.init)), axis: 0).asType(.float32)
+        guard MLX.isFinite(selected).all().item(Bool.self) else {
+            throw .nonFiniteLogits
+        }
+        let predicted = argMax(selected, axis: -1).asType(.int32).asArray(Int32.self).map(Int.init)
         let timestamps = try Qwen3ForcedAlignmentCore.decodeWordTimestamps(
             classIndices: predicted,
             words: resolvedWords,
@@ -291,7 +311,13 @@ extension Qwen3ASRModel: SpeechRecognitionModel {
             )
         }
         guard !audio.isEmpty else { return "" }
-        let frames = max(1, (audio.count + WhisperAudio.hopLength - 1) / WhisperAudio.hopLength)
+        guard audio.count <= AudioChunk.maxResampledSamples else {
+            throw BasaltError.invalidRequestStructure(details: "qwen3_asr audio exceeds maximum sample count \(AudioChunk.maxResampledSamples)")
+        }
+        guard audio.allSatisfy(\.isFinite) else {
+            throw BasaltError.invalidRequestStructure(details: "qwen3_asr audio contains non-finite samples")
+        }
+        let frames = max(1, (audio.count - 1) / WhisperAudio.hopLength + 1)
         let filters = WhisperAudio.melFilters(count: configuration.audioConfig.numMelBins)
         let mel = WhisperAudio.logMel(audio[...], filters: filters, frames: frames)
             .transposed(1, 0)

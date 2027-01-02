@@ -313,6 +313,10 @@ extension CATSoupTrainer {
         samples: [CalibrationSample],
         config: CATSoupConfig
     ) throws(BasaltError) -> [Float] {
+        let root: Module = model
+        let wasTraining = root.training
+        root.train(true)
+        defer { root.train(wasTraining) }
         let optimizer = AdamW(learningRate: config.learningRate)
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             [batchLoss(model: model, batch: batch)]

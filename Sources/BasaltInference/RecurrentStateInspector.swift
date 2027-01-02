@@ -137,6 +137,7 @@ public enum RecurrentStateInspector: Sendable {
         if cache is ConvolutionStatesCache { return "conv_states" }
         if cache is ArraysCache { return "arrays" }
         if cache is AliceAIKDACache { return "kda" }
+        if cache is GigaChat4LinearCache { return "linear" }
         if cache is Qwen4GDNCache { return "gdn" }
         if let xlstm = cache as? XLSTMLayerCache {
             return xlstm.kind == .slstm ? "xlstm_slstm" : "xlstm_mlstm"
@@ -159,11 +160,22 @@ public enum RecurrentStateInspector: Sendable {
         cache is BatchRotatingKVCache
             || cache is BatchKVCache
             || cache is EvictingKVCache
-            || cache is Inkling2WindowKVCache
             || cache is GaugeRoPEKVCache
             || cache.isIndexedSnapshotLayer
             || cache is CacheList
             || cache is PagedKVCache
             || cache is PHOTONLevelCache
+            || isModelAttentionCache(cache)
+    }
+
+    private static func isModelAttentionCache(_ cache: any KVCache) -> Bool {
+        cache is Qwen4QSACache
+            || cache is Inkling2WindowKVCache
+            || cache is Inkling2FP8KVCache
+            || cache is Inkling2ZeroWrapSWACache
+            || cache is MirageKVCache
+            || cache is CSAHCAKVCache
+            || cache is LumineSASHKVCache
+            || cache is DFlashRingKVCache
     }
 }

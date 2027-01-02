@@ -151,10 +151,11 @@ struct LTX25DenoiseGeometry: Sendable {
 
     init(ctx: LTX25RunContext, realCfg: LTX25RealConfig) {
         let tScale = max(1, realCfg.vaeScaleFactors.first ?? 8)
-        let sScale = max(1, realCfg.vaeScaleFactors.last ?? 32)
+        let hScale = max(1, realCfg.vaeScaleFactors.count > 1 ? realCfg.vaeScaleFactors[1] : 32)
+        let wScale = max(1, realCfg.vaeScaleFactors.last ?? 32)
         self.fLat = max(1, (max(0, ctx.request.frames - 1) / tScale) + 1)
-        self.hLat = max(1, ctx.request.height / sScale)
-        self.wLat = max(1, ctx.request.width / sScale)
+        self.hLat = max(1, ctx.request.height / hScale)
+        self.wLat = max(1, ctx.request.width / wScale)
         let reqFPS = max(1, ctx.request.fps)
         self.fps = Float(reqFPS)
         let durationSec = Double(ctx.request.frames) / Double(reqFPS)

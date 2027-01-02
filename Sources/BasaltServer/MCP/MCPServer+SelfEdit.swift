@@ -467,8 +467,17 @@ extension MCPServer {
         return try paths.map { rawPath throws(MCPFailure) in
             let dir = try validatedSelfEditDirectory(rawPath, label: "baseAdapters", allowedRoots: allowedRoots)
             let programURL = dir.appending(component: "edit.json")
-            guard let data = try? Data(contentsOf: programURL),
-                  let program = try? JSONDecoder().decode(EditProgram.self, from: data) else {
+            let data: Data
+            do throws(BasaltError) {
+                data = try VerifyPathPolicy.readRegularFile(
+                    programURL.path,
+                    allowedRoots: allowedRoots,
+                    maxBytes: Self.maxSelfEditDatasetBytes
+                )
+            } catch {
+                throw .invalidParams("baseAdapters entry '\(rawPath)' is missing a valid edit.json")
+            }
+            guard let program = try? JSONDecoder().decode(EditProgram.self, from: data) else {
                 throw .invalidParams("baseAdapters entry '\(rawPath)' is missing a valid edit.json")
             }
             guard program.approval == .approved else {

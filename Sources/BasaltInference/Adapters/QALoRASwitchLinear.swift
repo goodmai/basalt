@@ -201,6 +201,27 @@ public enum QALoRASwitchMath: Sendable {
             groupSize: source.groupSize, bits: source.bits, mode: source.mode, globalScale: snap.globalScale
         )
     }
+
+    static func repackQuantizedSwitch(
+        merged: MLXArray,
+        snapshot: SwitchParameterSnapshot,
+        source: QuantizedSwitchLinear
+    ) -> QuantizedSwitchLinear {
+        let typed = merged.asType(computeType(of: source))
+        if source.mode == .nvfp4, source.globalScale != nil {
+            let (wq, scales, nextGS) = WeightConverter.quantizedNVFP4(typed)
+            return QuantizedSwitchLinear(
+                weight: wq, scales: scales, biases: nil, bias: snapshot.bias,
+                inputDims: snapshot.shape.inputDims, outputDims: snapshot.shape.outputDims,
+                numExperts: snapshot.shape.numExperts, groupSize: source.groupSize,
+                bits: source.bits, mode: source.mode, globalScale: nextGS
+            )
+        }
+        return QuantizedSwitchLinear(
+            buildDenseSwitch(snapshot, weight: typed),
+            groupSize: source.groupSize, bits: source.bits, mode: source.mode, globalScale: source.globalScale
+        )
+    }
 }
 
 public final class QALoRASwitchLinear: SwitchLinear, QALoRASwitchAdapterLayer {
@@ -330,12 +351,8 @@ public final class QuantizedQALoRASwitchLinear: QuantizedSwitchLinear, QALoRASwi
                 preconditionFailure("qalora_switch: supportsZeroDequantMerge diverged from fusedZeroDequant: \(error)")
             }
         }
-        let merged = (QALoRASwitchMath.dequantizeSwitch(self, snapshot: snapshot) + materializeDeltaWeight())
-            .asType(QALoRASwitchMath.computeType(of: self))
-        return QuantizedSwitchLinear(
-            QALoRASwitchMath.buildDenseSwitch(snapshot, weight: merged),
-            groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale
-        )
+        let merged = QALoRASwitchMath.dequantizeSwitch(self, snapshot: snapshot) + materializeDeltaWeight()
+        return QALoRASwitchMath.repackQuantizedSwitch(merged: merged, snapshot: snapshot, source: self)
     }
 
     public func reverted() -> Module {

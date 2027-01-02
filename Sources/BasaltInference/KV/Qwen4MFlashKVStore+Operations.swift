@@ -49,9 +49,15 @@ public final class Qwen4MFlashKVStore {
 
     public func prepareWrite(layer: Int, pos0: Int, count: Int) throws(BasaltError) -> [Int32] {
         guard layer >= 0, layer < layers.count, count > 0 else { return [] }
-        layers[layer].bumpEpoch()
+        guard pos0 >= 0, pos0 <= config.maxCells, count <= config.maxCells - pos0 else {
+            throw .invalidRequestStructure(details: "mflashkv: write pos0=\(pos0) count=\(count) exceeds maxCells \(config.maxCells)")
+        }
         let b0 = pos0 / config.blockCells
         let b1 = (pos0 + count - 1) / config.blockCells
+        guard b1 - b0 + 1 <= config.hotBlockCount else {
+            throw .invalidRequestStructure(details: "mflashkv: write spans \(b1 - b0 + 1) blocks, exceeding hot pool \(config.hotBlockCount)")
+        }
+        layers[layer].bumpEpoch()
         var flushJobs: [MFlashIOJob] = []
         var partialSlots: [Int] = []
         for b in b0 ... b1 {

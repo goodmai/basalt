@@ -172,7 +172,7 @@ public enum StepJEPARolloutEngine {
             return weight.dim(-1)
         }
         if let embed = StepJEPAForward.childModule(of: backbone, key: "embed_tokens") as? Embedding {
-            return embed.weight.dim(-1)
+            return embed.shape.1
         }
         let oneToken = tokens.ndim >= 2 ? tokens[0 ..< 1, 0 ..< 1] : tokens[0 ..< 1]
         return LeJEPABackbone.encode(model: model, inputIds: oneToken, isCausal: true).hiddenStates?.dim(-1)

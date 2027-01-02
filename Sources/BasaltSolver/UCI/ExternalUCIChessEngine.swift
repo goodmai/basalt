@@ -42,8 +42,9 @@ public enum UCIChessScore: Sendable, Codable, Equatable {
         case .cp(let value):
             return value
         case .mate(let plies):
-            let sign = plies >= 0 ? 1 : -1
-            return sign * max(1, mateValue - abs(plies) * 100)
+            let penalty = plies.magnitude > UInt(Int.max / 100) ? Int.max : Int(plies.magnitude) * 100
+            let clamped = max(1, mateValue > penalty ? mateValue - penalty : 1)
+            return plies >= 0 ? clamped : -clamped
         }
     }
 }
@@ -578,8 +579,9 @@ private extension ExternalUCIChessEngine {
     }
 
     func searchTimeout(for limits: UCIChessSearchLimits) -> Duration {
-        let baseMs = limits.moveTimeMs ?? config.defaultLimits.moveTimeMs ?? config.handshakeTimeoutMs
-        return .milliseconds(max(25, baseMs + max(20, config.searchTimeoutPaddingMs)))
+        let baseMs = max(0, limits.moveTimeMs ?? config.defaultLimits.moveTimeMs ?? config.handshakeTimeoutMs)
+        let (sum, overflow) = baseMs.addingReportingOverflow(max(20, config.searchTimeoutPaddingMs))
+        return .milliseconds(overflow ? Int.max : max(25, sum))
     }
 
     func resolvedLimits(for request: LichessMoveRequest) -> UCIChessSearchLimits {

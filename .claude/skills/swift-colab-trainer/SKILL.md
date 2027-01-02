@@ -30,7 +30,10 @@ Zero external SwiftPM dependencies (verified on macOS Swift 6.4; designed for Ub
 | `Sources/ColabTrainerRuntime/TrainerOrchestratorLoop.swift` | Restart resume (`.train`/`.finetune`), rollback retry from known-good snapshot, monotonic pre-step deadline checks across all 4 modes |
 | `Sources/ColabTrainerRuntime/DefaultAdapterRegistry.swift` | Maps JSON `AdapterSelection` to concrete `TrainerDependencies` |
 | `Sources/BasaltColabTrainerCLI/main.swift` | `basalt-colab-trainer` CLI + async-signal-safe `SIGTERM`/`SIGINT` flag |
-| `Tests/ColabTrainerTests/ColabTrainerTests.swift` | Swift Testing suite for core invariants, crypto vectors, corruption detection, spool replay, and DI hot-swap |
+| `Tests/ColabTrainerTests/ColabTrainerCoreTests.swift` | Core invariants (`TrainerConfig`, `RetryPolicy`, `CircuitBreakerState`, `NumericalWatchdog`, `ChampionGuard`) |
+| `Tests/ColabTrainerTests/ColabTrainerStorageAndTelemetryTests.swift` | SHA-256/HMAC crypto vectors, checkpoint integrity/symlinks, WAL spool replay, `dryRun` isolation |
+| `Tests/ColabTrainerTests/ColabTrainerOrchestratorAndSubprocessTests.swift` | `BoundedSubprocess`, CUDA IPC worker, resume/rollback, DI `reconfigure` hot-swap |
+| `Tests/ColabTrainerTests/ColabTrainerHardeningTests.swift` | Restart `generationID`, rollback-loop abort, FIFO/infinity/tamper hardening |
 | `configs/*.json` | Ready-to-edit presets for `train`, `finetune`, `telemetry`, and `bench` |
 | `scripts/build_linux_x86_64.sh` | 3-tier Linux `x86_64` cross-builder (`auto|static-sdk|docker|colab-remote`) |
 | `scripts/deploy_and_run_colab.sh` | Supervised Colab launcher with `SIGTERM` forwarding and bounded restarts |

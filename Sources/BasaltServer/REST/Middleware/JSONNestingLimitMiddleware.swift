@@ -43,7 +43,11 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var smallControlPaths: Set<String> {
-        ["/v1/models/download", "/v1/models/publish", "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap"]
+        ["/v1/models/download", "/v1/models/publish", "/v1/models/sleep", "/v1/models/wake"]
+    }
+
+    private static var memoryCapPaths: Set<String> {
+        ["/v1/memory/cap", "/v1/vram", "/v1/memory/elastic"]
     }
 
     private static var containerTransferPaths: Set<String> {
@@ -138,45 +142,6 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             || normalized == "/v1/decide"
     }
 
-    private static var exactBodyLimitGroups: [(Set<String>, Int)] {
-        [
-            (Set(["/admin/api/simple/selection"]), SimpleSelectionController.bodyLimit),
-            (Set(["/admin/api/pro/audit/runs"]), AuditRecords.maxBytes),
-            (mediaBodyPaths, Self.bodyLimit),
-            (smallControlPaths, ModelsHubController.bodyLimit),
-            (containerTransferPaths, ContainersController.bodyLimit),
-            (audioSynthesisPaths, AudioSpeechController.bodyLimit),
-            (audioDuplexPaths, AudioDuplexController.bodyLimit),
-            (convertPaths, ModelsConvertController.bodyLimit),
-            (composeAdapterPaths, ModelsComposeController.bodyLimit),
-            (composeControlPaths, ComposeController.bodyLimit),
-            (graphQLPaths, GraphQLController.bodyLimit),
-            (rewardSHAPPaths, XrayController.rewardSHAPBodyLimit),
-            (xrayCircuitPaths, XrayController.circuitBodyLimit),
-            (xrayInteractionsPaths, XrayController.interactionsBodyLimit),
-            (faithfulnessPaths, XrayController.faithfulnessBodyLimit),
-            (vlmAttributionPaths, XrayController.vlmBodyLimit),
-            (verifyPaths, XrayController.verifyBodyLimit),
-            (dataValuationPaths, TrainingValuationController.bodyLimit),
-            (oneMBPaths, 1024 * 1024),
-        ] + xrayWave14Paths
-    }
-
-    private static var prefixBodyLimitRules: [(String, Int)] {
-        [
-            ("/admin/api/labs/campaigns/", LabsCampaignsController.bodyLimit),
-            ("/admin/api/pro/surgery/", ProObservabilityController.bodyLimit),
-            ("/admin/api/pro/audit/", ProObservabilityController.bodyLimit),
-            ("/admin/api/compose/blocks/", WebAdminController.bodyLimit),
-            ("/admin/api/studio/", WebAdminController.bodyLimit),
-            ("/admin/api/", WebAdminController.bodyLimit),
-            ("/api/v1/datasets/", DatasetsCatalogController.maxBodyBytes),
-            ("/v1/images/", ImagesController.bodyLimit),
-            ("/v1/videos/", VideoGenerationController.bodyLimit),
-            ("/v1/mcp/approvals", ModelsHubController.bodyLimit),
-        ]
-    }
-
     private static func prefixBodyLimit(for normalized: String) -> Int? {
         if let match = prefixBodyLimitRules.first(where: { normalized.hasPrefix($0.0) }) { return match.1 }
         if isPipelinePath(normalized) { return PipelineController.bodyLimit }
@@ -193,5 +158,66 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
 
     static func badRequest(_ message: String, path: String = "/v1/chat/completions") -> Response {
         ProviderErrorResponse.response(status: .badRequest, message: message, path: path)
+    }
+}
+
+private extension JSONNestingLimitMiddleware {
+    static var exactBodyLimitGroups: [(Set<String>, Int)] {
+        [
+            (Set(["/admin/api/simple/selection"]), SimpleSelectionController.bodyLimit),
+            (Set(["/admin/api/pro/audit/runs"]), AuditRecords.maxBytes),
+            (mediaBodyPaths, Self.bodyLimit),
+            (smallControlPaths, ModelsHubController.bodyLimit),
+            (memoryCapPaths, MemoryCapController.bodyLimit),
+            (containerTransferPaths, ContainersController.bodyLimit),
+            (audioSynthesisPaths, AudioSpeechController.bodyLimit),
+            (audioDuplexPaths, AudioDuplexController.bodyLimit),
+            (convertPaths, ModelsConvertController.bodyLimit),
+            (composeAdapterPaths, ModelsComposeController.bodyLimit),
+            (composeControlPaths, ComposeController.bodyLimit),
+            (graphQLPaths, GraphQLController.bodyLimit),
+            (rewardSHAPPaths, XrayController.rewardSHAPBodyLimit),
+            (xrayCircuitPaths, XrayController.circuitBodyLimit),
+            (xrayInteractionsPaths, XrayController.interactionsBodyLimit),
+            (faithfulnessPaths, XrayController.faithfulnessBodyLimit),
+            (vlmAttributionPaths, XrayController.vlmBodyLimit),
+            (verifyPaths, XrayController.verifyBodyLimit),
+            (dataValuationPaths, TrainingValuationController.bodyLimit),
+            (oneMBPaths, 1024 * 1024),
+        ] + xrayWave14Paths + waveExtensionExactLimits
+    }
+
+    static var prefixBodyLimitRules: [(String, Int)] {
+        [
+            ("/admin/api/labs/campaigns/", LabsCampaignsController.bodyLimit),
+            ("/admin/api/pro/surgery/", ProObservabilityController.bodyLimit),
+            ("/admin/api/pro/audit/", ProObservabilityController.bodyLimit),
+            ("/admin/api/compose/blocks/", WebAdminController.bodyLimit),
+            ("/admin/api/studio/", WebAdminController.bodyLimit),
+            ("/admin/api/", WebAdminController.bodyLimit),
+            ("/api/v1/datasets/", DatasetsCatalogController.maxBodyBytes),
+            ("/api/v1/publish/postiz/", PostizController.jsonBodyLimit),
+            ("/api/v1/adapters/vikado/", VikadoController.bodyLimit),
+            ("/api/v1/adapters/cutstorm/", CutStormController.bodyLimit),
+            ("/v1/audio/live/", QwenAudio4LiveController.bodyLimit),
+            ("/v1/images/", ImagesController.bodyLimit),
+            ("/v1/videos/", VideoGenerationController.bodyLimit),
+            ("/v1/mcp/approvals", ModelsHubController.bodyLimit),
+        ]
+    }
+
+    static var waveExtensionExactLimits: [(Set<String>, Int)] {
+        [
+            (Set([QwenAudioDecisionAndAlignController.alignmentsPath, QwenAudioDecisionAndAlignController.decisionsPath]), QwenAudioDecisionAndAlignController.bodyLimit),
+            (Set([GuardrailsController.scorePath, GuardrailsController.envoyExtAuthzPath]), GuardrailsController.singleBodyLimit),
+            (Set([GuardrailsController.batchPath]), GuardrailsController.batchBodyLimit),
+            (Set([MicroJevController.classifyPath, MicroJevController.routePath]), MicroJevController.bodyLimit),
+            (Set([CaleCartridgesController.swapPath, CaleCartridgesController.composePath, "/v1/cartridges/activate"]), CaleCartridgesController.bodyLimit),
+            (Set([CaleEpistemicController.fullPath]), CaleEpistemicController.bodyLimit),
+            (Set([Monograph10ComposeController.planPath, Monograph10ComposeController.verifyPath]), Monograph10ComposeController.bodyLimit),
+            (Set([WorldAndCutsceneController.simReadyInspectPath, WorldAndCutsceneController.jepaStepPath, WorldAndCutsceneController.cutsceneGatePath]), WorldAndCutsceneController.bodyLimit),
+            (Set([SolverChessController.analyzePath, SolverChessController.gauntletPath]), SolverChessController.bodyLimit),
+            (Set(["/v1/tokenize", "/v1/detokenize"]), TokenizeController.maxBodyBytes),
+        ]
     }
 }

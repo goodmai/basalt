@@ -48,6 +48,13 @@ public struct DecodedSwitchProjection {
 
 public enum QuantizedProjectionCodec {
     public static func detachedCopy(_ array: MLXArray) -> MLXArray {
+        if array.dtype == .float64 {
+            return Device.withDefaultDevice(.cpu) {
+                let copy = stopGradient(array + MLXArray(0, dtype: .float64))
+                eval(copy)
+                return copy
+            }
+        }
         let zero = MLXArray(0, dtype: array.dtype)
         let copy = stopGradient(array + zero)
         eval(copy)
@@ -260,6 +267,13 @@ extension QuantizedProjectionCodec {
     }
 
     public static func toDoubles(_ array: MLXArray) -> [Double] {
+        if array.dtype == .float64 {
+            return Device.withDefaultDevice(.cpu) {
+                let flat = array.reshaped([-1])
+                eval(flat)
+                return flat.asArray(Double.self)
+            }
+        }
         let flat = array.asType(.float32).reshaped([-1])
         eval(flat)
         return flat.asArray(Float.self).map(Double.init)
@@ -274,13 +288,18 @@ extension QuantizedProjectionCodec {
     public static func formatLabel(for spec: ProjectionQuantSpec?) -> String {
         spec?.label ?? "dense"
     }
+}
 
+extension QuantizedProjectionCodec {
     public static func appendQuantizedLinearRows(
         base: QuantizedLinear,
         newRows: MLXArray,
         mergedBias: MLXArray?,
         scale: Float = 1.0
     ) throws(BasaltError) -> QuantizedLinear? {
+        guard scale.isFinite, scale != 0 else {
+            throw .invalidRequestStructure(details: "projection scale must be finite and non-zero")
+        }
         guard base.mode != .nvfp4, base.globalScale == nil else { return nil }
         let invScale: Float = 1.0 / scale
         let rawNew = scale == 1.0 ? newRows.asType(.float32) : (newRows.asType(.float32) * invScale)
@@ -317,6 +336,9 @@ extension QuantizedProjectionCodec {
         mergedBias: MLXArray?,
         scale: Float = 1.0
     ) throws(BasaltError) -> QuantizedSwitchLinear? {
+        guard scale.isFinite, scale != 0 else {
+            throw .invalidRequestStructure(details: "switch projection scale must be finite and non-zero")
+        }
         guard base.mode != .nvfp4, base.globalScale == nil else { return nil }
         let params = Dictionary(uniqueKeysWithValues: base.parameters().flattened())
         guard let oldW = params["weight"], let oldS = params["scales"] else { return nil }

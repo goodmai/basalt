@@ -141,7 +141,7 @@ package struct ULMFiTController: Sendable {
         }
         model.freeze()
         applyFilteredFreeze(to: model, peftKeys: nil) { fullKey, module in
-            if module is any Quantized { return false }
+            if FullRankTrainer.isQuantizedModule(module) { return false }
             return DiscriminativeLRConfig.depthBucket(forKey: fullKey, layerCount: count) >= minDepth
         }
     }
@@ -157,7 +157,7 @@ package struct ULMFiTController: Sendable {
         isUnfrozen: (String, Module) -> Bool
     ) {
         model.visit { path, module in
-            if peftKeys == nil, module is any Quantized { return }
+            if peftKeys == nil, FullRankTrainer.isQuantizedModule(module) { return }
             let ownKeys = ownParameterNames(of: module)
             guard !ownKeys.isEmpty else { return }
             var toUnfreeze: [String] = []

@@ -107,7 +107,7 @@ public final class QuantizedREDLinear: QuantizedLinear, ParameterEfficientLayer 
     }
 
     public func materializeDeltaWeight() -> MLXArray {
-        REDMath.materializeWeightDelta(baseWeight: SpectralLoRAMath.baseDenseWeight(of: self), lScale: lScale)
+        REDMath.materializeWeightDelta(baseWeight: baseExtras.baseDenseWeight(of: self), lScale: lScale)
     }
 
     public func fused() -> Module {

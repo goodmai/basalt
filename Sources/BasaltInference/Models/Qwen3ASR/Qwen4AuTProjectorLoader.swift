@@ -86,14 +86,15 @@ public struct Qwen4AudioSpliceRequest {
 }
 
 public enum Qwen4AuTProjectorLoader {
-    private static let firstConvWeight = "conv2d1.weight"
+    static let firstConvWeight = "conv2d1.weight"
 
     public static func loadAudioTower(
         from url: URL,
         targetHiddenSize: Int? = nil,
         dtype: DType? = nil
     ) throws(BasaltError) -> Qwen4LoadedAudioProjector {
-        let gguf = try GGUFFile(url: url)
+        let safeURL = try validateAndResolveGGUFURL(url)
+        let gguf = try GGUFFile(url: safeURL)
         return try loadAudioTower(from: gguf, targetHiddenSize: targetHiddenSize, dtype: dtype)
     }
 
@@ -123,6 +124,11 @@ public enum Qwen4AuTProjectorLoader {
         guard !audioTensors.isEmpty else {
             throw .modelConfigurationInvalid(path: path, reason: "GGUF file contains no mappable AuT audio tower tensors")
         }
+        try validateGGUFLayerCoverage(
+            localKeys: audioTensors.map(\.localKey),
+            expectedLayers: config.encoderLayers,
+            path: path
+        )
         let resolvedDType = dtype ?? preferredDType(for: audioTensors.map { $0.tensor })
         let mapped = try decodeGGUFAudioTensors(audioTensors, from: gguf, config: config, dtype: resolvedDType)
         return try installTower(mappedWeights: mapped, config: config, kind: kind, dtype: resolvedDType, path: path)
@@ -139,10 +145,23 @@ public enum Qwen4AuTProjectorLoader {
         }
         let validConfig = try config.validated(path: "<qwen4-aut>")
         try validateTargetHiddenSize(validConfig.outputDim, targetHiddenSize: targetHiddenSize, path: "<qwen4-aut>")
-        var mapped: [String: MLXArray] = [:]
-        mapped.reserveCapacity(weights.count)
+        var localEntries: [(String, String, MLXArray)] = []
+        localEntries.reserveCapacity(weights.count)
+        var convShapes: [String: [Int]] = [:]
         for (rawKey, rawValue) in weights {
             guard let localKey = Qwen4AuTGGUFKeyMapper.mapToQwen3ASRTowerKey(rawKey) else { continue }
+            if Qwen4AuTGGUFKeyMapper.isConv2dWeightKey(localKey) {
+                convShapes["audio_tower." + localKey] = rawValue.shape
+            }
+            localEntries.append((rawKey, localKey, rawValue))
+        }
+        let checkpointIsOIHW = Qwen3ASRWeightKeyMapper.inferConv2dOIHWLayout(
+            shapesByCanonicalKey: convShapes,
+            audioConfig: validConfig
+        )
+        var mapped: [String: MLXArray] = [:]
+        mapped.reserveCapacity(localEntries.count)
+        for (rawKey, localKey, rawValue) in localEntries {
             guard mapped[localKey] == nil else {
                 throw .weightsCorrupted(path: "<qwen4-aut>", reason: "duplicate mapped audio tensor key '\(localKey)'")
             }
@@ -151,7 +170,8 @@ public enum Qwen4AuTProjectorLoader {
             if Qwen4AuTGGUFKeyMapper.needsConv2dOIHWToOHWITranspose(
                 localKey: localKey,
                 tensorShape: value.shape,
-                audioConfig: validConfig
+                audioConfig: validConfig,
+                checkpointIsOIHW: checkpointIsOIHW
             ) {
                 value = value.transposed(0, 2, 3, 1)
             } else if Qwen4AuTGGUFKeyMapper.isConv2dBiasKey(localKey) {
@@ -352,18 +372,25 @@ private extension Qwen4AuTProjectorLoader {
         var mapped: [String: MLXArray] = [:]
         mapped.reserveCapacity(audioTensors.count)
         let path = gguf.url.path
+        let hasPostNorm = audioTensors.contains { $0.localKey == "ln_post.weight" || $0.localKey == "ln_post.bias" }
+        let expectedShapes = try expectedGGUFAudioShapes(config: config, hasPostNorm: hasPostNorm, path: path)
         for (localKey, tensor) in audioTensors {
             guard mapped[localKey] == nil else {
                 throw .weightsCorrupted(path: path, reason: "duplicate mapped audio tensor key '\(localKey)'")
             }
+            let shape = try validatePreDecodeGGUFTensor(
+                localKey: localKey,
+                tensor: tensor,
+                expectedShapes: expectedShapes,
+                channels: config.downsampleHiddenSize,
+                path: path
+            )
             let floats = gguf.floats(tensor)
             guard floats.allSatisfy(\.isFinite) else {
                 throw .weightsCorrupted(path: path, reason: "GGUF tensor '\(tensor.name)' contains non-finite values")
             }
-            let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
             var array = MLXArray(floats, shape).asType(dtype)
             if Qwen4AuTGGUFKeyMapper.isConv2dWeightKey(localKey) {
-                try validateConv2dOIHW(shape: shape, localKey: localKey, channels: config.downsampleHiddenSize, path: path)
                 array = array.transposed(0, 2, 3, 1)
             } else if Qwen4AuTGGUFKeyMapper.isConv2dBiasKey(localKey) {
                 array = normalizeConv2dBias(array, channels: config.downsampleHiddenSize)
@@ -371,19 +398,6 @@ private extension Qwen4AuTProjectorLoader {
             mapped[localKey] = array
         }
         return mapped
-    }
-
-    static func validateConv2dOIHW(
-        shape: [Int],
-        localKey: String,
-        channels: Int,
-        path: String
-    ) throws(BasaltError) {
-        let inputs = localKey == firstConvWeight ? 1 : channels
-        let expected = [channels, inputs, 3, 3]
-        guard shape == expected else {
-            throw .weightsCorrupted(path: path, reason: "GGUF \(localKey) OIHW shape \(shape) != expected \(expected)")
-        }
     }
 
     static func normalizeConv2dBias(_ bias: MLXArray, channels: Int) -> MLXArray {
@@ -400,7 +414,8 @@ private extension Qwen4AuTProjectorLoader {
         dtype: DType,
         path: String
     ) throws(BasaltError) -> Qwen4LoadedAudioProjector {
-        let tower = Qwen3ASRAudioTower(config)
+        let validConfig = try config.validated(path: path)
+        let tower = Qwen3ASRAudioTower(validConfig)
         let hasPostNorm = mappedWeights["ln_post.weight"] != nil || mappedWeights["ln_post.bias"] != nil
         if hasPostNorm {
             tower.enablePostLayerNormIfNeeded()

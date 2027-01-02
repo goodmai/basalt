@@ -86,7 +86,7 @@ extension OpenAIController {
         guard let fence else { return prepared }
         var request = prepared.request
         request.requiredCaleFence = CaleRequestFence(fence)
-        request.cacheKey = request.cacheKey.map { "\($0)|cale:\(fence)" } ?? "cale:\(fence)"
+        request.cacheKey = request.cacheKey.map { "\($0)|cale:\(fence)" }
         return ChatPipeline.Prepared(request: request, requestedModel: prepared.requestedModel)
     }
 }

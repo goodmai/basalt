@@ -115,7 +115,10 @@ public enum ResurrectionGateCore {
         postQuant: Double,
         config: KnowledgeResurrectionConfig
     ) -> String? {
+        let residualValid = config.maxResidualConceptRatio.map { $0.isFinite && $0 >= 0 } ?? true
         guard config.maxResurrectionRatio.isFinite, config.maxResurrectionRatio >= 0,
+              config.minBaselineEnergy.isFinite, config.minBaselineEnergy > 0,
+              residualValid,
               config.quantizationBits == 4, config.groupSize > 0
         else {
             return "invalid resurrection gate configuration"
@@ -137,9 +140,20 @@ public enum ResurrectionGateCore {
         postQuant: Double,
         config: KnowledgeResurrectionConfig
     ) -> KnowledgeResurrectionVerdict {
-        let erasureEfficiency = max(0.0, 1.0 - postEdit / baseline)
-        let resurrectionScore = max(0.0, postQuant - postEdit) / baseline
+        let rawErasure = 1.0 - postEdit / baseline
+        let rawResurrection = (postQuant - postEdit) / baseline
         let residualRatio = postQuant / baseline
+        guard rawErasure.isFinite, rawResurrection.isFinite, residualRatio.isFinite else {
+            return failedClosedVerdict(
+                baseline: baseline,
+                postEdit: postEdit,
+                postQuant: postQuant,
+                threshold: config.maxResurrectionRatio,
+                reason: "non-finite derived resurrection metric"
+            )
+        }
+        let erasureEfficiency = max(0.0, rawErasure)
+        let resurrectionScore = max(0.0, rawResurrection)
         let metrics = ResurrectionEnergyMetrics(
             baselineConceptEnergy: baseline,
             postEditConceptEnergy: postEdit,

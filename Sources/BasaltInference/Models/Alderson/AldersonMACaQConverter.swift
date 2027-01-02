@@ -95,6 +95,7 @@ package enum AldersonMACaQConverter {
         onStep: ((String) -> Void)? = nil
     ) throws -> (summary: MACaQSummary, macaqManifest: [String: MACaQLayerSpec], embeddingQuant: BaseConfiguration.Quantization?) {
         let startClock = ContinuousClock.now
+        try validateConversionOptions(targetMode: targetMode, options: options)
         model.train(false)
         let targets = eligibleEncoderLinears(in: model, mode: targetMode)
         let boxes = try captureEncoderHessians(model: model, targets: targets, batches: calibrationBatches)
@@ -114,6 +115,7 @@ package enum AldersonMACaQConverter {
         let embSpec = try quantizeEmbeddingIfEligible(
             model: model, targetMode: targetMode,
             enabled: options.quantizeEmbedding, overrideGroupSize: options.embeddingGroupSize)
+        model.invalidateCompiledTraces()
         eval(model)
         let calTokens = calibrationBatches.reduce(0) { $0 + $1.ids.size }
         let elapsed = ContinuousClock.now - startClock
@@ -135,6 +137,7 @@ package enum AldersonMACaQConverter {
         options: AldersonMACaQOptions = AldersonMACaQOptions(),
         onStep: (@Sendable (String) -> Void)? = nil
     ) async throws -> (summary: MACaQSummary, shards: Int, bytesAfter: Int) {
+        try validateConversionOptions(targetMode: targetMode, options: options)
         try QTIPNativeLoader.validateOutput(source: source, output: output)
         let model = try AldersonLoader.loadModel(from: source)
         let batches = try await buildCalibrationBatches(
@@ -146,6 +149,46 @@ package enum AldersonMACaQConverter {
             model: model, macaqManifest: res.macaqManifest, embeddingQuant: res.embeddingQuant,
             alpha: options.config.alpha, source: source, output: output)
         return (res.summary, written.shards, written.bytes)
+    }
+    package static func validateConversionOptions(
+        targetMode: MACaQTargetMode,
+        options: AldersonMACaQOptions
+    ) throws(BasaltError) {
+        switch targetMode {
+        case .affine(let bits, let groupSize):
+            guard [2, 3, 4].contains(bits) else {
+                throw .invalidRequestStructure(
+                    details: "alderson macaq affine bits must be 2, 3, or 4, got \(bits)")
+            }
+            guard [32, 64, 128].contains(groupSize) else {
+                throw .invalidRequestStructure(
+                    details: "alderson macaq affine group size must be 32, 64, or 128, got \(groupSize)")
+            }
+        case .mxfp4:
+            break
+        case .learnedLevels, .vectorCodebook, .vectorCodebookV2:
+            throw .invalidRequestStructure(
+                details: "alderson macaq converter supports affine (2/3/4-bit) and mxfp4 modes, got '\(targetMode.label)'")
+        }
+        guard options.config.alpha.isFinite else {
+            throw .invalidRequestStructure(details: "alderson macaq alpha must be finite")
+        }
+        guard options.config.ridge.isFinite, options.config.ridge >= 0 else {
+            throw .invalidRequestStructure(details: "alderson macaq ridge must be finite and non-negative")
+        }
+        let block = options.config.hadamardBlock
+        guard block > 0, (block & (block - 1)) == 0, block <= MACaQFusedKernels.maxSingleSimdHadamard else {
+            throw .invalidRequestStructure(
+                details: "alderson macaq hadamard block must be a power of two in 1...\(MACaQFusedKernels.maxSingleSimdHadamard), got \(block)")
+        }
+        guard options.config.maxFlipIterations >= 0 else {
+            throw .invalidRequestStructure(
+                details: "alderson macaq maxFlipIterations must be non-negative, got \(options.config.maxFlipIterations)")
+        }
+        if let groupSize = options.embeddingGroupSize, ![32, 64, 128].contains(groupSize) {
+            throw .invalidRequestStructure(
+                details: "alderson embedding group size \(groupSize) must be one of 32, 64, or 128")
+        }
     }
 }
 
@@ -183,6 +226,7 @@ private extension AldersonMACaQConverter {
         var swapped: [(String, Module)] = []
         defer {
             for (path, orig) in swapped { try? PVTuner.swapModule(path, with: orig, in: model) }
+            if !swapped.isEmpty { model.invalidateCompiledTraces() }
         }
         for item in targets {
             let box = MACaQHessianBox(inFeatures: item.inFeatures)
@@ -190,6 +234,7 @@ private extension AldersonMACaQConverter {
             try PVTuner.swapModule(item.path, with: AldersonHessianCaptureLinear(inner: item.linear, box: box), in: model)
             swapped.append((item.path, item.linear))
         }
+        if !swapped.isEmpty { model.invalidateCompiledTraces() }
         for batch in batches {
             let (emb, logit) = model.encode(inputIds: batch.ids, attentionMask: batch.mask)
             eval(emb, logit)
@@ -265,7 +310,7 @@ private extension AldersonMACaQConverter {
         let dims = model.encoder.emb.weight.dim(-1)
         let defaultGroup = dims.isMultiple(of: 32) ? min(targetMode.groupSize, 32) : targetMode.groupSize
         let groupSize = overrideGroupSize ?? defaultGroup
-        guard dims.isMultiple(of: groupSize), [2, 3, 4, 8].contains(targetMode.bits) else { return nil }
+        guard [32, 64, 128].contains(groupSize), dims.isMultiple(of: groupSize), [2, 3, 4, 8].contains(targetMode.bits) else { return nil }
         let saveDType: DType = model.encoder.emb.weight.dtype == .float16 ? .float16 : .bfloat16
         let qEmb = QuantizedEmbedding(
             weight: model.encoder.emb.weight.asType(saveDType),

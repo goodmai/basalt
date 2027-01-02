@@ -88,6 +88,7 @@ extension MoEHardExcision {
             try parent.update(modules: ModuleChildren.unflattened([(key, replacement)]), verify: .noUnusedKeys)
             root.invalidateCompiledTraces()
         } catch {
+            root.invalidateCompiledTraces()
             throw .evaluationFailed(details: "failed replacing module at \(path): \(error)")
         }
     }

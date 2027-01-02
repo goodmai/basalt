@@ -573,6 +573,11 @@ private extension UCIChessProcessTransport {
     }
 
     static func milliseconds(_ duration: Duration) -> Int {
-        Int(duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000)
+        let (secMs, mulOverflow) = duration.components.seconds.multipliedReportingOverflow(by: 1000)
+        let fracMs = duration.components.attoseconds / 1_000_000_000_000_000
+        if mulOverflow { return duration.components.seconds >= 0 ? Int.max : Int.min }
+        let (total, addOverflow) = secMs.addingReportingOverflow(fracMs)
+        if addOverflow { return secMs >= 0 ? Int.max : Int.min }
+        return Int(clamping: total)
     }
 }

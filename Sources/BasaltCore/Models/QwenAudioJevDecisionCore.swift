@@ -123,7 +123,7 @@ public enum QwenAudioJevDecisionCore {
     private static let slaneyLogStep: Double = Foundation.log(6.4) / 27.0
 
     public static func audioFrameStride(config: QwenAudioJevAudioConfig) -> Int {
-        4 * config.adaptorDownsampleRate
+        config.totalFrameStride
     }
 
     public static func downsampledFrameCount(
@@ -133,8 +133,11 @@ public enum QwenAudioJevDecisionCore {
         guard melFrames > 0, config.adaptorDownsampleRate > 0 else {
             throw .invalidRequestStructure(details: "qwen_audio_jev requires positive mel frame count and adaptor downsample rate")
         }
-        let stride = audioFrameStride(config: config)
-        return (melFrames + stride - 1) / stride
+        let (stride, overflow) = config.adaptorDownsampleRate.multipliedReportingOverflow(by: 4)
+        guard !overflow, stride > 0 else {
+            throw .invalidRequestStructure(details: "qwen_audio_jev audio frame stride overflowed")
+        }
+        return (melFrames - 1) / stride + 1
     }
 
     public static func validate(
@@ -172,21 +175,26 @@ public enum QwenAudioJevDecisionCore {
         minFreq: Double = 0.0,
         maxFreq: Double? = nil
     ) throws(BasaltError) -> [Float] {
+        guard numMelBins > 0, fftSize >= 2, fftSize.isMultiple(of: 2),
+              AudioChunk.validSampleRateRange.contains(sampleRate) else {
+            throw .invalidRequestStructure(details: "Slaney mel filterbank requires positive numMelBins, even fftSize >= 2, and sampleRate in \(AudioChunk.validSampleRateRange) Hz")
+        }
         let nyquist = Double(sampleRate) / 2.0
         let upperFreq = maxFreq ?? nyquist
-        guard numMelBins > 0, fftSize >= 2, fftSize.isMultiple(of: 2), sampleRate > 0 else {
-            throw .invalidRequestStructure(details: "Slaney mel filterbank requires positive numMelBins, even fftSize >= 2, and positive sampleRate")
-        }
         guard minFreq.isFinite, upperFreq.isFinite, minFreq >= 0.0, upperFreq > minFreq, upperFreq <= nyquist else {
             throw .invalidRequestStructure(details: "Slaney mel frequency range [\(minFreq), \(upperFreq)] invalid for Nyquist \(nyquist)")
         }
         let bins = fftSize / 2 + 1
+        let (totalWeights, weightOverflow) = numMelBins.multipliedReportingOverflow(by: bins)
+        guard !weightOverflow, totalWeights > 0, totalWeights <= 16_777_216 else {
+            throw .invalidRequestStructure(details: "Slaney mel filterbank dimensions \(numMelBins)x\(bins) exceed buffer cap")
+        }
         let minMel = hertzToSlaneyMel(minFreq)
         let maxMel = hertzToSlaneyMel(upperFreq)
         let edges = (0 ..< (numMelBins + 2)).map { idx in
             slaneyMelToHertz(minMel + (maxMel - minMel) * Double(idx) / Double(numMelBins + 1))
         }
-        var weights = [Float](repeating: 0, count: numMelBins * bins)
+        var weights = [Float](repeating: 0, count: totalWeights)
         for filter in 0 ..< numMelBins {
             let (low, center, high) = (edges[filter], edges[filter + 1], edges[filter + 2])
             guard center > low, high > center else {
@@ -336,8 +344,8 @@ extension QwenAudioJevDecisionCore {
         guard maxScoreLevels >= 2, (2 ... maxScoreLevels).contains(levels) else {
             throw .invalidRequestStructure(details: "score question requires 2...\(maxScoreLevels) levels, got \(levels)")
         }
-        guard minValue.isFinite, maxValue.isFinite, maxValue > minValue else {
-            throw .invalidRequestStructure(details: "score range requires finite minValue < maxValue")
+        guard minValue.isFinite, maxValue.isFinite, maxValue > minValue, (maxValue - minValue).isFinite else {
+            throw .invalidRequestStructure(details: "score range requires finite minValue < maxValue with finite span")
         }
     }
 

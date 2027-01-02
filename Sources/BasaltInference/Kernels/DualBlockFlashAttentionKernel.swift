@@ -254,9 +254,8 @@ private enum DualBlockFlashAttentionMSL {
         #include <metal_simdgroup_matrix>
         #include <metal_math>
 
-        static inline float dual_nan_max(float a, float b) {
-            return (isnan(a) || isnan(b)) ? NAN : max(a, b);
-        }
+        static inline bool dual_is_nan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+        static inline float dual_nan_max(float a, float b) { return (dual_is_nan(a) || dual_is_nan(b)) ? NAN : max(a, b); }
         """
 
     static let source = """
@@ -320,7 +319,7 @@ private enum DualBlockFlashAttentionMSL {
         threadgroup T kv_smem[BK * LD_KV];
         threadgroup float s_xchg[WM * WN * TK * 64];
 
-        const float scale_log2 = scale_arr[0] * LOG2E;
+        const float score_scale = scale_arr[0];
         float m_run = -INFINITY;
         float l_run = 0.0f;
         const int xchg_base = (row_group * WN) * TK * 64 + lane * 2;
@@ -396,8 +395,8 @@ private enum DualBlockFlashAttentionMSL {
                 for (int ik = 0; ik < TK; ++ik) {
                     const int idx0 = xchg_base + ik * 64;
                     const int idx1 = xchg_base + (TK + ik) * 64;
-                    float v0 = (s_xchg[idx0] + s_xchg[idx1]) * scale_log2;
-                    float v1 = (s_xchg[idx0 + 1] + s_xchg[idx1 + 1]) * scale_log2;
+                    float v0 = (s_xchg[idx0] + s_xchg[idx1]) * score_scale;
+                    float v1 = (s_xchg[idx0 + 1] + s_xchg[idx1 + 1]) * score_scale;
                     const int k_col0 = k_base + ik * 8 + sn;
                     if (k_col0 >= seg_len) { v0 = -INFINITY; }
                     if (k_col0 + 1 >= seg_len) { v1 = -INFINITY; }
@@ -409,14 +408,14 @@ private enum DualBlockFlashAttentionMSL {
                 tile_max = dual_nan_max(tile_max, simd_shuffle_xor(tile_max, ushort(1)));
                 tile_max = dual_nan_max(tile_max, simd_shuffle_xor(tile_max, ushort(8)));
                 const float m_new = dual_nan_max(m_run, tile_max);
-                const bool bad_row = isnan(m_new);
+                const bool bad_row = dual_is_nan(m_new);
                 const bool active_row = bad_row || (m_new != -INFINITY);
-                const float alpha = bad_row ? NAN : ((m_run != -INFINITY && active_row) ? exp2(m_run - m_new) : 0.0f);
+                const float alpha = bad_row ? NAN : ((m_run != -INFINITY && active_row) ? exp2((m_run - m_new) * LOG2E) : 0.0f);
                 float tile_sum = 0.0f;
                 simdgroup_float8x8 p_mat[TK];
                 for (int ik = 0; ik < TK; ++ik) {
-                    const float p0 = bad_row ? NAN : ((active_row && s_full[ik][0] != -INFINITY) ? exp2(s_full[ik][0] - m_new) : 0.0f);
-                    const float p1 = bad_row ? NAN : ((active_row && s_full[ik][1] != -INFINITY) ? exp2(s_full[ik][1] - m_new) : 0.0f);
+                    const float p0 = bad_row ? NAN : ((active_row && s_full[ik][0] != -INFINITY) ? exp2((s_full[ik][0] - m_new) * LOG2E) : 0.0f);
+                    const float p1 = bad_row ? NAN : ((active_row && s_full[ik][1] != -INFINITY) ? exp2((s_full[ik][1] - m_new) * LOG2E) : 0.0f);
                     p_mat[ik].thread_elements()[0] = p0;
                     p_mat[ik].thread_elements()[1] = p1;
                     tile_sum += p0 + p1;

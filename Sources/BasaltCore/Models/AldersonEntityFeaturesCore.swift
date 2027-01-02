@@ -104,6 +104,15 @@ public enum AldersonEntityFeaturesCore: Sendable {
         prefilterScore: Float?,
         config: AldersonConfiguration
     ) -> AldersonTier {
+        guard hasValidTierInputs(
+            baseLogit: baseLogit,
+            eventLogit: eventLogit,
+            entityLogit: entityLogit,
+            prefilterScore: prefilterScore,
+            config: config
+        ) else {
+            return .autoBlock
+        }
         let soloHit = baseLogit >= config.inlineNeuralSoloThreshold
         let concordantHit = baseLogit >= config.inlineNeuralBlockThreshold
             && (prefilterScore.map { $0 >= config.prefilterConcordanceThreshold } ?? false)
@@ -117,6 +126,23 @@ public enum AldersonEntityFeaturesCore: Sendable {
             return .verify
         }
         return .allow
+    }
+
+    private static func hasValidTierInputs(
+        baseLogit: Float,
+        eventLogit: Float,
+        entityLogit: Float,
+        prefilterScore: Float?,
+        config: AldersonConfiguration
+    ) -> Bool {
+        let logitsOK = !baseLogit.isNaN && !eventLogit.isNaN && !entityLogit.isNaN
+            && !(prefilterScore?.isNaN ?? false)
+        let thresholdsOK = config.inlineNeuralSoloThreshold.isFinite
+            && config.inlineNeuralBlockThreshold.isFinite
+            && config.prefilterConcordanceThreshold.isFinite
+            && config.defaultThreshold.isFinite
+            && config.inlineThreshold.isFinite
+        return logitsOK && thresholdsOK
     }
 
     public static func stageBreakdown(

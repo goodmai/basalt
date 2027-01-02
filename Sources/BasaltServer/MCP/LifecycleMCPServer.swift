@@ -35,15 +35,27 @@ public actor LifecycleMCPServer {
     let stateDirectory: URL
     let logFileURL: URL
     let configPath: String
+    let allowedRoots: [URL]
+
+    public static func defaultAllowedRoots(stateDirectory: URL) -> [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            ModelCache.root,
+            home.appendingPathComponent(".basalt"),
+            stateDirectory,
+        ]
+    }
 
     public init(
         stateDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".basalt-mcp"),
         logFileURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".basalt/logs/serve.log"),
-        configPath: String = ServerConfig.defaultConfigFileURL.path
+        configPath: String = ServerConfig.defaultConfigFileURL.path,
+        allowedRoots: [URL]? = nil
     ) {
         self.stateDirectory = stateDirectory
         self.logFileURL = logFileURL
         self.configPath = configPath
+        self.allowedRoots = allowedRoots ?? Self.defaultAllowedRoots(stateDirectory: stateDirectory)
     }
 
     public static func negotiateProtocolVersion(_ requested: String?) -> String {
@@ -103,7 +115,8 @@ public actor LifecycleMCPServer {
     }
 
     private func encodeJSON(_ object: Any) -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
             return nil
         }
         return String(decoding: data, as: UTF8.self)

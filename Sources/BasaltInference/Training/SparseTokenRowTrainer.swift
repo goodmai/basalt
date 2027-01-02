@@ -255,6 +255,7 @@ private struct PreparedMargins {
 private struct PreparedSequence {
     let inputs: MLXArray
     let targets: MLXArray
+    let mask: MLXArray
 }
 
 extension SparseTokenRowTrainer {
@@ -413,11 +414,28 @@ extension SparseTokenRowTrainer {
                     throw .invalidRequestStructure(details: "sequence token id \(id) out of bounds 0..<\(vocabSize)")
                 }
             }
-            let inputs = MLXArray(seq.dropLast().map(Int32.init)).reshaped([1, seq.count - 1])
-            let targets = MLXArray(seq.dropFirst().map(Int32.init))
-            out.append(PreparedSequence(inputs: inputs, targets: targets))
+            var inIds = Array(seq.dropLast().map(Int32.init))
+            var tgtIds = Array(seq.dropFirst().map(Int32.init))
+            var maskVals = Array(repeating: Float(1), count: inIds.count)
+            if inIds.count < 8 {
+                let pad = 8 - inIds.count
+                inIds.append(contentsOf: repeatElement(Int32(0), count: pad))
+                tgtIds.append(contentsOf: repeatElement(Int32(0), count: pad))
+                maskVals.append(contentsOf: repeatElement(Float(0), count: pad))
+            }
+            let width = inIds.count
+            let inputs = MLXArray(inIds).reshaped([1, width])
+            let targets = MLXArray(tgtIds)
+            let mask = MLXArray(maskVals)
+            out.append(PreparedSequence(inputs: inputs, targets: targets, mask: mask))
         }
         return out
+    }
+
+    private static func maskedSequenceLoss(logits: MLXArray, targets: MLXArray, mask: MLXArray) -> MLXArray {
+        let flat = logits.reshaped([targets.dim(0), logits.dim(-1)])
+        let perToken = crossEntropy(logits: flat, targets: targets, reduction: .none)
+        return (perToken * mask).sum() / maximum(mask.sum(), MLXArray(Float(1)))
     }
 
     private static func meanBatchLoss(
@@ -427,8 +445,7 @@ extension SparseTokenRowTrainer {
         var total: Float = 0
         for seq in prepared {
             let logits = model(seq.inputs, cache: nil).asType(.float32)
-            let flat = logits.reshaped([seq.targets.dim(0), logits.dim(-1)])
-            let lossArr = crossEntropy(logits: flat, targets: seq.targets, reduction: .mean)
+            let lossArr = maskedSequenceLoss(logits: logits, targets: seq.targets, mask: seq.mask)
             eval(lossArr)
             let loss = lossArr.item(Float.self)
             guard loss.isFinite else { throw .nonFiniteLogits }
@@ -449,8 +466,7 @@ extension SparseTokenRowTrainer {
         let optimizer = AdamW(learningRate: config.learningRate, weightDecay: config.weightDecay)
         let stepFn = valueAndGrad(model: root) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)
-            let flat = logits.reshaped([arrays[1].dim(0), logits.dim(-1)])
-            return [crossEntropy(logits: flat, targets: arrays[1], reduction: .mean)]
+            return [maskedSequenceLoss(logits: logits, targets: arrays[1], mask: arrays[2])]
         }
         var losses: [Float] = []
         losses.reserveCapacity(config.iterations)
@@ -475,7 +491,7 @@ extension SparseTokenRowTrainer {
     ) throws(BasaltError) -> (loss: Float, gradients: ModuleParameters) {
         if prepared.count == 1 {
             let seq = prepared[0]
-            let (values, grads) = stepFn(root, [seq.inputs, seq.targets])
+            let (values, grads) = stepFn(root, [seq.inputs, seq.targets, seq.mask])
             eval(values[0])
             let loss = values[0].item(Float.self)
             guard loss.isFinite else { throw .nonFiniteLogits }
@@ -484,7 +500,7 @@ extension SparseTokenRowTrainer {
         var accum: [String: MLXArray] = [:]
         var totalLoss: Float = 0
         for seq in prepared {
-            let (values, grads) = stepFn(root, [seq.inputs, seq.targets])
+            let (values, grads) = stepFn(root, [seq.inputs, seq.targets, seq.mask])
             eval(values[0])
             let loss = values[0].item(Float.self)
             guard loss.isFinite else { throw .nonFiniteLogits }

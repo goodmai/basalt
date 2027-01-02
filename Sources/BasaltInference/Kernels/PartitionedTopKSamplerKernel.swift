@@ -285,13 +285,15 @@ extension PartitionedTopKSamplerKernel {
             }
         }
         let invT = 1.0 / config.temperature
-        let smx = top[..<keep].filter { $0.val > -.infinity }.map { $0.val * invT }.max() ?? 0
-        let sum = top[..<keep].reduce(Float(0)) { $0 + ($1.val > -.infinity ? exp($1.val * invT - smx) : 0) }
+        let rmx = top[..<keep].filter { $0.val > -.infinity }.map(\.val).max() ?? -.infinity
+        let sum = rmx > -.infinity
+            ? top[..<keep].reduce(Float(0)) { $0 + ($1.val > -.infinity ? exp(($1.val - rmx) * invT) : 0) }
+            : Float(0)
         guard sum > 0 else { return top[keep - 1].id }
         let u = philoxUniform(seed: config.seed, counter: config.positionCounter + UInt64(rowIndex))
         var cum: Float = 0
         for i in 0 ..< keep {
-            if top[i].val > -.infinity { cum += exp(top[i].val * invT - smx) / sum }
+            if top[i].val > -.infinity { cum += exp((top[i].val - rmx) * invT) / sum }
             if u < cum { return top[i].id }
         }
         return top[keep - 1].id

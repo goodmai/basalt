@@ -151,8 +151,8 @@ public struct MarlinLoopedMemoryConfig: Sendable, Codable, Equatable, Hashable {
             )
         }
         _ = try softDecodeOptions.validated()
-        guard bosCount >= 0 else {
-            throw .invalidRequestStructure(details: "marlin bosCount must be >= 0, got \(bosCount)")
+        guard bosCount >= 0, bosCount <= Int(Int32.max) - virtualSlots else {
+            throw .invalidRequestStructure(details: "marlin bosCount \(bosCount) + virtualSlots \(virtualSlots) out of Int32 bounds")
         }
         guard boundedThinkingBudget >= 0 else {
             throw .invalidRequestStructure(
@@ -213,23 +213,30 @@ public enum MarlinModelPreset: String, Sendable, Codable, Equatable, CaseIterabl
         }
     }
 
-    public var modelType: String { "qwen3_5_text" }
-    public var architecture: String { "Qwen3_5ForCausalLM" }
-    public var numHiddenLayers: Int { 32 }
-    public var linearAttentionLayers: Int { 24 }
-    public var fullAttentionLayers: Int { 8 }
-    public var vocabSize: Int { 248_320 }
+    public var modelType: String {
+        self == .marlin4BDory ? Dory2Configuration.defaultModelType : "qwen3_5_text"
+    }
+
+    public var architecture: String {
+        self == .marlin4BDory ? Dory2Configuration.architectureName : "Qwen3_5ForCausalLM"
+    }
+
+    public var numHiddenLayers: Int { self == .marlin4BDory ? 52 : 32 }
+    public var linearAttentionLayers: Int { self == .marlin4BDory ? 23 : 24 }
+    public var fullAttentionLayers: Int { self == .marlin4BDory ? 6 : 8 }
+    public var vocabSize: Int { self == .marlin4BDory ? 131_072 : 248_320 }
     public var maxPositionEmbeddings: Int { 262_144 }
-    public var mtpNumHiddenLayers: Int { 1 }
-    public var tieWordEmbeddings: Bool { true }
-    public var eosTokenID: Int { 248_044 }
+    public var mtpNumHiddenLayers: Int { self == .marlin4BDory ? 0 : 1 }
+    public var tieWordEmbeddings: Bool { self == .marlin4B }
+    public var eosTokenID: Int { self == .marlin4BDory ? 11 : 248_044 }
     public var systemPrompt: String { Self.defaultSystemPrompt }
     public var boundedThinkingBudget: Int { Self.defaultBoundedThinkingBudget }
 
     public var hiddenSize: Int {
         switch self {
-        case .marlin4B, .marlin4BDory: 2560
+        case .marlin4B: 2560
         case .marlin9B: 4096
+        case .marlin4BDory: 3072
         }
     }
 
@@ -329,6 +336,12 @@ extension MarlinModelPreset {
         guard vocabSize > 0, inputEmbeddings.count == vocabSize, let dim = inputEmbeddings.first?.count, dim > 0 else {
             throw .invalidRequestStructure(details: "marlin cpuSoftDecodeTopK logits/embeddings mismatch")
         }
+        guard inputEmbeddings.allSatisfy({ $0.count == dim }) else {
+            throw .invalidRequestStructure(details: "marlin inputEmbeddings contains ragged row")
+        }
+        guard logits.allSatisfy(\.isFinite) else {
+            throw .nonFiniteLogits
+        }
         let kEff = min(valid.topK, vocabSize)
         let ranked = (0 ..< vocabSize).sorted { lhs, rhs in
             logits[lhs] != logits[rhs] ? logits[lhs] > logits[rhs] : lhs < rhs
@@ -347,16 +360,19 @@ extension MarlinModelPreset {
             weights.append(w)
             weightSum += w
         }
+        guard weightSum.isFinite, weightSum > 0 else {
+            throw .nonFiniteLogits
+        }
         var z = [Double](repeating: 0, count: dim)
         for (pos, idx) in topIndices.enumerated() {
             let prob = weights[pos] / weightSum
             let embRow = inputEmbeddings[idx]
-            guard embRow.count == dim else {
-                throw .invalidRequestStructure(details: "marlin inputEmbeddings row \(idx) dim mismatch")
-            }
             for d in 0 ..< dim {
                 z[d] += prob * Double(embRow[d])
             }
+        }
+        guard z.allSatisfy(\.isFinite) else {
+            throw .nonFiniteLogits
         }
         if valid.matchEmbeddingRMS {
             let refRMS: Double
@@ -393,7 +409,7 @@ extension MarlinModelPreset {
         if let mask = attentionMask, mask.count != promptLen {
             throw .invalidRequestStructure(details: "marlin cpuInjectVirtualPrefix mask length mismatch")
         }
-        let padLen = (leftPadding ? attentionMask?.prefix(while: { $0 == 0 }).count : nil) ?? 0
+        let padLen = (leftPadding ? attentionMask?.prefix(while: { $0 <= 0 }).count : nil) ?? 0
         let insertAt = padLen + min(bosCount, promptLen - padLen)
         let outEmbeds = Array(promptEmbeds[..<insertAt]) + memorySlots + Array(promptEmbeds[insertAt...])
         let outMask = attentionMask.map { mask in
@@ -424,7 +440,7 @@ extension MarlinModelPreset {
         let slotStart: Int
         if leftPadding, let mask = attentionMask {
             let limit = prefixLen - slotCount
-            let padLen = min(mask.prefix(while: { $0 == 0 }).count, limit)
+            let padLen = min(mask.prefix(while: { $0 <= 0 }).count, limit)
             slotStart = padLen + min(bosCount, limit - padLen)
         } else {
             guard bosCount <= prefixLen - slotCount else {

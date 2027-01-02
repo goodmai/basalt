@@ -214,9 +214,7 @@ public enum QwenAudio4Bridge {
         audioTower: Qwen3ASRAudioTower,
         melFeatures: MLXArray
     ) throws(BasaltError) -> [Float] {
-        guard melFeatures.ndim == 2 || melFeatures.ndim == 3, melFeatures.size > 0 else {
-            throw .invalidRequestStructure(details: "qwen_audio_4_asr: melFeatures must be non-empty 2D or 3D")
-        }
+        try validateMelShape(melFeatures, expectedBins: audioTower.config.numMelBins, context: "qwen_audio_4_asr")
         guard isFinite(melFeatures).all().item(Bool.self) else {
             throw .invalidRequestStructure(details: "qwen_audio_4_asr: melFeatures contains non-finite values")
         }
@@ -245,9 +243,7 @@ public enum QwenAudio4Bridge {
                 reason: "qwen4 AuT tower config does not match validated Qwen4AuTAudioProjectorConfig"
             )
         }
-        guard melFeatures.ndim == 2 || melFeatures.ndim == 3, melFeatures.size > 0 else {
-            throw .invalidRequestStructure(details: "qwen4 AuT projector requires non-empty 2D or 3D melFeatures")
-        }
+        try validateMelShape(melFeatures, expectedBins: valid.audioConfig.numMelBins, context: "qwen4 AuT projector")
         guard isFinite(melFeatures).all().item(Bool.self) else {
             throw .invalidRequestStructure(details: "qwen4 AuT projector melFeatures contains non-finite values")
         }
@@ -288,5 +284,25 @@ public enum QwenAudio4Bridge {
             remapped[normalizedKey] = value
         }
         return Qwen3ASRAudioTower.sanitizeAudioTowerWeights(remapped, config: valid.audioConfig)
+    }
+
+    private static func validateMelShape(
+        _ mel: MLXArray,
+        expectedBins: Int,
+        context: String
+    ) throws(BasaltError) {
+        if mel.ndim == 2 {
+            guard mel.dim(0) > 0, mel.dim(1) > 0, mel.dim(0) == expectedBins || mel.dim(1) == expectedBins else {
+                throw .invalidRequestStructure(details: "\(context): melFeatures shape \(mel.shape) does not match num_mel_bins \(expectedBins)")
+            }
+            return
+        }
+        if mel.ndim == 3 {
+            guard mel.dim(0) > 0, mel.dim(1) > 0, mel.dim(2) > 0, mel.dim(1) == expectedBins || mel.dim(2) == expectedBins else {
+                throw .invalidRequestStructure(details: "\(context): melFeatures shape \(mel.shape) does not match num_mel_bins \(expectedBins)")
+            }
+            return
+        }
+        throw .invalidRequestStructure(details: "\(context): melFeatures must be non-empty 2D or 3D, got rank \(mel.ndim)")
     }
 }

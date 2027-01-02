@@ -31,6 +31,13 @@ public struct ShellRedirect: Sendable, Equatable {
 
     public let kind: Kind
     public let target: ShellWord
+    let heredocID: Int?
+
+    init(kind: Kind, target: ShellWord, heredocID: Int? = nil) {
+        self.kind = kind
+        self.target = target
+        self.heredocID = heredocID
+    }
 
     public var isFileWrite: Bool {
         switch kind {
@@ -66,17 +73,34 @@ public indirect enum ShellCommandNode: Sendable, Equatable {
 public struct ShellParseOutput: Sendable, Equatable {
     public let node: ShellCommandNode?
     public let hasParseError: Bool
+    let heredocs: [Int: CapturedHeredoc]
+
+    init(node: ShellCommandNode?, hasParseError: Bool, heredocs: [Int: CapturedHeredoc] = [:]) {
+        self.node = node
+        self.hasParseError = hasParseError
+        self.heredocs = heredocs
+    }
 }
 
 public struct ShellCommandParser: Sendable {
-    private let chars: [Character]
-    private var pos = 0
-    private var hasError = false
+    let chars: [Character]
+    var pos = 0
+    var hasError = false
+    var pendingHeredocs: [PendingHeredoc] = []
+    var capturedHeredocs: [Int: CapturedHeredoc] = [:]
+    var nextHeredocID = 0
 
     public static func parse(_ source: String) -> ShellParseOutput {
         var parser = ShellCommandParser(chars: Array(source))
         let node = parser.parseSequence(stopAt: nil)
-        return ShellParseOutput(node: node, hasParseError: parser.hasError)
+        if !parser.pendingHeredocs.isEmpty {
+            parser.hasError = true
+        }
+        return ShellParseOutput(
+            node: node,
+            hasParseError: parser.hasError,
+            heredocs: parser.capturedHeredocs
+        )
     }
 
     private mutating func parseSequence(stopAt closer: Character?) -> ShellCommandNode? {
@@ -86,7 +110,12 @@ public struct ShellCommandParser: Sendable {
             if pos >= chars.count { break }
             let ch = chars[pos]
             if let closer, ch == closer { break }
-            if ch == ";" || ch == "\n" || ch == "&" {
+            if ch == "\n" {
+                pos += 1
+                consumePendingHeredocs()
+                continue
+            }
+            if ch == ";" || ch == "&" {
                 pos += 1
                 if ch == "&" && peek() == "&" { pos += 1 }
                 continue
@@ -152,7 +181,7 @@ public struct ShellCommandParser: Sendable {
 }
 
 extension ShellCommandParser {
-    private func peek(_ offset: Int = 1) -> Character? {
+    func peek(_ offset: Int = 1) -> Character? {
         let target = pos + offset
         return target < chars.count ? chars[target] : nil
     }
@@ -191,19 +220,8 @@ extension ShellCommandParser {
                 continue
             }
             guard let word = readWord() else { break }
-            if words.isEmpty, let eqIndex = word.raw.firstIndex(of: "="),
-               !word.isQuoted, eqIndex != word.raw.startIndex,
-               isValidAssignmentName(word.raw[..<eqIndex]) {
-                let name = String(word.raw[..<eqIndex])
-                let valStart = word.raw.index(after: eqIndex)
-                let valWord = ShellWord(
-                    raw: String(word.raw[valStart...]),
-                    literal: String(word.literal.dropFirst(name.count + 1)),
-                    hasDynamicExpansion: word.hasDynamicExpansion,
-                    isQuoted: word.isQuoted,
-                    substitutions: word.substitutions
-                )
-                assignments.append((name: name, value: valWord))
+            if words.isEmpty, let assignment = splitAssignmentWord(word) {
+                assignments.append(assignment)
             } else {
                 words.append(word)
             }
@@ -212,13 +230,32 @@ extension ShellCommandParser {
         return ShellSimpleCommand(assignments: assignments, words: words, redirects: redirects)
     }
 
+    private func splitAssignmentWord(_ word: ShellWord) -> (name: String, value: ShellWord)? {
+        guard let eqIndex = word.raw.firstIndex(of: "="), eqIndex != word.raw.startIndex else {
+            return nil
+        }
+        let lhs = word.raw[..<eqIndex]
+        let nameSlice = lhs.hasSuffix("+") ? lhs.dropLast() : lhs
+        guard isValidAssignmentName(nameSlice) else { return nil }
+        let valStart = word.raw.index(after: eqIndex)
+        let valRaw = String(word.raw[valStart...])
+        let valWord = ShellWord(
+            raw: valRaw,
+            literal: String(word.literal.dropFirst(lhs.count + 1)),
+            hasDynamicExpansion: word.hasDynamicExpansion,
+            isQuoted: valRaw.contains("'") || valRaw.contains("\""),
+            substitutions: word.substitutions
+        )
+        return (name: String(nameSlice), value: valWord)
+    }
+
     private func isCommandTerminator(_ ch: Character) -> Bool {
         ch == ";" || ch == "\n" || ch == "|" || ch == "&" || ch == ")" || ch == "}"
     }
 
     private func isValidAssignmentName(_ slice: Substring) -> Bool {
-        guard let first = slice.first, first.isLetter || first == "_" else { return false }
-        return slice.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+        guard let first = slice.first, first.isASCII, first.isLetter || first == "_" else { return false }
+        return slice.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
     }
 
     private mutating func tryParseRedirect() -> ShellRedirect? {
@@ -228,15 +265,26 @@ extension ShellCommandParser {
         guard pos < chars.count else { pos = saved; return nil }
         let ch = chars[pos]
         if ch == "&" && peek(1) == ">" && !hadFD {
-            pos += 2
-            let kind: ShellRedirect.Kind = (pos < chars.count && chars[pos] == ">") ? .append : .write
-            if kind == .append { pos += 1 }
-            return readRedirectTarget(kind: kind)
+            return parseCombinedRedirect()
         }
         guard ch == ">" || ch == "<" else { pos = saved; return nil }
         if peek(1) == "(" && !hadFD { pos = saved; return nil }
+        if isMultilineHeredocStart(ch) {
+            return parseMultilineHeredocRedirect()
+        }
         let kind = consumeRedirectOperator(ch)
         return readRedirectTarget(kind: kind)
+    }
+
+    private mutating func parseCombinedRedirect() -> ShellRedirect {
+        pos += 2
+        let kind: ShellRedirect.Kind = (pos < chars.count && chars[pos] == ">") ? .append : .write
+        if kind == .append { pos += 1 }
+        return readRedirectTarget(kind: kind)
+    }
+
+    private func isMultilineHeredocStart(_ ch: Character) -> Bool {
+        ch == "<" && peek(1) == "<" && peek(2) != "<"
     }
 
     private mutating func consumeRedirectOperator(_ ch: Character) -> ShellRedirect.Kind {
@@ -275,7 +323,7 @@ extension ShellCommandParser {
 }
 
 extension ShellCommandParser {
-    private mutating func readWord() -> ShellWord? {
+    mutating func readWord() -> ShellWord? {
         var acc = WordAccumulator()
         let start = pos
         while pos < chars.count {
@@ -326,10 +374,10 @@ extension ShellCommandParser {
             acc.raw.append(ch)
             if pos < chars.count { acc.raw.append(chars[pos]); acc.literal.append(chars[pos]); pos += 1 }
         case "$":
-            readDollar(raw: &acc.raw, literal: &acc.literal, dynamic: &acc.dynamic, substitutions: &acc.substitutions)
+            readDollar(raw: &acc.raw, literal: &acc.literal, dynamic: &acc.dynamic, substitutions: &acc.substitutions, inDoubleQuotes: false)
         case "`":
             acc.dynamic = true
-            acc.substitutions.append(readBacktick(raw: &acc.raw))
+            acc.substitutions.append(readBacktick(raw: &acc.raw, inDoubleQuotes: false))
         default:
             acc.raw.append(ch)
             acc.literal.append(ch)
@@ -337,7 +385,7 @@ extension ShellCommandParser {
         }
     }
 
-    private mutating func readSingleQuoted(raw: inout String, literal: inout String) {
+    mutating func readSingleQuoted(raw: inout String, literal: inout String) {
         raw.append(chars[pos])
         pos += 1
         while pos < chars.count {
@@ -350,7 +398,7 @@ extension ShellCommandParser {
         hasError = true
     }
 
-    private mutating func readDoubleQuoted(
+    mutating func readDoubleQuoted(
         raw: inout String,
         literal: inout String,
         dynamic: inout Bool,
@@ -368,12 +416,12 @@ extension ShellCommandParser {
                 continue
             }
             if ch == "$" {
-                readDollar(raw: &raw, literal: &literal, dynamic: &dynamic, substitutions: &substitutions)
+                readDollar(raw: &raw, literal: &literal, dynamic: &dynamic, substitutions: &substitutions, inDoubleQuotes: true)
                 continue
             }
             if ch == "`" {
                 dynamic = true
-                substitutions.append(readBacktick(raw: &raw))
+                substitutions.append(readBacktick(raw: &raw, inDoubleQuotes: true))
                 continue
             }
             raw.append(ch)
@@ -383,20 +431,21 @@ extension ShellCommandParser {
         hasError = true
     }
 
-    private mutating func readDollar(
+    mutating func readDollar(
         raw: inout String,
         literal: inout String,
         dynamic: inout Bool,
-        substitutions: inout [String]
+        substitutions: inout [String],
+        inDoubleQuotes: Bool
     ) {
-        if peek(1) == "'" {
+        if !inDoubleQuotes && peek(1) == "'" {
             dynamic = true
             readAnsiCQuoted(raw: &raw)
             return
         }
         if peek(1) == "(" && peek(2) == "(" {
             dynamic = true
-            readArithmeticExpansion(raw: &raw, substitutions: &substitutions)
+            readArithmeticOrSubshell(raw: &raw, substitutions: &substitutions)
             return
         }
         if peek(1) == "(" {
@@ -408,7 +457,7 @@ extension ShellCommandParser {
         }
         if peek(1) == "{" {
             dynamic = true
-            readBraceExpansion(raw: &raw, substitutions: &substitutions)
+            readBraceExpansion(raw: &raw, substitutions: &substitutions, inDoubleQuotes: inDoubleQuotes)
             return
         }
         if consumeSimpleVariable(raw: &raw) {
@@ -436,7 +485,7 @@ extension ShellCommandParser {
         return true
     }
 
-    private mutating func readAnsiCQuoted(raw: inout String) {
+    mutating func readAnsiCQuoted(raw: inout String) {
         raw += "$'"
         pos += 2
         while pos < chars.count {
@@ -451,90 +500,12 @@ extension ShellCommandParser {
         }
         hasError = true
     }
-}
 
-extension ShellCommandParser {
-    private mutating func readArithmeticExpansion(raw: inout String, substitutions: inout [String]) {
-        raw += "$(("
-        pos += 3
-        var parenDepth = 0
-        while pos < chars.count {
-            let ch = chars[pos]
-            if ch == "\\" {
-                raw.append(ch); pos += 1
-                if pos < chars.count { raw.append(chars[pos]); pos += 1 }
-                continue
-            }
-            if ch == "'" { var ign = ""; readSingleQuoted(raw: &raw, literal: &ign); continue }
-            if ch == "\"" { var ign = ""; var dyn = false; readDoubleQuoted(raw: &raw, literal: &ign, dynamic: &dyn, substitutions: &substitutions); continue }
-            if ch == "$" && peek(1) == "(" {
-                if peek(2) == "(" { readArithmeticExpansion(raw: &raw, substitutions: &substitutions) }
-                else {
-                    raw += "$("
-                    pos += 2
-                    substitutions.append(readCommandSubstitutionBody(raw: &raw))
-                }
-                continue
-            }
-            if ch == "`" { substitutions.append(readBacktick(raw: &raw)); continue }
-            if ch == "(" { parenDepth += 1; raw.append(ch); pos += 1; continue }
-            if ch == ")" {
-                if parenDepth == 0 && peek(1) == ")" {
-                    raw += "))"
-                    pos += 2
-                    return
-                }
-                parenDepth = max(0, parenDepth - 1)
-                raw.append(ch)
-                pos += 1
-                continue
-            }
-            raw.append(ch)
-            pos += 1
-        }
-        hasError = true
-    }
-
-    private mutating func readCommandSubstitutionBody(raw: inout String) -> String {
-        var body = ""
-        var parenDepth = 1
-        while pos < chars.count {
-            let ch = chars[pos]
-            if ch == "'" {
-                let start = pos
-                var ign = ""
-                readSingleQuoted(raw: &raw, literal: &ign)
-                body.append(contentsOf: chars[start ..< pos])
-                continue
-            }
-            if ch == "\"" {
-                let start = pos
-                var ign = ""
-                var dyn = false
-                var nested: [String] = []
-                readDoubleQuoted(raw: &raw, literal: &ign, dynamic: &dyn, substitutions: &nested)
-                body.append(contentsOf: chars[start ..< pos])
-                continue
-            }
-            if ch == "\\" {
-                raw.append(ch); body.append(ch); pos += 1
-                if pos < chars.count { raw.append(chars[pos]); body.append(chars[pos]); pos += 1 }
-                continue
-            }
-            if ch == "(" { parenDepth += 1 }
-            else if ch == ")" {
-                parenDepth -= 1
-                if parenDepth == 0 { raw.append(ch); pos += 1; return body }
-            }
-            raw.append(ch)
-            body.append(ch)
-            pos += 1
-        }
-        hasError = true
-        return body
-    }
-
-    private mutating func readBraceExpansion(raw: inout String, substitutions: inout [String]) {
+    mutating func readBraceExpansion(
+        raw: inout String,
+        substitutions: inout [String],
+        inDoubleQuotes: Bool
+    ) {
         raw += "${"
         pos += 2
         var depth = 1
@@ -545,14 +516,14 @@ extension ShellCommandParser {
                 if pos < chars.count { raw.append(chars[pos]); pos += 1 }
                 continue
             }
-            if ch == "'" { var ign = ""; readSingleQuoted(raw: &raw, literal: &ign); continue }
+            if !inDoubleQuotes && ch == "'" { var ign = ""; readSingleQuoted(raw: &raw, literal: &ign); continue }
             if ch == "\"" { var ign = ""; var dyn = false; readDoubleQuoted(raw: &raw, literal: &ign, dynamic: &dyn, substitutions: &substitutions); continue }
             if ch == "$" && peek(1) == "(" {
-                if peek(2) == "(" { readArithmeticExpansion(raw: &raw, substitutions: &substitutions) }
+                if peek(2) == "(" { readArithmeticOrSubshell(raw: &raw, substitutions: &substitutions) }
                 else { raw += "$("; pos += 2; substitutions.append(readCommandSubstitutionBody(raw: &raw)) }
                 continue
             }
-            if ch == "`" { substitutions.append(readBacktick(raw: &raw)); continue }
+            if ch == "`" { substitutions.append(readBacktick(raw: &raw, inDoubleQuotes: inDoubleQuotes)); continue }
             if ch == "{" { depth += 1 }
             else if ch == "}" { depth -= 1; raw.append(ch); pos += 1; if depth == 0 { return }; continue }
             raw.append(ch)
@@ -561,7 +532,7 @@ extension ShellCommandParser {
         hasError = true
     }
 
-    private mutating func readBacktick(raw: inout String) -> String {
+    mutating func readBacktick(raw: inout String, inDoubleQuotes: Bool) -> String {
         raw.append("`")
         pos += 1
         var body = ""
@@ -569,7 +540,15 @@ extension ShellCommandParser {
             let ch = chars[pos]
             if ch == "\\" {
                 raw.append(ch); pos += 1
-                if pos < chars.count { raw.append(chars[pos]); body.append(chars[pos]); pos += 1 }
+                if pos < chars.count {
+                    let next = chars[pos]
+                    raw.append(next)
+                    let unescapes = next == "$" || next == "`" || next == "\\" || next == "\n"
+                        || (inDoubleQuotes && next == "\"")
+                    if !unescapes { body.append("\\") }
+                    if next != "\n" { body.append(next) }
+                    pos += 1
+                }
                 continue
             }
             if ch == "`" { raw.append(ch); pos += 1; return body }

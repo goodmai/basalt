@@ -361,7 +361,7 @@ extension FilePostizLedgerStore {
         }
         guard compacted.count < currentSize else { return currentSize }
         let tempPath = url.path + ".compact.\(UUID().uuidString.lowercased()).tmp"
-        let tmpFD = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let tmpFD = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard tmpFD >= 0 else { throw .storageFailure(redactedCode: "ledger_compact_open_failed") }
         var shouldUnlink = true
         defer {
@@ -378,9 +378,13 @@ extension FilePostizLedgerStore {
     }
 
     private func appendEncoded(_ encoded: Data) throws(PostizError) {
-        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw .storageFailure(redactedCode: "ledger_write_open_failed") }
         defer { Darwin.close(fd) }
+        var statInfo = stat()
+        guard Darwin.fstat(fd, &statInfo) == 0, (statInfo.st_mode & S_IFMT) == S_IFREG else {
+            throw .storageFailure(redactedCode: "ledger_not_regular_file")
+        }
         _ = fchmod(fd, 0o600)
         try writeAllBytes(encoded, to: fd)
         guard Darwin.fsync(fd) == 0 else { throw .storageFailure(redactedCode: "ledger_fsync_failed") }
@@ -425,7 +429,7 @@ extension FilePostizLedgerStore {
     }
 
     private func syncParentDirectory() {
-        let dirFD = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+        let dirFD = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard dirFD >= 0 else { return }
         _ = Darwin.fsync(dirFD)
         Darwin.close(dirFD)
@@ -436,9 +440,13 @@ extension FilePostizLedgerStore {
     ) throws(PostizError) -> T {
         try ensureParentDirectory()
         let lockPath = url.path + ".lock"
-        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lockFD >= 0 else { throw .storageFailure(redactedCode: "ledger_lock_open_failed") }
         defer { Darwin.close(lockFD) }
+        var statInfo = stat()
+        guard Darwin.fstat(lockFD, &statInfo) == 0, (statInfo.st_mode & S_IFMT) == S_IFREG else {
+            throw .storageFailure(redactedCode: "ledger_lock_not_regular_file")
+        }
         guard flock(lockFD, LOCK_EX) == 0 else {
             throw .storageFailure(redactedCode: "ledger_lock_failed")
         }

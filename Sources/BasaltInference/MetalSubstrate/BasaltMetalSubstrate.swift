@@ -157,13 +157,13 @@ extension BasaltMetalSubstrate {
     }
 
     private static func cpuE2M1Magnitude(_ a: Float) -> Float {
-        if a >= 5.0 { return 6.0 }
+        if a > 5.0 { return 6.0 }
         if a >= 3.5 { return 4.0 }
-        if a >= 2.5 { return 3.0 }
+        if a > 2.5 { return 3.0 }
         if a >= 1.75 { return 2.0 }
-        if a >= 1.25 { return 1.5 }
+        if a > 1.25 { return 1.5 }
         if a >= 0.75 { return 1.0 }
-        return a >= 0.25 ? 0.5 : 0.0
+        return a > 0.25 ? 0.5 : 0.0
     }
 
     package static func cpuMXFP4QuantDequantBlock32(_ block: [Float]) -> [Float] {

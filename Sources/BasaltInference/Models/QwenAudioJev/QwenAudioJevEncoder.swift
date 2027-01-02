@@ -206,8 +206,8 @@ public final class QwenAudioJevAudioEncoder: Module {
         _ samples: [Float],
         numMelBins: Int = 128
     ) throws(BasaltError) -> MLXArray {
-        guard !samples.isEmpty, samples.allSatisfy({ $0.isFinite }) else {
-            throw .invalidRequestStructure(details: "audio waveform must be non-empty and finite")
+        guard !samples.isEmpty, samples.count <= AudioChunk.maxResampledSamples, samples.allSatisfy({ $0.isFinite }) else {
+            throw .invalidRequestStructure(details: "audio waveform must be non-empty, finite, and within sample bounds")
         }
         let fftSize = QwenAudioJevDecisionCore.fftSize
         let hopLength = QwenAudioJevDecisionCore.hopLength
@@ -217,7 +217,7 @@ public final class QwenAudioJevAudioEncoder: Module {
             fftSize: fftSize
         )
         let filters = MLXArray(filterWeights, [numMelBins, bins])
-        let frames = max(1, (samples.count + hopLength - 1) / hopLength)
+        let frames = max(1, (samples.count - 1) / hopLength + 1)
         let mel = WhisperAudio.logMel(samples[...], filters: filters, frames: frames)
         return mel.asType(.float32).expandedDimensions(axis: 0)
     }

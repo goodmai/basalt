@@ -150,6 +150,24 @@ package enum HybridTreeVerifier {
         let outcome = try verifyLogits(logits.reshaped(1, 1, vocab), topology: topology, mode: mode, useMetal: useMetal)
         return outcome.bonusToken
     }
+    package static func chronologicalPrefixState(from layerCache: (any KVCache)?) -> (MLXArray?, MLXArray?) {
+        let priorState = layerCache?.state ?? []
+        guard priorState.count == 2 else { return (nil, nil) }
+        let (priorK, priorV) = (priorState[0], priorState[1])
+        guard let rotating = layerCache as? RotatingKVCache else { return (priorK, priorV) }
+        let meta = rotating.metaState
+        guard meta.count >= 5, let keep = Int(meta[0]), let idx = Int(meta[4]) else { return (priorK, priorV) }
+        let length = priorK.dim(2)
+        let wrapped = meta.count >= 7 ? (meta[6] == "true") : (idx < length && rotating.offset > idx)
+        guard wrapped, idx > keep, idx < length else { return (priorK, priorV) }
+        let reorder: (MLXArray) -> MLXArray = { arr in
+            let parts = keep > 0
+                ? [arr[.ellipsis, ..<keep, 0...], arr[.ellipsis, idx..., 0...], arr[.ellipsis, keep ..< idx, 0...]]
+                : [arr[.ellipsis, idx..., 0...], arr[.ellipsis, ..<idx, 0...]]
+            return concatenated(parts, axis: 2)
+        }
+        return (reorder(priorK), reorder(priorV))
+    }
 }
 
 private extension HybridTreeVerifier {
@@ -173,9 +191,7 @@ private extension HybridTreeVerifier {
         queries = applyTreeRoPE(attn.rope, to: queries, offsets: offsets)
         keys = applyTreeRoPE(attn.rope, to: keys, offsets: offsets)
 
-        let priorState = layerCache?.state ?? []
-        let priorK = priorState.count == 2 ? priorState[0] : nil
-        let priorV = priorState.count == 2 ? priorState[1] : nil
+        let (priorK, priorV) = chronologicalPrefixState(from: layerCache)
         let prefixLen = priorK?.dim(2) ?? 0
         let allK = priorK.map { concatenated([$0, keys], axis: 2) } ?? keys
         let allV = priorV.map { concatenated([$0, values], axis: 2) } ?? values

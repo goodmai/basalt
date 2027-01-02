@@ -42,6 +42,13 @@ extension MoEHardExcision {
     }
 
     static func cloneDetached(_ array: MLXArray) -> MLXArray {
+        if array.dtype == .float64 {
+            return Device.withDefaultDevice(.cpu) {
+                let copy = MLX.stopGradient(array + MLXArray(0, dtype: .float64))
+                eval(copy)
+                return copy
+            }
+        }
         let copy = MLX.stopGradient(array + MLXArray(0, dtype: array.dtype))
         eval(copy)
         return copy

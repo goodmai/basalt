@@ -362,7 +362,7 @@ extension HFBlockFP8NativeLoader {
         scale: MLXArray,
         context: ShardPartitionContext
     ) throws(BasaltError) -> (path: String, entry: PendingBlockFP8)? {
-        guard weight.ndim == 2, weight.dim(0) > 0, weight.dim(1) > 0, scale.dtype.isFloatingPoint else {
+        guard weight.ndim == 2, weight.dim(0) > 0, weight.dim(1) > 0, scale.dtype.isFloatingPoint, !scale.dtype.isComplex else {
             return nil
         }
         guard let resolvedPath = LayerPathCandidates.candidates(for: stem).first(where: { context.leafModules[$0] != nil }),
@@ -373,7 +373,7 @@ extension HFBlockFP8NativeLoader {
               linear.shape == (weight.dim(0), weight.dim(1)) else {
             return nil
         }
-        let floatScale = scale.dtype == .float64 ? scale.asType(.float32) : scale
+        let floatScale = scale.dtype == .float64 ? scale.asType(.float32, stream: .cpu) : scale
         let blockM = context.config.weightBlockSize?.rows ?? 0
         let blockN = context.config.weightBlockSize?.cols ?? 0
         let layout = try BlockFP8Layout.resolve(

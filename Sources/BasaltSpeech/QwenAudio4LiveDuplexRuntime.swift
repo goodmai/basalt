@@ -141,47 +141,6 @@ public struct QwenAudio4LiveBackgroundResult: Sendable, Codable, Equatable {
     }
 }
 
-public struct QwenAudio4LiveAudioFrame: Sendable, Codable, Equatable {
-    public static let maxFrameSamples = 192_000, maxFrameDurationMs = 60_000.0
-    public var pcmSamples: [Float]
-    public var sampleRate: Int
-    public var toneConfidence, frameDurationMs: Double?
-    public var assistantSpeaking: Bool
-
-    public init(
-        pcmSamples: [Float], sampleRate: Int = SpeechRequest.defaultSampleRate,
-        toneConfidence: Double? = nil, assistantSpeaking: Bool = false, frameDurationMs: Double? = nil
-    ) {
-        (self.pcmSamples, self.sampleRate, self.toneConfidence, self.assistantSpeaking, self.frameDurationMs) =
-            (pcmSamples, sampleRate, toneConfidence, assistantSpeaking, frameDurationMs)
-    }
-
-    public func validatedDurationMs() throws(BasaltError) -> Double {
-        guard AudioChunk.validSampleRateRange.contains(sampleRate) else { throw .invalidRequestStructure(details: "qwen4-live: frame sample_rate out of range") }
-        guard !pcmSamples.isEmpty, pcmSamples.count <= Self.maxFrameSamples else { throw .invalidRequestStructure(details: "qwen4-live: pcm_samples count out of bounds") }
-        guard pcmSamples.allSatisfy({ $0.isFinite }) else { throw .invalidRequestStructure(details: "qwen4-live: pcm_samples must be finite") }
-        if let explicit = frameDurationMs {
-            guard explicit.isFinite, explicit > 0.0, explicit <= Self.maxFrameDurationMs else { throw .invalidRequestStructure(details: "qwen4-live: invalid frame_duration_ms") }
-            return explicit
-        }
-        return Double(pcmSamples.count) * 1_000.0 / Double(sampleRate)
-    }
-
-    public static func computeEnergyDB(_ samples: [Float]) -> Double {
-        guard !samples.isEmpty else { return QwenAudio4LiveThresholds.minEnergyDB }
-        var sumSq = 0.0, count = 0
-        for sample in samples where sample.isFinite {
-            let clamped = min(1.0, max(-1.0, Double(sample)))
-            sumSq += clamped * clamped
-            count += 1
-        }
-        guard count > 0 else { return QwenAudio4LiveThresholds.minEnergyDB }
-        let rms = (sumSq / Double(count)).squareRoot()
-        guard rms > 1e-6 else { return QwenAudio4LiveThresholds.minEnergyDB }
-        return min(QwenAudio4LiveThresholds.maxEnergyDB, max(QwenAudio4LiveThresholds.minEnergyDB, 20.0 * log10(rms)))
-    }
-}
-
 public struct QwenAudio4LiveBackgroundDispatch: Sendable {
     public let taskID, toolName, argumentsJSON: String
     public let kind: QwenAudio4LiveBackgroundKind
@@ -322,6 +281,12 @@ extension QwenAudio4LiveRuntimeCore {
         return .backgroundTaskCompleted(result)
     }
 
+    package mutating func rollbackPendingTasks(dispatchIDs: Set<UInt64>) {
+        let before = pendingTasks.count
+        pendingTasks.removeAll { dispatchIDs.contains($0.dispatchID) }
+        stats.backgroundToolsDispatched = max(0, stats.backgroundToolsDispatched - (before - pendingTasks.count))
+    }
+
     public mutating func markClosed() -> (stats: QwenAudio4LiveSessionStats, cancelledTaskIDs: [String]) {
         guard !isClosed else { return (stats, []) }
         isClosed = true
@@ -453,12 +418,14 @@ public actor QwenAudio4LiveSessionActor {
         taskID: String, kind: QwenAudio4LiveBackgroundKind = .toolCall, toolName: String,
         argumentsJSON: String = "{}", operation: @escaping @Sendable () async throws -> String
     ) async throws(BasaltError) -> QwenAudio4LiveEffect {
+        guard !Task.isCancelled else { throw .cancelled }
         let pending = try core.registerBackgroundTask(taskID: taskID, kind: kind, toolName: toolName, argumentsJSON: argumentsJSON)
         let entry = ArmedEntry(index: 0, pending: pending, key: armBackgroundExecution(for: pending), operation: operation)
         return await runAndFinalize(entry)
     }
 
     public func executeBackgroundBatch(_ dispatches: [QwenAudio4LiveBackgroundDispatch]) async throws(BasaltError) -> [QwenAudio4LiveEffect] {
+        guard !Task.isCancelled else { throw .cancelled }
         guard !core.isClosed else { throw .modelNotLoaded }
         guard core.phase != .standby else { throw .invalidRequestStructure(details: "qwen4-live: cannot dispatch batch in standby") }
         try validateBatchDispatches(dispatches)
@@ -513,9 +480,15 @@ private extension QwenAudio4LiveSessionActor {
     func armBatchEntries(_ dispatches: [QwenAudio4LiveBackgroundDispatch]) throws(BasaltError) -> [ArmedEntry] {
         var entries: [ArmedEntry] = []
         entries.reserveCapacity(dispatches.count)
-        for (index, item) in dispatches.enumerated() {
-            let pending = try core.registerBackgroundTask(taskID: item.taskID, kind: item.kind, toolName: item.toolName, argumentsJSON: item.argumentsJSON)
-            entries.append(ArmedEntry(index: index, pending: pending, key: armBackgroundExecution(for: pending), operation: item.operation))
+        do throws(BasaltError) {
+            for (index, item) in dispatches.enumerated() {
+                let pending = try core.registerBackgroundTask(taskID: item.taskID, kind: item.kind, toolName: item.toolName, argumentsJSON: item.argumentsJSON)
+                entries.append(ArmedEntry(index: index, pending: pending, key: armBackgroundExecution(for: pending), operation: item.operation))
+            }
+        } catch {
+            for entry in entries { finishBackgroundExecution(key: entry.key) }
+            core.rollbackPendingTasks(dispatchIDs: Set(entries.map(\.pending.dispatchID)))
+            throw error
         }
         return entries
     }

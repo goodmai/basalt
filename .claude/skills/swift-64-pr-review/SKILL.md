@@ -102,7 +102,7 @@ Output the review strictly in this Markdown structure:
 4. **Test Verification Plan**: Specific `@Test` cases required to lock in the fix.
 
 ## 4. Self-Improving Review Findings Loop (Mandatory)
-- **Before reviewing any PR or diff**, run `swift scripts/defect_journal.swift checklist --stage code-review` AND `swift scripts/defect_journal.swift scan --vcs jj --base main@origin`, checking all rules `DJ-1..DJ-22` plus Gate 3e.
+- **Before reviewing any PR or diff**, run `swift scripts/defect_journal.swift checklist --stage code-review` AND `swift scripts/defect_journal.swift scan --vcs jj --base main@origin`, checking all rules `DJ-1..DJ-30` plus Gate 3e.
 - **After every review, real-model failure, or external OSS audit that uncovers a new recurring bug class**:
   1. Log the verified defect into gitignored `.basalt/defect-journal.jsonl` via `swift scripts/defect_journal.swift record ...`.
   2. **Promote** systemic patterns into **BOTH** `.claude/skills/defect-journal/SKILL.md` AND `scripts/defect_journal.swift` (`RulesCatalog`, `SR/CR/PM/TM` checklists, and static `scan` rules when automatable) plus the owning domain skill (`metal-kernel-boost`, `swift-64-pr-review`, `swiftcoder`, or `x2metal`).

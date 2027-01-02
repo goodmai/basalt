@@ -161,10 +161,14 @@ package enum TFQ6MetalKernels {
         let gsvArr = gate.sv.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
         let usvArr = up.sv.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
         let p = gate.params
-        let meta = MLXArray([UInt32(rows), UInt32(topK), UInt32(p.rows), UInt32(p.cols), UInt32(p.origRows), UInt32(p.origCols)])
+        let numExperts = min(gate.rates.size, up.rates.size) / max(1, p.rows / 128)
+        let meta = MLXArray([
+            UInt32(rows), UInt32(topK), UInt32(p.rows), UInt32(p.cols),
+            UInt32(p.origRows), UInt32(p.origCols), UInt32(numExperts), UInt32(0),
+        ])
         let res = tfq6MoeGateUpSiLUKernel(
             [
-                xClean, contiguous(expertInds.asType(.uint32).reshaped(rows, topK)),
+                xClean, sanitizeExpertInds(expertInds, rows: rows, topK: topK, numExperts: numExperts),
                 contiguous(gate.words.asType(.uint32)), contiguous(up.words.asType(.uint32)),
                 contiguous(gate.scales.asType(.float16)), contiguous(up.scales.asType(.float16)),
                 contiguous(gate.rates.asType(.uint8)), suArr, gsvArr, usvArr, meta,
@@ -187,10 +191,14 @@ package enum TFQ6MetalKernels {
         let suArr = down.su.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
         let svArr = down.sv.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
         let p = down.params
-        let meta = MLXArray([UInt32(rows), UInt32(topK), UInt32(p.rows), UInt32(p.cols), UInt32(p.origRows), UInt32(p.origCols)])
+        let numExperts = down.rates.size / max(1, p.rows / 128)
+        let meta = MLXArray([
+            UInt32(rows), UInt32(topK), UInt32(p.rows), UInt32(p.cols),
+            UInt32(p.origRows), UInt32(p.origCols), UInt32(numExperts), UInt32(0),
+        ])
         let res = tfq6MoeDownSumKernel(
             [
-                actClean, contiguous(expertInds.asType(.uint32).reshaped(rows, topK)),
+                actClean, sanitizeExpertInds(expertInds, rows: rows, topK: topK, numExperts: numExperts),
                 contiguous(routerWeights.asType(.float32).reshaped(rows, topK)),
                 contiguous(down.words.asType(.uint32)), contiguous(down.scales.asType(.float16)),
                 contiguous(down.rates.asType(.uint8)), suArr, svArr, meta,
@@ -274,6 +282,26 @@ package struct TFQ6DenseBuffers {
 }
 
 extension TFQ6MetalKernels {
+    private static func sanitizeExpertInds(
+        _ expertInds: MLXArray,
+        rows: Int,
+        topK: Int,
+        numExperts: Int
+    ) -> MLXArray {
+        if expertInds.dtype == .int32 || expertInds.dtype == .uint32 {
+            return contiguous(expertInds.asType(.uint32).reshaped(rows, topK))
+        }
+        let sentinel = MLXArray(UInt32.max)
+        let valid: MLXArray
+        if expertInds.dtype == .uint64 {
+            valid = expertInds .< MLXArray(UInt64(max(0, numExperts)))
+        } else {
+            let i64 = expertInds.asType(.int64)
+            valid = (i64 .>= Int64(0)) .&& (i64 .< Int64(max(0, numExperts)))
+        }
+        return contiguous(which(valid, expertInds.asType(.uint32), sentinel).reshaped(rows, topK))
+    }
+
     package static func switchLinear(
         x: MLXArray,
         expertInds: MLXArray,
@@ -288,15 +316,16 @@ extension TFQ6MetalKernels {
         let xClean = contiguous((x.dtype == outType ? x : x.asType(outType)).reshaped(xRows, origC))
         let suArr = buffers.su.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
         let svArr = buffers.sv.map { contiguous($0.asType(.float16)) } ?? MLXArray([Float16(1.0)])
+        let numExperts = buffers.rates.size / max(1, buffers.params.rows / 128)
         let meta = MLXArray([
             UInt32(rows), UInt32(topK), UInt32(buffers.params.rows), UInt32(buffers.params.cols),
-            UInt32(buffers.params.origRows), UInt32(buffers.params.origCols), xPerSlot,
+            UInt32(buffers.params.origRows), UInt32(buffers.params.origCols), xPerSlot, UInt32(numExperts),
         ])
         let nbr = buffers.params.rows / 128
         let res = tfq6SwitchLinearKernel(
             [
                 xClean,
-                contiguous(expertInds.asType(.uint32).reshaped(rows, topK)),
+                sanitizeExpertInds(expertInds, rows: rows, topK: topK, numExperts: numExperts),
                 contiguous(buffers.words.asType(.uint32)),
                 contiguous(buffers.scales.asType(.float16)),
                 contiguous(buffers.rates.asType(.uint8)),

@@ -119,13 +119,13 @@ enum UzuUnifiedSamplingMSL {
                     raw = -INFINITY;
                 }
             }
-            if (basalt_is_nan(raw) || (isinf(raw) && raw > 0.0f)) {
+            if (basalt_is_nan(raw) || as_type<uint>(raw) == 0x7F800000u) {
                 has_invalid = 1u;
                 continue;
             }
-            if (raw == -INFINITY) { continue; }
+            if (as_type<uint>(raw) == 0xFF800000u) { continue; }
             const float scaled = HAS_TEMP ? basalt_safe_div(raw, temp) : raw;
-            if (!isfinite(scaled)) {
+            if (!basalt_is_finite(scaled)) {
                 has_invalid = 1u;
                 continue;
             }
@@ -229,12 +229,12 @@ enum UzuUnifiedSamplingMSL {
 
             for (uint col = tid; col < vocab; col += TG) {
                 float raw = float(logits[row_base + ulong(col)]);
-                if (basalt_is_nan(raw) || (isinf(raw) && raw > 0.0f)) { continue; }
+                if (basalt_is_nan(raw) || as_type<uint>(raw) == 0x7F800000u) { continue; }
                 if (HAS_BITMASK) {
                     const uint word = basalt_load_u32(bitmask, mask_base + ulong(col >> 5u));
                     if (((word >> (col & 31u)) & 1u) == 0u) { raw = -INFINITY; }
                 }
-                if (raw == -INFINITY) { continue; }
+                if (as_type<uint>(raw) == 0xFF800000u) { continue; }
                 const float scaled = HAS_TEMP ? basalt_safe_div(raw, temp) : raw;
                 const bool above = (scaled > cand_pre) || (scaled == cand_pre && int(col) < cand_idx);
                 if (above) {

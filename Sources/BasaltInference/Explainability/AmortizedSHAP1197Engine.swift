@@ -85,6 +85,10 @@ public enum AmortizedSHAP1197Engine: Sendable {
         }
         let n = inputs.dim(0)
         let d = inputs.dim(1)
+        try config.validate(featureCount: d)
+        guard baseline.size == d, baseline.ndim == 1 || (baseline.ndim == 2 && baseline.dim(0) == 1) else {
+            throw .invalidRequestStructure(details: "trainFastSHAPOnMLXModel baseline must have shape [\(d)] or [1, \(d)], got \(baseline.shape)")
+        }
         let x32 = inputs.asType(.float32)
         let baseRow = baseline.reshaped([1, d]).asType(.float32)
         let baseBatch = broadcast(baseRow, to: [n, d])
@@ -92,8 +96,11 @@ public enum AmortizedSHAP1197Engine: Sendable {
         let vFull = modelEval(x32).reshaped([n]).asType(.float32)
         let delta = (vFull - vEmpty).reshaped([n, 1])
         eval(vEmpty, vFull, delta)
-        let (masks, weights) = sampleShapleyMaskBatch(featureCount: d, batchCount: Swift.max(64, n * 16), seed: config.seed)
-        let head = FastSHAPMLXHead1197(inputDim: d, hiddenDim: 64, featureCount: d)
+        let (masks, weights) = try sampleShapleyMaskBatch(featureCount: d, batchCount: Swift.max(64, n * 16), seed: config.seed)
+        let head = withRandomState(MLXRandom.RandomState(seed: config.seed)) {
+            FastSHAPMLXHead1197(inputDim: d, hiddenDim: 64, featureCount: d)
+        }
+        eval(head)
         let batch = MLXTrainingBatch1197(
             inputs: x32, baseBatch: baseBatch, vEmpty: vEmpty, delta: delta, masks: masks, weights: weights
         )
@@ -114,11 +121,16 @@ public enum AmortizedSHAP1197Engine: Sendable {
         }
         let n = inputs.dim(0)
         let d = inputs.dim(1)
+        try config.validate(featureCount: d)
+        guard baseline.size == d, baseline.ndim == 1 || (baseline.ndim == 2 && baseline.dim(0) == 1) else {
+            throw .invalidRequestStructure(details: "trainInstaSHAPOnMLXModel baseline must have shape [\(d)] or [1, \(d)], got \(baseline.shape)")
+        }
         let x32 = inputs.asType(.float32)
         let baseRow = baseline.reshaped([1, d]).asType(.float32)
         let baseBatch = broadcast(baseRow, to: [n, d])
-        let (masks, weights) = sampleShapleyMaskBatch(featureCount: d, batchCount: Swift.max(64, n * 16), seed: config.seed)
+        let (masks, weights) = try sampleShapleyMaskBatch(featureCount: d, batchCount: Swift.max(64, n * 16), seed: config.seed)
         let module = InstaSHAPMLXModule1197(featureCount: d, hiddenDim: 32, seed: config.seed)
+        eval(module)
         let batch = MLXTrainingBatch1197(
             inputs: x32, baseBatch: baseBatch, vEmpty: MLXArray.zeros([n]), delta: MLXArray.zeros([n, 1]),
             masks: masks, weights: weights
@@ -304,26 +316,31 @@ extension AmortizedSHAP1197Engine {
         }
         return GAMFidelityCheck1197.evaluate(predictions: preds, targets: targets, weights: wOut, threshold: threshold)
     }
+}
 
+extension AmortizedSHAP1197Engine {
     private static func sampleShapleyMaskBatch(
         featureCount d: Int,
         batchCount: Int,
         seed: UInt64
-    ) -> (masks: [[Float]], weights: [Float]) {
-        if let plan = try? CoalitionSampler.sample(
-            featureCount: d, budget: Swift.min(batchCount, ExplainabilityLimits.maxBudget),
+    ) throws(BasaltError) -> (masks: [[Float]], weights: [Float]) {
+        if d == 1 { return ([Array(repeating: 1.0, count: 1)], [1.0]) }
+        let budget = Swift.max(ExplainabilityLimits.minBudget, Swift.min(batchCount, ExplainabilityLimits.maxBudget))
+        let plan = try CoalitionSampler.sample(
+            featureCount: d, budget: budget,
             kernel: .shapley, paired: true, seed: seed
-        ) {
-            var masks: [[Float]] = []
-            var weights: [Float] = []
-            for (mask, w) in zip(plan.coalitions, plan.weights) where !mask.isEmpty && !mask.isFull {
-                masks.append((0 ..< d).map { mask.contains($0) ? 1.0 : 0.0 })
-                let resolvedW = w > 0.0 ? w : LogCombinatorics.shapleyKernelWeight(featureCount: d, size: mask.count)
-                weights.append(Float(Swift.max(1e-4, resolvedW)))
-            }
-            if !masks.isEmpty { return (masks, weights) }
+        )
+        var masks: [[Float]] = []
+        var weights: [Float] = []
+        for (mask, w) in zip(plan.coalitions, plan.weights) where !mask.isEmpty && !mask.isFull {
+            masks.append((0 ..< d).map { mask.contains($0) ? 1.0 : 0.0 })
+            let resolvedW = w > 0.0 ? w : LogCombinatorics.shapleyKernelWeight(featureCount: d, size: mask.count)
+            weights.append(Float(Swift.max(1e-4, resolvedW)))
         }
-        return ([Array(repeating: 1.0, count: d)], [1.0])
+        guard !masks.isEmpty else {
+            throw .invalidRequestStructure(details: "Shapley mask sampler produced no interior coalitions for featureCount \(d)")
+        }
+        return (masks, weights)
     }
 
     private static func extractRows(_ arr: MLXArray, rows: Int, cols: Int) -> [[Double]] {

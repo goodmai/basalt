@@ -109,32 +109,6 @@ package enum LTX25CheckpointSanitizer {
         return nil
     }
 
-    package static func installStandardQuantizedIfPresent(in directories: [URL], module: Module) {
-        let quant: [String: Any]? = directories.lazy.compactMap { dir in
-            guard let data = try? Data(contentsOf: dir.appending(component: "config.json")),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return nil
-            }
-            return (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any])
-        }.first
-        guard let quant else { return }
-        let bits = (quant["bits"] as? Int) ?? 4
-        let groupSize = (quant["group_size"] as? Int) ?? 64
-        let rawMode = (quant["mode"] as? String)?.lowercased() ?? "affine"
-        let mode: QuantizationMode = switch rawMode {
-        case "mxfp4": .mxfp4
-        case "nvfp4": .nvfp4
-        default: .affine
-        }
-        var updates: [(String, Module)] = []
-        for (path, leaf) in module.leafModules().flattened() {
-            if let lin = leaf as? Linear, !(lin is any Quantized), lin.weight.dim(-1).isMultiple(of: groupSize) {
-                updates.append((path, QuantizedLinear(lin, groupSize: groupSize, bits: bits, mode: mode)))
-            }
-        }
-        try? FlintModel.applyLeafModuleUpdatesChecked(updates, in: module)
-    }
-
     private static func sanitize(
         weights: [String: MLXArray],
         expected: [String: MLXArray],
@@ -275,6 +249,17 @@ package enum LTX25CheckpointSanitizer {
 }
 
 extension LTX25CheckpointSanitizer {
+    package static func installStandardQuantizedIfPresent(in directories: [URL], module: Module) throws(BasaltError) {
+        guard let spec = try ImageStrictWeightLoader.readQuantizationSpec(in: directories) else { return }
+        var updates: [(String, Module)] = []
+        for (path, leaf) in module.leafModules().flattened() {
+            if let lin = leaf as? Linear, !(lin is any Quantized), lin.weight.dim(-1).isMultiple(of: spec.groupSize) {
+                updates.append((path, QuantizedLinear(lin, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)))
+            }
+        }
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: module)
+    }
+
     package static func mapAVDiTModulePath(_ rawPath: String) -> String {
         mapAVDiTBase(stripContainerPrefix(rawPath))
     }

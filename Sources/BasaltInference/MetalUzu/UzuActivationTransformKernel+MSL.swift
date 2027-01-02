@@ -22,10 +22,8 @@ enum UzuActivationTransformMSL {
             return float(ptr[idx]);
         }
 
-        inline bool uzu_act_isnan(float x) {
-            const uint b = as_type<uint>(x);
-            return ((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u);
-        }
+        inline bool uzu_act_isnan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; }
+        inline bool uzu_act_isfinite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
 
         inline float4 uzu_wht4_block(ushort lane, float4 vals, ushort lanes, float inv_sqrt) {
             float v[4] = {vals.x, vals.y, vals.z, vals.w};
@@ -199,7 +197,7 @@ enum UzuActivationTransformMSL {
         const float local_abs = max(max(fabs(vals.x), fabs(vals.y)), max(fabs(vals.z), fabs(vals.w)));
         const uint scale_lanes = uint(SCALE_GS) / 4u;
         const float group_max = uzu_reduce_adj_fmax(in_bounds ? local_abs : 0.0f, scale_lanes);
-        const float scale = (isfinite(group_max) && group_max > 0.0f) ? (group_max / 127.0f) : 1.0f;
+        const float scale = (uzu_act_isfinite(group_max) && group_max > 0.0f) ? (group_max / 127.0f) : 1.0f;
 
         int8_t codes[4];
         int code_sum = 0;
@@ -459,7 +457,7 @@ enum UzuActivationTransformMSL {
         if (lane == 0u) { sg_maxima[sg] = sg_m; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float row_max = simd_max(lane < 16u ? sg_maxima[lane] : 0.0f);
-        const float sc = (isfinite(row_max) && row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float sc = (uzu_act_isfinite(row_max) && row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
 
         int cg_sums[4] = {0, 0, 0, 0};
         for (uint vi = 0u; vi < vpt; ++vi) {

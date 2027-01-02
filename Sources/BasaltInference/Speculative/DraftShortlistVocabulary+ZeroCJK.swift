@@ -226,15 +226,7 @@ extension DraftShortlistVocabulary {
         if draftHead is MACaQQuantizedLinear {
             return self
         }
-        let dense: MLXArray
-        if let qHead = draftHead as? QuantizedLinear {
-            dense = dequantized(
-                qHead.weight, scales: qHead.scales, biases: qHead.biases,
-                groupSize: qHead.groupSize, bits: qHead.bits, mode: qHead.mode
-            )
-        } else {
-            dense = draftHead.weight
-        }
+        let dense = SpectralLoRAMath.baseDenseWeight(of: draftHead)
         let cols = dense.dim(-1)
         guard cols > 0, cols.isMultiple(of: groupSize) else {
             throw .invalidRequestStructure(details: "draft head width \(cols) must be divisible by groupSize \(groupSize)")

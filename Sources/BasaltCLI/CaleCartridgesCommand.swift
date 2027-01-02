@@ -24,6 +24,15 @@ public struct URLSessionCaleCartridgesTransport: CaleCartridgesHTTPTransport {
         self.timeoutSeconds = timeoutSeconds
     }
 
+    static func configuration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return config
+    }
+
     public func send(
         method: String, url: URL, headers: [String: String], body: Data?
     ) async throws -> CaleCartridgesHTTPResponse {
@@ -32,7 +41,9 @@ public struct URLSessionCaleCartridgesTransport: CaleCartridgesHTTPTransport {
         request.timeoutInterval = timeoutSeconds
         request.httpBody = body
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let session = URLSession(configuration: Self.configuration())
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request, delegate: NoRedirects())
         return CaleCartridgesHTTPResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
     }
 }
@@ -405,10 +416,10 @@ private extension CaleCartridgesCommand {
     static func extractErrorMessage(_ data: Data) -> String {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
-            return msg
+            let clean = SecretRedactor.redact(msg).trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "request rejected" : String(clean.prefix(256))
         }
-        let raw = String(decoding: data.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.isEmpty ? "empty response body" : raw
+        return data.isEmpty ? "empty response body" : "unexpected error response"
     }
 
     static func formatList(_ response: CaleCartridgeListRESTResponse, json: Bool) throws -> String {

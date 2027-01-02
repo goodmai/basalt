@@ -272,34 +272,23 @@ extension PromptCacheDiskStore {
 }
 
 extension PromptCacheDiskStore {
-    private static func isUnpersistableLayer(_ layer: KVCache) -> Bool {
-        layer is KEqVRowKVCache
-            || layer is QuantizedKEqVRowKVCache
-            || layer is Inkling2WindowKVCache
-            || layer is RWKV7LayerCache
-            || layer is XLSTMLayerCache
-            || layer is FastWeightLayerCache
-            || layer is AliceAIKDACache
-            || isUnpersistableHybridLayer(layer)
-    }
-
-    private static func isUnpersistableHybridLayer(_ layer: KVCache) -> Bool {
-        layer is NemotronMambaCache
-            || layer is Qwen4GDNCache
-            || layer is Qwen4QSACache
-            || layer is MirageKVCache
-            || layer is MirageEngramCache
-            || layer.isHYV4FlashCache
-            || layer is PHOTONLevelCache
-            || layer is LastKVLayerCacheAdapter
-            || layer is LastKVSelectiveRetentionCache
+    private static func isPersistableLayer(_ layer: KVCache) -> Bool {
+        type(of: layer) == KVCacheSimple.self
+            || layer is FusedPrefillD512KVCache
+            || type(of: layer) == RotatingKVCache.self
+            || type(of: layer) == QuantizedKVCache.self
+            || type(of: layer) == ChunkedKVCache.self
+            || type(of: layer) == MambaCache.self
+            || type(of: layer) == ArraysCache.self
+            || type(of: layer) == CacheList.self
+            || type(of: layer) == TurboQuantKVCache.self
     }
 
     @discardableResult
     mutating func store(
         fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = []
     ) -> String? {
-        guard !cache.layers.contains(where: Self.isUnpersistableLayer) else { return nil }
+        guard cache.layers.allSatisfy(Self.isPersistableLayer) else { return nil }
         let name = Self.fileName(fingerprint: fingerprint, namespace: namespace, tokens: tokens)
         let final = url(name)
         if FileManager.default.fileExists(atPath: final.path) {

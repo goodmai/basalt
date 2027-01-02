@@ -115,7 +115,7 @@ package enum VideoDiTCheckpointCompat {
         } else if let qtip = QTIPNativeLoader.manifest(in: weightDir) ?? QTIPNativeLoader.manifest(in: rootDir) {
             try QTIPNativeLoader.install(qtip, in: module)
         } else {
-            LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: [weightDir, rootDir], module: module)
+            try LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: [weightDir, rootDir], module: module)
         }
     }
 

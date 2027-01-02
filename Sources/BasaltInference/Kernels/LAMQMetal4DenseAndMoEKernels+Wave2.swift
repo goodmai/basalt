@@ -130,6 +130,7 @@ extension LAMQMetal4DenseAndMoEKernels {
             template: [
                 ("M", g.outFeatures), ("R", rowsPerGroup), ("N", g.inFeatures),
                 ("DIV", g.xDivisor), ("GROUPS", g.rowGroups), ("PAGED_ARENA", pagedArena),
+                ("SENTINEL", numExperts),
             ],
             grid: (totalBlocks * 128, ns, 1),
             threadGroup: (128, 1, 1),
@@ -251,8 +252,9 @@ private enum LAMQWave2MSL {
         const uint blocks_per_rg = (uint(R) + 31u) / 32u;
         const uint rg = block / blocks_per_rg, rb = (block % blocks_per_rg) * 32u;
         const uint e = lamq_load_u32(ids, ulong(unit));
-        const uint slot_v = PAGED_ARENA ? lamq_load_u32(smap, ulong(e)) : 0u;
-        if (PAGED_ARENA && slot_v == 0xFFFFFFFFu) {
+        const bool bad_e = (e >= uint(SENTINEL));
+        const uint slot_v = (!bad_e && PAGED_ARENA) ? lamq_load_u32(smap, ulong(e)) : 0u;
+        if (bad_e || (PAGED_ARENA && slot_v == 0xFFFFFFFFu)) {
             for (uint j = tid; j < 32u; j += 128u) {
                 const uint r = rb + j;
                 if (r < uint(R)) { y[ulong(unit) * ulong(M) + ulong(rg) * ulong(R) + ulong(r)] = 0.0f; }

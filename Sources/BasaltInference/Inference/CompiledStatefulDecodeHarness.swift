@@ -66,45 +66,6 @@ public final class CompiledRecurrentStateBox: Updatable {
     public var shapeDescriptors: [CompiledStateTensorDescriptor] {
         slots.map { CompiledStateTensorDescriptor(shape: $0.shape, dtypeTag: String(describing: $0.dtype)) }
     }
-
-    public static func classifyCache(_ cache: any KVCache) -> CompiledStateSlotKind {
-        if isRecurrentCache(cache) { return .recurrent }
-        if isStandardAttentionCache(cache) || isBasaltAttentionCache(cache) { return .attentionKV }
-        return .custom
-    }
-
-    public static func attentionSlotCapacities(
-        from caches: [any KVCache]
-    ) -> (slots: [CompiledAttentionSlotCapacity], hasUninitializedAttention: Bool) {
-        var result: [CompiledAttentionSlotCapacity] = []
-        for (index, cache) in caches.enumerated() where classifyCache(cache) == .attentionKV {
-            let tensors = cache.innerState()
-            guard tensors.count >= 2, tensors[0].ndim >= 3 else { return ([], true) }
-            let backingCapacity = tensors[0].dim(2)
-            let capacity = cache.maxSize.map { backingCapacity >= $0 ? Int.max : backingCapacity } ?? backingCapacity
-            result.append(CompiledAttentionSlotCapacity(layerIndex: index, offset: cache.offset, capacity: capacity))
-        }
-        return (result, false)
-    }
-
-    private static func isRecurrentCache(_ cache: any KVCache) -> Bool {
-        cache is MambaCache || cache is NemotronMambaCache || cache is ArraysCache
-            || cache is Qwen4GDNCache || cache is RWKV7LayerCache || cache is AliceAIKDACache
-            || cache is XLSTMLayerCache || cache is FastWeightLayerCache
-            || cache is ConvolutionStatesCache || cache is LastKVLayerCacheAdapter
-    }
-
-    private static func isStandardAttentionCache(_ cache: any KVCache) -> Bool {
-        cache is KVCacheSimple || cache is RotatingKVCache || cache is TurboQuantKVCache
-            || cache is any QuantizedKVCacheProtocol || cache is any KVCacheAttentionProtocol
-    }
-
-    private static func isBasaltAttentionCache(_ cache: any KVCache) -> Bool {
-        cache is BatchRotatingKVCache || cache is BatchKVCache || cache is EvictingKVCache
-            || cache is Inkling2WindowKVCache || cache is GaugeRoPEKVCache || cache is PagedKVCache
-            || cache is Qwen4QSACache || cache is DSALatentKVCache
-            || cache is KEqVRowKVCache || cache is PHOTONLevelCache
-    }
 }
 
 public struct CompiledStatefulDecodeMetrics: Sendable, Equatable {
@@ -214,6 +175,7 @@ public final class CompiledStatefulDecodeStep: CompiledTraceInvalidating {
     private var activeCache: [any KVCache] = []
     private var activeInputState: LMOutput.State?
     private var activeTracedOutputState: LMOutput.State?
+    private var compiledProducedModelState = false
     private var didTraceCurrentCall = false
     private var tracedOffsetDeltas: [Int] = []
     private var compilationCount = 0
@@ -259,6 +221,7 @@ public final class CompiledStatefulDecodeStep: CompiledTraceInvalidating {
         activeCache = []
         activeInputState = nil
         activeTracedOutputState = nil
+        compiledProducedModelState = false
         didTraceCurrentCall = false
         invalidationCount += 1
     }
@@ -297,7 +260,16 @@ public final class CompiledStatefulDecodeStep: CompiledTraceInvalidating {
         stateBox.capture(from: cache)
         let (attentionSlots, hasUninitialized) = CompiledRecurrentStateBox.attentionSlotCapacities(from: cache)
         reconcileModelCacheState(model: model, attentionSlots: attentionSlots, options: options)
-        let request = makeModelRequest(model: model, tokens: tokens, attentionSlots: attentionSlots, options: options)
+        let hasExternalState = state != nil || compiledProducedModelState
+        let hasUnsupportedCache = CompiledRecurrentStateBox.hasUnsupportedCacheState(in: cache)
+        let request = makeModelRequest(
+            model: model,
+            tokens: tokens,
+            attentionSlots: attentionSlots,
+            options: options,
+            hasExternalModelState: hasExternalState,
+            hasUnsupportedCache: hasUnsupportedCache
+        )
         switch CompiledStatefulDecodeEligibility.evaluate(request) {
         case .reject(let reason):
             return runModelFallback(model: model, tokens: tokens, cache: cache, state: state, reason: reason)
@@ -312,16 +284,20 @@ public final class CompiledStatefulDecodeStep: CompiledTraceInvalidating {
 
 private extension CompiledStatefulDecodeStep {
     func reconcilePureCacheState(options: CompiledStatefulStepOptions, trackedModules: [Module]) {
-        guard compiledFn != nil else { return }
         if options.epoch != compiledEpoch, !strictEpochRejection {
-            epochInvalidationCount += 1
-            invalidate()
+            if compiledFn != nil || compiledProgram != nil {
+                epochInvalidationCount += 1
+            }
+            if compiledFn != nil {
+                invalidate()
+            }
             compiledEpoch = options.epoch
             for module in trackedModules {
                 BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
             }
             return
         }
+        guard compiledFn != nil else { return }
         if let cached = compiledKey, cached.stateDescriptors != stateBox.shapeDescriptors, !strictShapeStability {
             shapeInvalidationCount += 1
             invalidate()
@@ -333,19 +309,24 @@ private extension CompiledStatefulDecodeStep {
         attentionSlots: [CompiledAttentionSlotCapacity],
         options: CompiledStatefulStepOptions
     ) {
-        guard compiledFn != nil else { return }
         let modelModule: Module = model
-        if compiledModelRef !== modelModule {
+        if let existing = compiledModelRef, existing !== modelModule {
             invalidate()
             return
         }
         if options.epoch != compiledEpoch, !strictEpochRejection {
-            epochInvalidationCount += 1
-            invalidate()
+            if compiledFn != nil || compiledModelRef != nil {
+                epochInvalidationCount += 1
+            }
+            if compiledFn != nil {
+                invalidate()
+            }
             compiledEpoch = options.epoch
+            compiledProducedModelState = false
             BasaltCompiledTraceSeam.invalidateCompiledTraces(in: modelModule)
             return
         }
+        guard compiledFn != nil else { return }
         if let cached = compiledKey, cached.stateDescriptors != stateBox.shapeDescriptors, !strictShapeStability {
             shapeInvalidationCount += 1
             invalidate()
@@ -386,7 +367,9 @@ private extension CompiledStatefulDecodeStep {
         model: any LanguageModel,
         tokens: MLXArray,
         attentionSlots: [CompiledAttentionSlotCapacity],
-        options: CompiledStatefulStepOptions
+        options: CompiledStatefulStepOptions,
+        hasExternalModelState: Bool,
+        hasUnsupportedCache: Bool
     ) -> CompiledStatefulDecodeRequest {
         let (batchSize, tokenCount) = Self.extractBatchAndTokens(from: tokens)
         let shape = CompiledStatefulDecodeShapeState(
@@ -397,7 +380,7 @@ private extension CompiledStatefulDecodeStep {
             attentionSlots: attentionSlots
         )
         let untraced = options.overlayCount(including: BasaltCompiledTraceSeam.containsUntracedModule(in: model))
-        let guards = CompiledStatefulDecodeRuntimeGuards(
+        var guards = CompiledStatefulDecodeRuntimeGuards(
             activeUntracedOverlayCount: untraced,
             isTraining: options.isTraining || model.training,
             hasExternalProbe: currentBasaltForwardProbe != nil,
@@ -405,6 +388,8 @@ private extension CompiledStatefulDecodeStep {
             currentEpoch: options.epoch,
             expectedEpoch: compiledFn != nil ? compiledEpoch : nil
         )
+        guards.hasExternalModelState = hasExternalModelState
+        guards.hasUnsupportedCacheState = hasUnsupportedCache
         return CompiledStatefulDecodeRequest(family: options.family, shape: shape, guards: guards, limits: options.limits)
     }
 }
@@ -516,8 +501,14 @@ private extension CompiledStatefulDecodeStep {
         let raw = runner([tokens])
         if didTraceCurrentCall {
             tracedOffsetDeltas = zip(cache, beforeOffsets).map { $0.offset - $1 }
+            if activeTracedOutputState != nil {
+                compiledProducedModelState = true
+                compiledFn = nil
+                compiledKey = nil
+                tracedOffsetDeltas = []
+            }
         } else if tracedOffsetDeltas.count == cache.count {
-            Self.advanceCacheOffsets(cache, by: tracedOffsetDeltas)
+            CompiledRecurrentStateBox.advanceCacheOffsets(cache, by: tracedOffsetDeltas)
         }
         guard let logits = raw.first else {
             return runModelFallback(model: model, tokens: tokens, cache: cache, state: state, reason: .emptyState)
@@ -567,20 +558,6 @@ private extension CompiledStatefulDecodeStep {
         case 1: return (1, tensor.dim(0))
         case 2...: return (tensor.dim(0), tensor.dim(1))
         default: return (0, 0)
-        }
-    }
-
-    static func advanceCacheOffsets(_ caches: [any KVCache], by deltas: [Int]) {
-        for (cache, delta) in zip(caches, deltas) where delta > 0 {
-            if let rwkv = cache as? RWKV7LayerCache {
-                rwkv.advance(by: delta)
-            } else if let gdn = cache as? Qwen4GDNCache {
-                gdn.advance(delta)
-            } else if let nemotron = cache as? NemotronMambaCache {
-                nemotron.offset += delta
-            } else if let arrays = cache as? ArraysCache {
-                arrays.offset += delta
-            }
         }
     }
 }

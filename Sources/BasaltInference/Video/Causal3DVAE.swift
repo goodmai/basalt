@@ -82,8 +82,8 @@ public struct Causal3DVAEConfig: Sendable, Codable, Equatable {
         self.baseChannels = Swift.max(4, baseChannels ?? variant.defaultBaseChannels)
         self.temporalScale = Swift.max(1, temporalScale)
         self.spatialScale = Swift.max(1, spatialScale)
-        let neededStages = Swift.max(4, Int(log2(Double(self.spatialScale)).rounded()) + 1)
-        self.channelMultipliers = [4, 2, 2, 1] + Array(repeating: 1, count: Swift.max(0, neededStages - 4))
+        let neededStages = Swift.max(1, self.spatialScale.trailingZeroBitCount + 1)
+        self.channelMultipliers = Array([4, 2, 2, 1].prefix(neededStages)) + Array(repeating: 1, count: Swift.max(0, neededStages - 4))
         self.resBlocksPerStage = 2
         self.causalPadding = causalPadding
         self.normEps = 1e-6

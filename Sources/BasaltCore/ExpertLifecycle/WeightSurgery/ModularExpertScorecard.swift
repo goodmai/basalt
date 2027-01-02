@@ -191,6 +191,7 @@ extension ModularExpertScorecard {
         thresholds: ExpertScorecardThresholds = ExpertScorecardThresholds()
     ) throws(WeightSurgeryError) -> ModularExpertScorecard {
         let ordered = try validateStages(stages)
+        try validateThresholds(thresholds)
         let baseline = ordered[0]
         var deltas: [ExpertStageDeltaSummary] = []
         var violations: [String] = []
@@ -235,6 +236,7 @@ extension ModularExpertScorecard {
             throw .serializationFailure(detail: "\(error)")
         }
         _ = try validateStages(decoded.stages)
+        try validateThresholds(decoded.thresholds)
         return decoded
     }
 
@@ -313,6 +315,29 @@ extension ModularExpertScorecard {
         }
     }
 
+    private static func validateThresholds(
+        _ thresholds: ExpertScorecardThresholds
+    ) throws(WeightSurgeryError) {
+        let nonNegativeLimits: [(String, Double)] = [
+            ("retainedDrops.postGraft", thresholds.retainedDrops.postGraft),
+            ("retainedDrops.postSoftDisable", thresholds.retainedDrops.postSoftDisable),
+            ("retainedDrops.postHardExcision", thresholds.retainedDrops.postHardExcision),
+            ("targetBounds.maxScorePostSoftDisable", thresholds.targetBounds.maxScorePostSoftDisable),
+            ("targetBounds.maxScorePostHardExcision", thresholds.targetBounds.maxScorePostHardExcision),
+            ("targetBounds.maxResurrectionDelta", thresholds.targetBounds.maxResurrectionDelta),
+        ]
+        for (name, value) in nonNegativeLimits {
+            guard value.isFinite, value >= 0 else {
+                throw .nonFiniteMetric(name: "thresholds.\(name)")
+            }
+        }
+        guard thresholds.targetBounds.minGainPostGraft.isFinite else {
+            throw .nonFiniteMetric(name: "thresholds.targetBounds.minGainPostGraft")
+        }
+    }
+}
+
+extension ModularExpertScorecard {
     private static func computeDelta(
         snapshot: ExpertStageSnapshot,
         baseline: ExpertStageSnapshot

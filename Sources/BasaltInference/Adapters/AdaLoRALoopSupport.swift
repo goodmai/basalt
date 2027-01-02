@@ -213,6 +213,10 @@ enum AdaLoRALoopSupport {
         optimizer: TrainingOptimizer,
         context: ModelContext
     ) throws -> (losses: [Float], nonFiniteStep: Int?, ema: EMAWeightShadow?) {
+        let root: Module = context.model
+        let wasTraining = root.training
+        root.train(true)
+        defer { root.train(wasTraining) }
         let rows = tokenizeTexts(texts, tokenizer: context.tokenizer)
         var runner = LoopRunner(schedule: try AdaLoRAScheduleState(
             modulePaths: AdaLoRAMath.modulePaths(in: context.model), config: config.scheduleConfig, totalSteps: config.iterations

@@ -61,13 +61,15 @@ extension ScalarProjectionHead: RewardSHAPScoringHead {
         extractConcepts: Bool = false
     ) throws(BasaltError) -> [RewardSHAPHeadOutput] {
         guard hidden.ndim == 2, hidden.dim(1) == inputDim else {
+            let actualDim = hidden.ndim > 0 ? "\(hidden.dim(-1))" : "0D"
             throw .invalidRequestStructure(
-                details: "reward_shap: hidden dimension \(hidden.dim(-1)) does not match reward head inputDim \(inputDim)"
+                details: "reward_shap: hidden dimension \(actualDim) (shape \(hidden.shape)) does not match reward head inputDim \(inputDim)"
             )
         }
         let batch = hidden.dim(0)
         guard batch > 0 else { return [] }
-        let raw = self(hidden.asType(.float32)).asType(.float32)
+        let input32 = RewardSHAPHeadLoader.toFloat32Safe(hidden)
+        let raw = self(input32).asType(.float32)
         eval(raw)
         let values = raw.asArray(Float.self)
         var outputs: [RewardSHAPHeadOutput] = []
@@ -110,21 +112,23 @@ extension SARMRewardHead: RewardSHAPScoringHead {
         extractConcepts: Bool = false
     ) throws(BasaltError) -> [RewardSHAPHeadOutput] {
         guard hidden.ndim == 2, hidden.dim(1) == inputDim else {
+            let actualDim = hidden.ndim > 0 ? "\(hidden.dim(-1))" : "0D"
             throw .invalidRequestStructure(
-                details: "reward_shap: hidden dimension \(hidden.dim(-1)) does not match sarm_head inputDim \(inputDim)"
+                details: "reward_shap: hidden dimension \(actualDim) (shape \(hidden.shape)) does not match sarm_head inputDim \(inputDim)"
             )
         }
         let batch = hidden.dim(0)
         guard batch > 0 else { return [] }
+        let input32 = RewardSHAPHeadLoader.toFloat32Safe(hidden)
         if extractConcepts {
             var results: [RewardSHAPHeadOutput] = []
             results.reserveCapacity(batch)
             for row in 0 ..< batch {
-                results.append(try score(hidden: hidden[row], topK: topK))
+                results.append(try score(hidden: input32[row], topK: topK))
             }
             return results
         }
-        let raw = self(hidden.asType(.float32)).asType(.float32)
+        let raw = self(input32).asType(.float32)
         eval(raw)
         let values = raw.asArray(Float.self)
         var outputs: [RewardSHAPHeadOutput] = []
@@ -355,12 +359,31 @@ public enum RewardSHAPHeadLoader {
         }
     }
 
+    static func toFloat32Safe(_ array: MLXArray) -> MLXArray {
+        guard array.dtype == .float64 else { return array.asType(.float32) }
+        return Device.withDefaultDevice(.cpu) {
+            let cast = array.asType(.float32)
+            eval(cast)
+            return cast
+        }
+    }
+
     static func verifyFiniteWeights(of head: Module) throws(BasaltError) {
         let flat = head.parameters().flattened()
         for (name, tensor) in flat {
-            let bad = (isNaN(tensor) .|| isInf(tensor)).any()
-            eval(bad)
-            if bad.item(Bool.self) {
+            let hasBad: Bool
+            if tensor.dtype == .float64 {
+                hasBad = Device.withDefaultDevice(.cpu) {
+                    let bad = (isNaN(tensor) .|| isInf(tensor)).any()
+                    eval(bad)
+                    return bad.item(Bool.self)
+                }
+            } else {
+                let bad = (isNaN(tensor) .|| isInf(tensor)).any()
+                eval(bad)
+                hasBad = bad.item(Bool.self)
+            }
+            if hasBad {
                 throw .inferenceError("reward_shap: reward head weight '\(name)' contains non-finite values")
             }
         }

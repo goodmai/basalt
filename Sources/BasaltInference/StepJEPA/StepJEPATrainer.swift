@@ -161,10 +161,20 @@ enum StepJEPATrainSupport {
         }
         guard vectors.count >= 2 else { return (nil, nil) }
         let mat = concatenated(vectors, axis: 0).asType(.float32)
-        let unit = mat / maximum(sqrt((mat * mat).sum(axis: -1, keepDims: true)), MLXArray(Float(1e-9)))
+        let unit = mat / sqrt(maximum((mat * mat).sum(axis: -1, keepDims: true), MLXArray(Float(1e-18))))
         eval(unit)
-        let iso = try? EmbeddingIsotropy.measure(unit, sliceCount: 128, seed: 42)
-        return (iso?.effectiveRank, iso?.eppsPulley)
+        do {
+            let iso = try EmbeddingIsotropy.measure(unit, sliceCount: 128, seed: 42)
+            return (iso.effectiveRank, iso.eppsPulley)
+        } catch {
+            return (nil, nil)
+        }
+    }
+
+    static func evaluateRankCollapseGuard(beforeRank: Double?, afterRank: Double?) -> Bool {
+        guard let beforeRank, beforeRank.isFinite, beforeRank > 0 else { return true }
+        guard let afterRank, afterRank.isFinite, afterRank > 0 else { return true }
+        return afterRank < max(1.0, beforeRank * 0.5)
     }
 }
 
@@ -272,7 +282,7 @@ extension MLXInferenceEngine {
         }
         let after = StepJEPATrainSupport.probeIsotropy(model: joint.backbone, components: joint.components, dataset: dataset, tokenizer: tokenizer)
         (report.effectiveRankBefore, report.effectiveRankAfter, report.eppsPulleyAfter) = (before.rank, after.rank, after.eppsPulley)
-        if let afterRank = after.rank, let beforeRank = before.rank { report.rankCollapseGuardTriggered = afterRank < max(1.0, beforeRank * 0.5) }
+        report.rankCollapseGuardTriggered = StepJEPATrainSupport.evaluateRankCollapseGuard(beforeRank: before.rank, afterRank: after.rank)
         return report
     }
 }

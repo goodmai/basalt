@@ -171,9 +171,12 @@ public final class BoundarySnapshotStore {
             existing.lastAccess = clock
             return key
         }
-        let parent = policy.enableDeltaKV ? findLongestParent(namespace: namespace, adapterSHA: adapterSHA, tokens: tokens) : nil
+        let candidateParent = policy.enableDeltaKV ? findLongestParent(namespace: namespace, adapterSHA: adapterSHA, tokens: tokens) : nil
+        let parent = candidateParent.flatMap { Self.isCompatibleParent($0, for: cache) ? $0 : nil }
         let deltaStart = parent?.key.boundaryOffset ?? 0
-        let payloads = Self.extractPayloads(cache: cache, boundaryOffset: tokens.count, deltaStart: deltaStart)
+        guard let payloads = Self.extractPayloads(cache: cache, boundaryOffset: tokens.count, deltaStart: deltaStart) else {
+            return nil
+        }
         let neededBytes = payloads.reduce(ByteCount.zero) { $0 + $1.byteCount }
         guard neededBytes <= policy.byteBudget else { return nil }
         makeRoom(for: neededBytes, preservingID: parent?.id)
@@ -344,29 +347,69 @@ extension BoundarySnapshotStore {
         byteCount -= entry.byteCount
         return entry.byteCount
     }
+}
+
+extension BoundarySnapshotStore {
+    private static func isFullAttentionLayer(_ layer: any KVCache) -> Bool {
+        !layer.isSnapshotOnly && layer.holdsWholeContext && !(layer is KEqVRowKVCache) && layer.state.count == 2
+    }
+
+    private static func isCompatibleParent(_ parent: BoundarySnapshotEntry, for cache: [any KVCache]) -> Bool {
+        guard parent.layers.count == cache.count else { return false }
+        for (payload, layer) in zip(parent.layers, cache) {
+            let layerIsFull = isFullAttentionLayer(layer)
+            switch payload.kind {
+            case .fullAttention(_, _, let endOffset):
+                if !layerIsFull || endOffset != parent.key.boundaryOffset { return false }
+            case .snapshotOnly:
+                if layerIsFull { return false }
+            }
+        }
+        return true
+    }
+
+    private static func syncSnapshotOffset(_ copy: any KVCache, to boundaryOffset: Int) {
+        (copy as? ArraysCache)?.offset = boundaryOffset
+        (copy as? NemotronMambaCache)?.offset = boundaryOffset
+        (copy as? GigaChat4LinearCache)?.offset = boundaryOffset
+        (copy as? AliceAIKDACache)?.offset = boundaryOffset
+        (copy as? Qwen4GDNCache)?.offset = boundaryOffset
+        (copy as? Qwen4QSACache)?.offset = boundaryOffset
+        (copy as? PHOTONLevelCache)?.offset = boundaryOffset
+        if copy.isIndexedSnapshotLayer, copy.offset > boundaryOffset {
+            _ = copy.trim(copy.offset - boundaryOffset)
+        }
+    }
 
     private static func extractPayloads(
         cache: [any KVCache],
         boundaryOffset: Int,
         deltaStart: Int
-    ) -> [BoundaryLayerPayload] {
-        cache.map { layer in
-            if layer.isSnapshotOnly || !layer.holdsWholeContext || layer is KEqVRowKVCache || layer.state.count != 2 {
+    ) -> [BoundaryLayerPayload]? {
+        guard boundaryOffset > 0, deltaStart >= 0, deltaStart < boundaryOffset else { return nil }
+        var payloads: [BoundaryLayerPayload] = []
+        payloads.reserveCapacity(cache.count)
+        for layer in cache {
+            if !isFullAttentionLayer(layer) {
                 let copy = layer.copy()
-                (copy as? ArraysCache)?.offset = boundaryOffset
-                (copy as? NemotronMambaCache)?.offset = boundaryOffset
-                (copy as? AliceAIKDACache)?.offset = boundaryOffset
-                (copy as? Qwen4GDNCache)?.offset = boundaryOffset
-                (copy as? Qwen4QSACache)?.offset = boundaryOffset
+                copy.finalize()
+                syncSnapshotOffset(copy, to: boundaryOffset)
                 let arrays = copy.innerState()
                 if !arrays.isEmpty { eval(arrays) }
-                return BoundaryLayerPayload(kind: .snapshotOnly(cache: copy))
+                payloads.append(BoundaryLayerPayload(kind: .snapshotOnly(cache: copy)))
+                continue
+            }
+            let state = layer.state
+            guard layer.offset >= boundaryOffset,
+                  state.allSatisfy({ $0.ndim >= 3 && $0.dim(2) >= boundaryOffset }) else {
+                return nil
             }
             let range = deltaStart ..< boundaryOffset
-            let sliced = layer.state.map { contiguous($0[.ellipsis, range, 0...]) }
+            let sliced = state.map { contiguous($0[.ellipsis, range, 0...]) }
             if !sliced.isEmpty { eval(sliced) }
-            return BoundaryLayerPayload(kind: .fullAttention(arrays: sliced, startOffset: deltaStart, endOffset: boundaryOffset))
+            payloads.append(BoundaryLayerPayload(kind: .fullAttention(arrays: sliced, startOffset: deltaStart, endOffset: boundaryOffset)))
         }
+        return payloads
     }
 
     private static func materializeLayers(from chain: [BoundarySnapshotEntry]) -> [any KVCache] {

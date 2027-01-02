@@ -243,7 +243,8 @@ extension GenerationPlan {
         _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
         reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
-        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention, !settings.usesMarlinLoopedMemory,
+        guard sameEpoch, cacheEnabled, settings.cacheStorePolicy.allowStore,
+              !settings.ringDistributed, !settings.usesTucker3DKV, !settings.usesLastKVRetention, !settings.usesMarlinLoopedMemory,
               settings.capabilities.allows(.promptCacheReuse),
               ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
         return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)

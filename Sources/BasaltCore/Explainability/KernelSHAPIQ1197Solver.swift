@@ -49,7 +49,7 @@ public enum KernelSHAPIQ1197Solver: Sendable {
                 featureCount: d, budget: config.budget, kernel: .shapley, paired: config.paired, seed: config.seed
             )
         }
-        return borderFirstSamplingPlan(featureCount: d, config: config)
+        return try borderFirstSamplingPlan(featureCount: d, config: config)
     }
 
     public static func explain(
@@ -103,7 +103,7 @@ public enum KernelSHAPIQ1197Solver: Sendable {
 }
 
 extension KernelSHAPIQ1197Solver {
-    private static func borderFirstSamplingPlan(featureCount d: Int, config: KernelSHAPIQConfig) -> CoalitionSamplingPlan {
+    private static func borderFirstSamplingPlan(featureCount d: Int, config: KernelSHAPIQConfig) throws(BasaltError) -> CoalitionSamplingPlan {
         let empty = CoalitionMask.empty(featureCount: d)
         let full = CoalitionMask.full(featureCount: d)
         var coalitions = [empty, full]
@@ -113,7 +113,7 @@ extension KernelSHAPIQ1197Solver {
             appendBorderOrderOne(featureCount: d, budget: config.budget, coalitions: &coalitions, weights: &weights, seen: &seen)
         }
         if coalitions.count < config.budget, d >= 2 {
-            appendShapleyInterior(
+            try appendShapleyInterior(
                 featureCount: d, config: config, coalitions: &coalitions, weights: &weights, seen: &seen
             )
         }
@@ -146,19 +146,19 @@ extension KernelSHAPIQ1197Solver {
         coalitions: inout [CoalitionMask],
         weights: inout [Double],
         seen: inout [CoalitionMask: Int]
-    ) {
+    ) throws(BasaltError) {
         let remaining = config.budget - coalitions.count
         guard remaining >= 2 else { return }
-        if let extraPlan = try? CoalitionSampler.sample(
-            featureCount: d, budget: max(2, remaining + 2), kernel: .shapley, paired: config.paired, seed: config.seed
-        ) {
-            for (mask, weight) in zip(extraPlan.coalitions, extraPlan.weights) where !mask.isEmpty && !mask.isFull {
-                guard coalitions.count < config.budget || seen[mask] != nil else { break }
-                let resolvedWeight = weight > 0.0
-                    ? weight
-                    : LogCombinatorics.shapleyKernelWeight(featureCount: d, size: mask.count)
-                record(mask, weight: resolvedWeight, into: &coalitions, weights: &weights, seen: &seen)
-            }
+        let sampleBudget = min(ExplainabilityLimits.maxBudget, max(ExplainabilityLimits.minBudget, remaining + 2))
+        let extraPlan = try CoalitionSampler.sample(
+            featureCount: d, budget: sampleBudget, kernel: .shapley, paired: config.paired, seed: config.seed
+        )
+        for (mask, weight) in zip(extraPlan.coalitions, extraPlan.weights) where !mask.isEmpty && !mask.isFull {
+            guard coalitions.count < config.budget || seen[mask] != nil else { break }
+            let resolvedWeight = weight > 0.0
+                ? weight
+                : LogCombinatorics.shapleyKernelWeight(featureCount: d, size: mask.count)
+            record(mask, weight: resolvedWeight, into: &coalitions, weights: &weights, seen: &seen)
         }
     }
 

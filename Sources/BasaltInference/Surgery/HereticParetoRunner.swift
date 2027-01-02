@@ -126,8 +126,25 @@ public enum HereticParetoRunner {
         return HereticParetoRunOutcome(response: response, winningOverlay: winningOverlay)
     }
 
-    public static func applyOverlay(_ overlay: HereticReversibleOverlay, to module: Module) throws(BasaltError) -> BaselineRestoreVerification {
+    package static func validateOverlayIntegrity(_ overlay: HereticReversibleOverlay) throws(BasaltError) {
         try overlay.descriptor.verifyIntegrity()
+        let descPaths = Set(overlay.descriptor.targetParameterPaths)
+        let snapPaths = Set(overlay.baselineSnapshot.paths)
+        guard overlay.baselineSnapshot.entries.count == overlay.descriptor.targetParameterPaths.count,
+              snapPaths == descPaths else {
+            throw .invalidRequestStructure(details: "heretic overlay snapshot paths do not match descriptor targetParameterPaths")
+        }
+        let actualChecksum = snapshotChecksumSHA256(overlay.baselineSnapshot)
+        guard actualChecksum == overlay.descriptor.baselineChecksumSHA256.lowercased() else {
+            throw .invalidRequestStructure(details: "heretic overlay snapshot checksum does not match descriptor baselineChecksumSHA256")
+        }
+        guard overlay.patches.allSatisfy({ descPaths.contains($0.path) }) else {
+            throw .invalidRequestStructure(details: "heretic overlay contains patch outside descriptor targetParameterPaths")
+        }
+    }
+
+    public static func applyOverlay(_ overlay: HereticReversibleOverlay, to module: Module) throws(BasaltError) -> BaselineRestoreVerification {
+        try validateOverlayIntegrity(overlay)
         _ = try assertExactBaseline(of: module, against: overlay.baselineSnapshot)
         let pairs = try materializeOverlayPairs(patches: overlay.patches, baseline: overlay.baselineSnapshot)
         try applyParameterPairs(pairs, to: module)
@@ -135,6 +152,7 @@ public enum HereticParetoRunner {
     }
 
     public static func undoOverlay(_ overlay: HereticReversibleOverlay, on module: Module) throws(BasaltError) -> BaselineRestoreVerification {
+        try validateOverlayIntegrity(overlay)
         try restoreBaseline(snapshot: overlay.baselineSnapshot, into: module)
         return try assertExactBaseline(of: module, against: overlay.baselineSnapshot)
     }
@@ -531,10 +549,12 @@ extension HereticParetoRunner {
     }
 
     private static func applyParameterPairs(_ pairs: [(String, MLXArray)], to module: Module) throws(BasaltError) {
+        defer {
+            QATAdapterApplicator.invalidateInferenceCache(in: module)
+            BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
+        }
         do { try module.update(parameters: ModuleParameters.unflattened(pairs), verify: [.noUnusedKeys, .shapeMismatch]) }
         catch { throw .inferenceError("heretic overlay module update failed: \(error)") }
-        QATAdapterApplicator.invalidateInferenceCache(in: module)
-        BasaltCompiledTraceSeam.invalidateCompiledTraces(in: module)
         let flat = Dictionary(module.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         let live = pairs.compactMap { flat[$0.0] }
         if !live.isEmpty { eval(live) }

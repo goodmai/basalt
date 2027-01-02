@@ -43,6 +43,11 @@ public enum QwenAudioJevCheckpoint {
         let hasRawTextConv = remapped.contains { key, value in
             key.hasPrefix("language_model.") && key.contains("conv1d.weight") && value.ndim == 3 && value.dim(-1) != 1 && value.dim(1) == 1
         }
+        let hasPyTorchAudioConv = hasRawTextConv || remapped.contains { key, value in
+            guard key.hasPrefix("audio_encoder.conv"), key.hasSuffix(".conv.weight"),
+                  value.ndim == 3, let expectedShape = expected[key]?.shape else { return false }
+            return value.shape != expectedShape && [value.dim(0), value.dim(2), value.dim(1)] == expectedShape
+        }
         var sanitized: [String: MLXArray] = [:]
         sanitized.reserveCapacity(remapped.count)
         for (key, rawValue) in remapped {
@@ -50,9 +55,11 @@ public enum QwenAudioJevCheckpoint {
                 key: key,
                 value: rawValue,
                 expectedShape: expected[key]?.shape,
-                shiftTextNorms: hasRawTextConv
+                shiftTextNorms: hasRawTextConv,
+                transposeSquareAudioConv: hasPyTorchAudioConv
             )
         }
+        FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: sanitized)
         return sanitized
     }
 
@@ -86,17 +93,20 @@ public enum QwenAudioJevCheckpoint {
         key: String,
         value: MLXArray,
         expectedShape: [Int]?,
-        shiftTextNorms: Bool
+        shiftTextNorms: Bool,
+        transposeSquareAudioConv: Bool
     ) -> MLXArray {
         if key.hasPrefix("language_model."), key.contains("conv1d.weight"),
            value.ndim == 3, value.dim(-1) != 1, value.dim(1) == 1 {
             return value.movedAxis(source: 2, destination: 1)
         }
         if key.hasPrefix("audio_encoder.conv"), key.hasSuffix(".conv.weight"),
-           value.ndim == 3, let expectedShape,
-           value.shape != expectedShape,
-           [value.dim(0), value.dim(2), value.dim(1)] == expectedShape {
-            return value.transposed(0, 2, 1)
+           value.ndim == 3, let expectedShape {
+            let needsSwap = (value.shape != expectedShape && [value.dim(0), value.dim(2), value.dim(1)] == expectedShape)
+                || (transposeSquareAudioConv && value.shape == expectedShape && value.dim(1) == value.dim(2))
+            if needsSwap {
+                return value.transposed(0, 2, 1)
+            }
         }
         if shiftTextNorms, key.hasPrefix("language_model."), value.ndim == 1,
            textNormSuffixes.contains(where: { key.hasSuffix($0) }) {
@@ -215,9 +225,9 @@ extension QwenAudioJevModel {
         let audioCount = audioEmbeds.dim(1)
         let seqLen = ids.dim(1)
         let start = resolveAudioSpanStart(audioSpanStart, inputIds: ids)
-        guard start >= 0, start + audioCount <= seqLen else {
+        guard start >= 0, start <= seqLen, audioCount <= seqLen - start else {
             throw .invalidRequestStructure(
-                details: "audio span [\(start), \(start + audioCount)) exceeds text sequence length \(seqLen)"
+                details: "audio span starting at \(start) with \(audioCount) frames exceeds text sequence length \(seqLen)"
             )
         }
         let merged = spliceAudio(
@@ -310,6 +320,9 @@ extension QwenAudioJevModel {
         } else {
             throw .invalidRequestStructure(details: "melFeatures must be rank 2 or 3, got rank \(melFeatures.ndim)")
         }
+        guard MLX.isFinite(mel3D).all().item(Bool.self) else {
+            throw .invalidRequestStructure(details: "melFeatures must contain only finite values")
+        }
         return mel3D
     }
 
@@ -317,30 +330,31 @@ extension QwenAudioJevModel {
         guard inputIds.dtype == .int32 || inputIds.dtype == .int64 else {
             throw .invalidRequestStructure(details: "inputIds must have integer dtype")
         }
-        let ids: MLXArray
+        let rawIds: MLXArray
         if inputIds.ndim == 1 {
             guard inputIds.dim(0) > 0 else {
                 throw .invalidRequestStructure(details: "inputIds must be non-empty")
             }
-            ids = inputIds.asType(.int32).expandedDimensions(axis: 0)
+            rawIds = inputIds.expandedDimensions(axis: 0)
         } else if inputIds.ndim == 2 {
             guard inputIds.dim(0) == 1, inputIds.dim(1) > 0 else {
                 throw .invalidRequestStructure(details: "expected single-sequence inputIds [1, seqLen>0], got \(inputIds.shape)")
             }
-            ids = inputIds.asType(.int32)
+            rawIds = inputIds
         } else {
             throw .invalidRequestStructure(details: "inputIds must be rank 1 or 2, got rank \(inputIds.ndim)")
         }
-        let seqLen = ids.dim(1)
+        let seqLen = rawIds.dim(1)
         guard seqLen <= configuration.textConfig.maxPositionEmbeddings else {
             throw .contextLengthExceeded(maxTokens: configuration.textConfig.maxPositionEmbeddings, requested: seqLen)
         }
-        let minId = ids.min().item(Int32.self)
-        let maxId = ids.max().item(Int32.self)
-        guard minId >= 0, Int(maxId) < vocabularySize else {
+        let wide = rawIds.asType(.int64)
+        let minId = wide.min().item(Int64.self)
+        let maxId = wide.max().item(Int64.self)
+        guard minId >= 0, maxId < Int64(vocabularySize), maxId <= Int64(Int32.max) else {
             throw .invalidRequestStructure(details: "inputIds contain token outside vocabulary 0..<\(vocabularySize)")
         }
-        return ids
+        return rawIds.asType(.int32)
     }
 
     private func resolveAudioSpanStart(_ explicit: Int?, inputIds: MLXArray) -> Int {

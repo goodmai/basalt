@@ -29,8 +29,7 @@ public final class QuantizedSwitchSpectralLoRALinear: QuantizedSwitchLinear, Par
 
     public func fused() -> Module {
         let merged = SwitchSpectralMath.fusedWeight(baseWeight: currentResidualDense(), a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-            .asType(QALoRASwitchMath.computeType(of: self))
-        return QuantizedSwitchLinear(QALoRASwitchMath.buildDenseSwitch(snapshot, weight: merged), groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale)
+        return QALoRASwitchMath.repackQuantizedSwitch(merged: merged, snapshot: snapshot, source: self)
     }
 
     public func reverted() -> Module {
@@ -65,7 +64,7 @@ public final class QuantizedSwitchSpectralLoRALinear: QuantizedSwitchLinear, Par
         let flatW = wSrc[indices]
         let flatS = sSrc[indices]
         let flatB = bSrc?[indices]
-        let gatheredBase = dequantized(flatW, scales: flatS, biases: flatB, groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale).asType(.float32)
+        let gatheredBase = dequantizeGathered(flatW: flatW, flatS: flatS, flatB: flatB, indices: indices)
         let gatheredA = loraA[indices].asType(.float32)
         let gatheredB = loraB[indices].asType(.float32)
         let adapted = gatheredBase + MLXArray(scale) * matmul(gatheredA, gatheredB).swappedAxes(-1, -2)
@@ -74,6 +73,21 @@ public final class QuantizedSwitchSpectralLoRALinear: QuantizedSwitchLinear, Par
         guard let bias = snapshot.bias else { return out * ratio }
         let biasExp = MLX.expandedDimensions(bias[indices], axis: -2).asType(out.dtype)
         return (out - biasExp) * ratio + biasExp
+    }
+
+    private func dequantizeGathered(
+        flatW: MLXArray, flatS: MLXArray, flatB: MLXArray?, indices: MLXArray
+    ) -> MLXArray {
+        if let gs = globalScale, UniversalSourceReader.isPerLeadingSliceGlobalScale(gs, count: switchShape.numExperts) {
+            let raw = dequantized(flatW, scales: flatS, biases: flatB, groupSize: groupSize, bits: bits, mode: mode, dtype: .float32)
+            let gatheredGS = gs.reshaped([switchShape.numExperts])[indices].asType(.float32) / Float(448 * 6)
+            return raw * gatheredGS.expandedDimensions(axes: [-1, -2])
+        }
+        let scalarGS = globalScale.flatMap { $0.size == 1 ? ($0.ndim == 0 ? $0 : $0.reshaped([])).asType(.float32) : nil }
+        return dequantized(
+            flatW, scales: flatS, biases: flatB,
+            groupSize: groupSize, bits: bits, mode: mode, globalScale: scalarGS, dtype: .float32
+        )
     }
 
     private func currentResidualDense() -> MLXArray {

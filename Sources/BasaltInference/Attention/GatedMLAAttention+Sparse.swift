@@ -3,12 +3,118 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private struct DSASnapshot {
+    let cachedLatent: MLXArray?
+    let cachedKPe: MLXArray?
+    let cachedKIndex: MLXArray?
+    let cachedValueGate: MLXArray?
+    let offset: Int
+}
+
+private struct DSAPendingRestore {
+    let previous: DSASnapshot
+    let arrays: [MLXArray]
+}
+
+private enum DSASnapshotParser {
+    static func parseSnapshot(arrays: [MLXArray], meta: [String]) -> DSASnapshot? {
+        guard meta.count == 4, let storedOffset = Int(meta[0]), storedOffset >= 0, storedOffset <= Int(Int32.max),
+              let hasKPe = parseBit(meta[1]),
+              let hasKIndex = parseBit(meta[2]),
+              let hasValueGate = parseBit(meta[3])
+        else { return nil }
+        if arrays.isEmpty {
+            guard storedOffset == 0, !hasKPe, !hasKIndex, !hasValueGate else { return nil }
+            return DSASnapshot(cachedLatent: nil, cachedKPe: nil, cachedKIndex: nil, cachedValueGate: nil, offset: 0)
+        }
+        let expected = 1 + (hasKPe ? 1 : 0) + (hasKIndex ? 1 : 0) + (hasValueGate ? 1 : 0)
+        guard arrays.count == expected else { return nil }
+        let lat = arrays[0]
+        guard isValid4D(lat), storedOffset == lat.dim(2) else { return nil }
+        let batch = lat.dim(0)
+        var cursor = 1
+        var nextKPe: MLXArray?
+        if hasKPe {
+            guard isValid4D(arrays[cursor], expectedBatch: batch, expectedSeq: storedOffset) else { return nil }
+            nextKPe = arrays[cursor]
+            cursor += 1
+        }
+        var nextKIndex: MLXArray?
+        if hasKIndex {
+            guard isValid3D(arrays[cursor], expectedBatch: batch, expectedSeq: storedOffset) else { return nil }
+            nextKIndex = arrays[cursor]
+            cursor += 1
+        }
+        var nextValueGate: MLXArray?
+        if hasValueGate {
+            guard isValid4D(arrays[cursor], expectedBatch: batch, expectedSeq: storedOffset) else { return nil }
+            nextValueGate = arrays[cursor]
+        }
+        return DSASnapshot(
+            cachedLatent: lat, cachedKPe: nextKPe, cachedKIndex: nextKIndex, cachedValueGate: nextValueGate, offset: storedOffset
+        )
+    }
+
+    static func parseLegacy(arrays: [MLXArray]) -> DSASnapshot? {
+        if arrays.isEmpty {
+            return DSASnapshot(cachedLatent: nil, cachedKPe: nil, cachedKIndex: nil, cachedValueGate: nil, offset: 0)
+        }
+        guard arrays.count <= 4, isValid4D(arrays[0]) else { return nil }
+        let lat = arrays[0]
+        let (batch, seqLen) = (lat.dim(0), lat.dim(2))
+        var nextKPe: MLXArray?
+        var nextKIndex: MLXArray?
+        var nextValueGate: MLXArray?
+        for arr in arrays.dropFirst() {
+            if arr.ndim == 3 {
+                guard nextKIndex == nil, isValid3D(arr, expectedBatch: batch, expectedSeq: seqLen) else { return nil }
+                nextKIndex = arr
+            } else if arr.ndim == 4 {
+                guard isValid4D(arr, expectedBatch: batch, expectedSeq: seqLen) else { return nil }
+                if arr.dim(1) == 1 && nextKPe == nil {
+                    nextKPe = arr
+                } else if nextValueGate == nil {
+                    nextValueGate = arr
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        }
+        return DSASnapshot(
+            cachedLatent: lat, cachedKPe: nextKPe, cachedKIndex: nextKIndex, cachedValueGate: nextValueGate, offset: seqLen
+        )
+    }
+
+    private static func parseBit(_ text: String) -> Bool? {
+        if text == "1" { return true }
+        if text == "0" { return false }
+        return nil
+    }
+
+    private static func isValid4D(_ array: MLXArray, expectedBatch: Int? = nil, expectedSeq: Int? = nil) -> Bool {
+        guard array.ndim == 4 else { return false }
+        guard array.dim(0) > 0, array.dim(1) > 0, array.dim(2) > 0, array.dim(3) > 0 else { return false }
+        if let expectedBatch, array.dim(0) != expectedBatch { return false }
+        if let expectedSeq, array.dim(2) != expectedSeq { return false }
+        return true
+    }
+
+    private static func isValid3D(_ array: MLXArray, expectedBatch: Int, expectedSeq: Int) -> Bool {
+        guard array.ndim == 3 else { return false }
+        return array.dim(0) == expectedBatch && array.dim(1) == expectedSeq && array.dim(2) > 0
+    }
+}
+
 package final class DSALatentKVCache: KVCache {
     package private(set) var cachedLatent: MLXArray?
     package private(set) var cachedKPe: MLXArray?
     package private(set) var cachedKIndex: MLXArray?
     package private(set) var cachedValueGate: MLXArray?
     package private(set) var offset: Int = 0
+    private var pendingRestore: DSAPendingRestore?
+    private var pendingMeta: [String]?
 
     package init() {}
 
@@ -24,12 +130,21 @@ package final class DSALatentKVCache: KVCache {
     package var state: [MLXArray] {
         get { innerState() }
         set {
-            cachedLatent = newValue.first
-            let rest = Array(newValue.dropFirst())
-            cachedKPe = rest.first { $0.ndim == 4 && $0.dim(1) == 1 }
-            cachedKIndex = rest.first { $0.ndim == 3 }
-            cachedValueGate = rest.first { $0.ndim == 4 && $0.dim(1) > 1 }
-            offset = cachedLatent?.dim(2) ?? 0
+            if let meta = pendingMeta {
+                pendingMeta = nil
+                pendingRestore = nil
+                if let parsed = DSASnapshotParser.parseSnapshot(arrays: newValue, meta: meta) {
+                    apply(parsed)
+                }
+            } else {
+                let previous = pendingRestore?.previous ?? captureSnapshot()
+                pendingRestore = DSAPendingRestore(previous: previous, arrays: newValue)
+                if let legacy = DSASnapshotParser.parseLegacy(arrays: newValue) {
+                    apply(legacy)
+                } else {
+                    apply(previous)
+                }
+            }
         }
     }
 
@@ -43,13 +158,41 @@ package final class DSALatentKVCache: KVCache {
             ]
         }
         set {
-            if let first = newValue.first, let stored = Int(first) {
-                offset = max(0, stored)
+            if let pending = pendingRestore {
+                pendingRestore = nil
+                pendingMeta = nil
+                if let parsed = DSASnapshotParser.parseSnapshot(arrays: pending.arrays, meta: newValue) {
+                    apply(parsed)
+                } else {
+                    apply(pending.previous)
+                }
+            } else {
+                pendingMeta = newValue
             }
         }
     }
 
+    private func captureSnapshot() -> DSASnapshot {
+        DSASnapshot(
+            cachedLatent: cachedLatent,
+            cachedKPe: cachedKPe,
+            cachedKIndex: cachedKIndex,
+            cachedValueGate: cachedValueGate,
+            offset: offset
+        )
+    }
+
+    private func apply(_ snapshot: DSASnapshot) {
+        cachedLatent = snapshot.cachedLatent
+        cachedKPe = snapshot.cachedKPe
+        cachedKIndex = snapshot.cachedKIndex
+        cachedValueGate = snapshot.cachedValueGate
+        offset = snapshot.offset
+    }
+
     package func updateLatent(latent: MLXArray, kPe: MLXArray?) -> (latent: MLXArray, kPe: MLXArray?) {
+        pendingRestore = nil
+        pendingMeta = nil
         let nextLatent = cachedLatent.map { concatenated([$0, latent], axis: 2) } ?? latent
         cachedLatent = nextLatent
         let nextKPe: MLXArray?
@@ -65,12 +208,16 @@ package final class DSALatentKVCache: KVCache {
     }
 
     package func updateIndexerKeys(_ kIndex: MLXArray) -> MLXArray {
+        pendingRestore = nil
+        pendingMeta = nil
         let next = cachedKIndex.map { concatenated([$0, kIndex], axis: 1) } ?? kIndex
         cachedKIndex = next
         return next
     }
 
     package func updateValueGate(_ gate: MLXArray) -> MLXArray {
+        pendingRestore = nil
+        pendingMeta = nil
         let next = cachedValueGate.map { concatenated([$0, gate], axis: 2) } ?? gate
         cachedValueGate = next
         return next
@@ -84,6 +231,8 @@ package final class DSALatentKVCache: KVCache {
 
     @discardableResult
     package func trim(_ n: Int) -> Int {
+        pendingRestore = nil
+        pendingMeta = nil
         guard n > 0, offset > 0 else { return 0 }
         let removable = min(n, offset)
         let remaining = offset - removable

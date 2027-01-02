@@ -96,11 +96,23 @@ public struct MarlinConfig: Sendable, Codable, Equatable {
         guard let method = resolveMethod(rawMethod, checkpointFormat: checkpointFormat, version: version) else {
             return nil
         }
-        let rawBits = parseInt(quant["bits"] ?? quant["w_bit"]) ?? 4
+        let explicitBits = try ExtendedExternalQuantDetector.parseStrictInt(quant["bits"], key: "bits", path: path)
+        let rawBits: Int
+        if let explicitBits {
+            rawBits = explicitBits
+        } else {
+            rawBits = try ExtendedExternalQuantDetector.parseStrictInt(quant["w_bit"], key: "w_bit", path: path) ?? 4
+        }
         guard let bits = MarlinBitWidth(rawValue: rawBits) else {
             throw .modelConfigurationInvalid(path: path, reason: "marlin bits=\(rawBits) is unsupported; expected 4 or 8")
         }
-        let groupSize = parseInt(quant["group_size"] ?? quant["q_group_size"]) ?? 128
+        let explicitGroup = try ExtendedExternalQuantDetector.parseStrictInt(quant["group_size"], key: "group_size", path: path)
+        let groupSize: Int
+        if let explicitGroup {
+            groupSize = explicitGroup
+        } else {
+            groupSize = try ExtendedExternalQuantDetector.parseStrictInt(quant["q_group_size"], key: "q_group_size", path: path) ?? 128
+        }
         guard groupSize == -1 || groupSize > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "marlin group_size=\(groupSize) must be -1 or positive")
         }
@@ -138,12 +150,6 @@ public struct MarlinConfig: Sendable, Codable, Equatable {
             if let list = quant[key] as? [String] { return list }
         }
         return []
-    }
-
-    private static func parseInt(_ raw: Any?) -> Int? {
-        if let v = raw as? Int { return v }
-        if let v = raw as? NSNumber { return v.intValue }
-        return nil
     }
 
     private static func parseBool(_ raw: Any?) -> Bool? {
@@ -193,6 +199,16 @@ public struct MarlinGeometry: Sendable, Equatable {
         }
         let numGroups = inFeatures / effectiveGroupSize
         let packFactor = bits.packFactor
+        let (outTimesK, outOv) = outFeatures.multipliedReportingOverflow(by: MarlinUnshuffleCore.tileK)
+        let (_, elemOv) = inFeatures.multipliedReportingOverflow(by: outFeatures)
+        let (_, scaleOv) = numGroups.multipliedReportingOverflow(by: outFeatures)
+        let qCols = outTimesK / packFactor
+        guard !outOv, !elemOv, !scaleOv,
+              inFeatures <= Int(Int32.max),
+              outFeatures <= Int(Int32.max),
+              qCols <= Int(Int32.max) else {
+            throw .modelConfigurationInvalid(path: path, reason: "marlin dimensions overflow Int32 bounds (\(inFeatures)x\(outFeatures))")
+        }
         return MarlinGeometry(
             inFeatures: inFeatures,
             outFeatures: outFeatures,
@@ -203,7 +219,7 @@ public struct MarlinGeometry: Sendable, Equatable {
             isChannelWise: isChannelWise,
             kTiles: inFeatures / MarlinUnshuffleCore.tileK,
             nTiles: outFeatures / MarlinUnshuffleCore.tileN,
-            qweightShape: [inFeatures / MarlinUnshuffleCore.tileK, outFeatures * MarlinUnshuffleCore.tileK / packFactor],
+            qweightShape: [inFeatures / MarlinUnshuffleCore.tileK, qCols],
             scalesShape: [numGroups, outFeatures],
             qzerosShape: [numGroups, outFeatures / packFactor]
         )
@@ -218,11 +234,11 @@ public struct MarlinGeometry: Sendable, Equatable {
         guard qweightShape.count == 2, qweightShape[0] > 0, qweightShape[1] > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "marlin qweight must be a positive 2D tensor, got \(qweightShape)")
         }
-        let numerator = qweightShape[1] * bits.packFactor
-        guard numerator.isMultiple(of: MarlinUnshuffleCore.tileK) else {
-            throw .modelConfigurationInvalid(path: path, reason: "marlin qweight width \(qweightShape[1]) is incompatible with \(bits.rawValue)-bit tile packing")
+        let (numerator, numOv) = qweightShape[1].multipliedReportingOverflow(by: bits.packFactor)
+        let (inFeatures, inOv) = qweightShape[0].multipliedReportingOverflow(by: MarlinUnshuffleCore.tileK)
+        guard !numOv, !inOv, numerator.isMultiple(of: MarlinUnshuffleCore.tileK) else {
+            throw .modelConfigurationInvalid(path: path, reason: "marlin qweight shape \(qweightShape) is incompatible with \(bits.rawValue)-bit tile packing")
         }
-        let inFeatures = qweightShape[0] * MarlinUnshuffleCore.tileK
         let outFeatures = numerator / MarlinUnshuffleCore.tileK
         return try resolve(inFeatures: inFeatures, outFeatures: outFeatures, bits: bits, groupSize: groupSize, path: path)
     }

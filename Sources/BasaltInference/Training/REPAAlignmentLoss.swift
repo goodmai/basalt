@@ -139,7 +139,8 @@ public enum REPAAlignmentLoss {
     public static func l2Normalize(_ tensor: MLXArray, epsilon: Float = 1e-12) -> MLXArray {
         let fp32 = tensor.asType(.float32)
         let sumSq = sum(fp32 * fp32, axis: -1, keepDims: true)
-        let norm = maximum(sqrt(sumSq), MLXArray(max(epsilon, Float(1e-12))))
+        let safeEps = max(epsilon, Float(1e-12))
+        let norm = sqrt(maximum(sumSq, MLXArray(safeEps * safeEps)))
         return fp32 / norm
     }
 
