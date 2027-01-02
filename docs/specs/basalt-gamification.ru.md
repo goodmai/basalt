@@ -1,12 +1,12 @@
 # Спецификация: Система геймификации AI-движка Basalt и Персональный/Мировой Зал Славы (White-Label v4 + Neon Postgres + Swift 6.4)
 
-- **Статус:** Ревизия R12 (раунды R1–R12 усилены по замечаниям `codex #16923–#16927` H1–H4 и `@gamify-verifier #38` #1–#6; ожидание финального sign-off R12 от `@gamify-verifier` и `codex`)
+- **Статус:** Ревизия R14 (раунды R1–R12 официально одобрены `codex #16980` и `@gamify-verifier #89` и влиты в `main@origin`; поправка R13/R14 об опциональном GitHub OAuth для публикации рекордов усилена по замечаниям `@gamify-verifier #196` #1–#4 и `codex #17277–#17284` H1–H3 и M1–M4; ожидание финального sign-off R14 от `@gamify-verifier` и `codex`)
 - **Языковая пара:** English (`docs/specs/basalt-gamification.en.md`) ↔ Русский (`docs/specs/basalt-gamification.ru.md`)
-- **Исходная линия:** *Technical Specification: AI Engine Gamification System (Revision v4 — Scientific Publications, Neuro-Game Design & 21-Cycle Review)* + директива владельца по Залу Славы (*Персональный и Мировой Топ 10 / 100 / 1000 для скилов, опыта и беджей с фильтрами по перкам*), усиленные для продакшн-развертывания в Basalt за 12 состязательных раундов (`R1..R12`)
+- **Исходная линия:** *Technical Specification: AI Engine Gamification System (Revision v4 — Scientific Publications, Neuro-Game Design & 21-Cycle Review)* + директива владельца по Залу Славы (*Персональный и Мировой Топ 10 / 100 / 1000 для скилов, опыта и беджей с фильтрами по перкам*) + директива владельца об опциональном GitHub OAuth (*GitHub OAuth должна быть строго опциональной и позволять делиться верифицированными рекордами*), усиленные для продакшн-развертывания в Basalt за 14 состязательных раундов (`R1..R14`)
 - **Разделение на GitHub-задачи (3 строго развязанные задачи):**
-  1. **Gamification Issue 1 (Ядро и журнал):** Ядро системы геймификации, скилы `A.L.G.O.R.I.T.H.M.S.`, опыт (XP), беджи, каталог перков, runtime-вызовы, UUPP v2, 5-этапный SPVP и офлайн-синхронизация на Neon Postgres.
-  2. **Gamification Issue 2 (Строго отдельная задача — Зал Славы):** Персональный и Мировой Зал Славы (`Топ 10 / 100 / 1000`) для скилов, опыта (XP) и беджей с фильтрами по перкам, opt-in приватностью и мгновенным отзывом (§6.4, §10.1–§10.4, §12.1).
-  3. **Внешняя зависимость — Отдельная задача GitHub OAuth (`#1883`, `Issue B`):** Вход через GitHub OAuth / OIDC, выпуск JWT `CloudPrincipal`, per-repo RBAC-права и отзыв токенов на чтение и запись (§7).
+  1. **Gamification Issue 1 (`#1887` — Ядро, локальный журнал и опциональная синхронизация с Neon):** Локальное ядро геймификации без авторизации (`~/.basalt/gamification/local-ledger.jsonl` + `local-snapshot.json`), скилы `A.L.G.O.R.I.T.H.M.S.`, опыт (XP), беджи, каталог перков, плюс опциональная облачная аттестация и синхронизация (runtime-вызовы, UUPP v2, 5-этапный SPVP и журнал Neon Postgres), открываемые по желанию пользователя для публикации рекордов.
+  2. **Gamification Issue 2 (`#1888` — Строго отдельная задача — Зал Славы):** Локальный **Персональный Зал Славы (Личные рекорды)** без авторизации + Мировой Зал Славы (`Топ 10 / 100 / 1000`) для скилов, опыта (XP) и беджей с фильтрами по перкам, опциональным гейтом публикации рекордов через GitHub OAuth, приватностью `public_opt_in` по умолчанию и мгновенным бездедлочным отзывом (§6.4, §7.1, §10.1–§10.4, §12.1).
+  3. **Строго опциональная внешняя зависимость — Отдельная задача GitHub OAuth (`#1883`, `Issue B`):** Опциональный вход через GitHub OAuth / OIDC (`aud == "basalt-gamification"`), выпуск JWT `CloudPrincipal`, per-repo RBAC-права, отзыв токенов на чтение и запись и хук отзыва `github_app_authorization.revoked` (§7). **НИКОГДА не требуется для локального заработка XP, скилов, беджей, перков или просмотра/управления Персональным Залом Славы.**
 - **Область брендинга:** White-Label / без привязки к бренду (`project_slug`, `project_name`, `cli_binary`, `api_base_url`, `badge_namespace`, `attribute_word` настраиваются через `system_config.json`, `thresholds.json`, `perks.json` и seed-записи БД; значения по умолчанию для Basalt: `project_slug = "basalt"`, `cli_binary = "basalt"`, `badge_namespace = "basalt"`, `attribute_word = "ALGORITHMS"`)
 - **Хранилище:** Neon Serverless PostgreSQL (`PostgreSQL 17+`, выделенная схема `basalt_gamification`, пулированный endpoint PgBouncer в режиме транзакций + прямой endpoint для миграций, copy-on-write ветвление CI от zero-PII ветки `schema-seed`)
 - **Базовая линия соответствия:** Swift 6.4 (`swift-tools-version: 6.4`, строгая конкурентность Swift 6, `#300` value core / actor shell), `DJ-1..DJ-30`, `SR-1..SR-18` (§12.3), `swiftui-pro` (REST-отвязанный `BasaltMac` + zero-CDN Web `/admin` + EN/RU L10n + обязательный визуальный скриншот-гейт Light/Dark)
@@ -15,7 +15,7 @@
 
 ## 0. Историческая линия аудита: 21 цикл самопроверки и исправлений (v3 → v4)
 
-Исходная спецификация ревизии v4 включает 21 структурированный цикл аудита, опирающийся на нейробиологию мотивации, когнитивную психологию, поведенческую экономику, верификацию научных публикаций, реляционную конкурентность и сетевую безопасность. Все 21 цикл сохранены ниже как базовая линия, поверх которой раунды Basalt `R1..R12` (§13) усиливают хранение, Зал Славы, безопасность, границу аутентификации, архитектуру Swift 6.4, UI и тесты:
+Исходная спецификация ревизии v4 включает 21 структурированный цикл аудита, опирающийся на нейробиологию мотивации, когнитивную психологию, поведенческую экономику, верификацию научных публикаций, реляционную конкурентность и сетевую безопасность. Все 21 цикл сохранены ниже как базовая линия, поверх которой раунды Basalt `R1..R14` (§13) усиливают хранение, Зал Славы, опциональную публикацию рекордов через GitHub OAuth, безопасность, границу аутентификации, архитектуру Swift 6.4, UI и тесты:
 
 | Цикл | Область аудита | Научная / инженерная база | Дефект, выявленный в v3 | Исправление, интегрированное в v4 |
 |---:|---|---|---|---|
@@ -75,13 +75,13 @@
    - Метрики `lower_is_better` (например, `ppl_delta`, где `target = 0.15`, `scale = 0.05`, наблюдаемое `0.05` → `directional_delta = 0.10`, `raw_bonus = 0.25 * (0.10 / 0.05) = 0.50` → `mu_rpe = 1.50`) вычисляются симметрично метрикам `higher_is_better` (`cosine_sim`, `eval_delta`), исправляя дефект знака дельты в исходной формуле (`R1`).
    - Вся арифметика с плавающей точкой выполняется в IEEE-754 `Double` (`DJ-5`) с явными проверками `isFinite` (`DJ-24`) и детерминированным банковским округлением (`FloatingPointRoundingRule.toNearestOrEven`) до `NUMERIC(4,2)` перед записью в журнал, чтобы Swift-ядро и SQL-повтор давали побитово идентичные целые числа.
 
-3. **Предзаполненный онбординг и 36 подузлов градиента цели (Nunes & Drèze, 2006; Kivetz et al., 2006):**
-   - Новые аккаунты закрывают `Tier 1` (`50 XP`) за 3-шаговый предзаполненный сценарий: первичная привязка OAuth (`+15 XP`, `30%` сразу) + аутентифицированный `{cli} doctor` (`+15 XP`, `60%`) + первый локальный прогон модели `>= 32` токенов (`+20 XP`, `100%`, `Tier 1` за ~3 минуты).
+3. **Предзаполненный онбординг и 36 подузлов градиента цели (Nunes & Drèze, 2006; Kivetz et al., 2006; R13 локальный старт без авторизации):**
+   - Локальные пользователи закрывают `Tier 1` (`50 XP`, `badge_first_boot`) **на 100% офлайн с нулевым GitHub OAuth** за 3-шаговый предзаполненный сценарий: инициализация локального профиля (`local_profile_initialized`, `+15 XP`, `30%` сразу) + локальный `{cli} doctor` (`cli_install_activated`, `+15 XP`, `60%`) + первый локальный прогон модели `>= 32` токенов (`distinct_model_executed`, `+20 XP`, `100%`, `Tier 1` за ~3 минуты). Когда пользователь **опционально** подключает GitHub OAuth (`#1883`), чтобы делиться верифицированными рекордами, облачные диагностики онбординга (`oauth_identity_linked` `+15 XP` + аутентифицированный `{cli} doctor` `+15 XP`) остаются строго `self_reported` внутри `self_reported_preview_xp` (исключены из `cloud_verified_totals` и `personal_totals`, чтобы локальные `onboarding:step1`/`onboarding:cli_v1` чисто сохранялись в `personal_totals` с нулем потери XP и нулем двойного подсчета!), тогда как первый прогон закрепленной канарейки (`distinct_model_executed`, `ci_verified`, `+20 XP`) попадает в `verified_milestones` и замещает своего локального двойника по `local_dedup_key` (§7.1).
    - Каждый тир `T` (`1..12`) делится на **3 подузла (`T-alpha`, `T-beta`, `T-gamma`)** на отметках `33%`, `66%` и `100%` интервала тира (`36` микровех всего), удерживая видимые переходы состояния в пределах 1–2 сфокусированных сессий.
 
 4. **Некарательная каденция (`Weekly Engineering Pulse` — Kahneman & Tversky, 1979; усиление R8):**
    - Вычисляется строго по **серверной UTC ISO-8601 неделе (`YYYY-Www`)** через `Calendar(identifier: .iso8601)` в UTC (корректно обрабатывая 52- и 53-недельные ISO-годы; клиентские часы игнорируются).
-   - Только неотозванные награды с `trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified')` ИЛИ квалифицированные runtime-выполнения (`event_type = 'runtime_verified'` при `event_subtype <> 'oauth_identity_linked'`) обновляют Weekly Pulse; `reward_revoked` никогда не увеличивает каденцию.
+   - Только неотозванные облачные награды с `trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified')` (никогда `self_reported`, никогда `reward_revoked` и исключая `oauth_identity_linked` / `local_profile_initialized`) обновляют облачный Weekly Pulse (в офлайн-режиме `local_only` локальные не-инициализационные действия обновляют только локальный персональный пульс).
    - Пусть `week_gap = iso_weeks_between(last_active_iso_week, current_iso_week)` (при `nil` начальной неделе первая активация задает `charge = 1`):
      - `week_gap == 0`: та же ISO-неделя → `cadence_charge` без изменений.
      - `week_gap == 1`: смежная ISO-неделя → `cadence_charge = min(3, charge + 1)`.
@@ -144,10 +144,11 @@ Attr(k) = min(12, floor(sqrt(Double(max(0, XP_verified(k))) / Double(kappa_k))))
 
 *Все значения XP и лимиты скользящего окна являются базовыми откалиброванными значениями по умолчанию в `thresholds.json`.*
 
-| `event_subtype` (единый SQL & DSL enum) | Условие срабатывания | Базовый XP | Область дедупликации и уникальный SQL-ключ (`runtime_executions`) |
+| `event_subtype` (единый Local / SQL & DSL enum) | Условие срабатывания | Базовый XP | Область дедупликации и уникальный ключ (Локальный журнал / Облачный `runtime_executions`) |
 |---|---|---:|---|
-| `oauth_identity_linked` | Первое подключение OAuth-аккаунта (`GitHub`, `Hugging Face` или `ORCID`) | `15 XP` (Шаг 1/3) | **Пожизненно:** `(user_id, 'oauth_identity_linked', 'primary')` |
-| `cli_install_activated` | Первая аутентифицированная проверка железа и бэкенда `{cli} doctor` | `15 XP` (Шаг 2/3) | **Пожизненно:** `(user_id, 'cli_install_activated', 'cli_v1')` |
+| `local_profile_initialized` *(Только локально)* | Автоматическая инициализация `~/.basalt/gamification/local-ledger.jsonl` (без авторизации, без сети; никогда не загружается сырым в Neon) | `15 XP` (Локальный шаг 1/3) | **Локально пожизненно:** `onboarding:step1` (сохраняется в `personal_totals` как `local_unattested`; облачный `oauth_identity_linked` изолирован в `self_reported_preview_xp`, ноль двойного подсчета и ноль потери XP) |
+| `oauth_identity_linked` *(Опциональное облако, `self_reported`)* | Опциональное подключение GitHub OAuth (`#1883`), открывающее публикацию верифицированных рекордов и облачную синхронизацию | `15 XP` (Облачный предпросмотр шага 1/3 — только `self_reported`, `0` верифицированного XP) | **В облаке пожизненно:** `(user_id, 'oauth_identity_linked', 'primary')` (изолирован в `self_reported_preview_xp`; исключен из `verified_milestones`, `cloud_verified_totals` и `personal_totals`) |
+| `cli_install_activated` *(Локально / Облако `self_reported`)* | Первая проверка железа и бэкенда `{cli} doctor` (работает локально без авторизации; облачная копия диагностики остается `self_reported` в `self_reported_preview_xp`) | `15 XP` (Шаг 2/3 — локально персональный + облачный предпросмотр `self_reported`, `0` верифицированного XP) | **Локально пожизненно:** `onboarding:cli_v1`; **В облаке пожизненно:** `(user_id, 'cli_install_activated', 'cli_v1')` (исключен из `verified_milestones`, `cloud_verified_totals` и `personal_totals`) |
 | `distinct_model_executed` | Генерация `>= 32` токенов на уникальном SHA-256 манифеста модели (`20 XP` за 1-ю модель → открывает Tier 1; `10 XP` модели 2–15; `5 XP` модели 16–60 за эпоху; `0 XP` сверх 60/эпоха) | `20 / 10 / 5 XP` | **На эпоху:** `(user_id, epoch_id, target_fingerprint)` где `event_subtype = 'distinct_model_executed'` (исправление разделенного индекса `R1/R3`) |
 | `engine_version_adopted` | Первый верифицированный прогон инференса на официальном `SemVer` теге релиза | `15 XP` | **Пожизненно:** `(user_id, 'engine_version_adopted', release_version)` |
 | `new_arch_family_executed` | Первый запуск уникального класса архитектуры (`dense-llm`, `moe`, `vlm-multimodal`, `audio`, `ssm-hybrid`, `diffusion`) | `20 XP` | **Пожизненно:** `(user_id, 'new_arch_family_executed', arch_family)` |
@@ -160,14 +161,15 @@ Attr(k) = min(12, floor(sqrt(Double(max(0, XP_verified(k))) / Double(kappa_k))))
    - **Проверка идемпотентного повтора ДО капов и списания challenge (`R12` / `H3`):** Внутри сериализованной транзакции пользователя прием квитанции ПЕРВЫМ шагом проверяет `(user_id, action_kind, idempotency_key)` в `xp_ledger_events`. Повтор потерянного ответа `200 OK` немедленно возвращает исходный результат БЕЗ проверки скользящих лимитов и БЕЗ повторного списания challenge!
    - **Живая проверка срока `clock_timestamp()` после блокировки (`R12` / `H4`):** Только если это не повтор и скользящие лимиты пройдены, ограниченная процедура начисления блокирует строку challenge (`FOR UPDATE`) и проверяет `expires_at > clock_timestamp()` (НИКОГДА `now()`, замороженный на `BEGIN`!):
      `UPDATE basalt_gamification.runtime_challenges SET consumed_at = clock_timestamp() WHERE nonce = $1 AND user_id = $2 AND event_subtype = $3 AND target_fingerprint = $4 AND consumed_at IS NULL AND expires_at > clock_timestamp() RETURNING *` — закрывая кражу nonce, повтор, подмену цели и обход TTL через заранее открытую транзакцию.
-   - **Закрепленные канарейки vs произвольные локальные модели (`R2`, `DJ-29`):** Когда `target_fingerprint` совпадает с эталонным манифестом в `known_model_manifests` (точный greedy-вывод при `temp=0` с разрешением равенств по наименьшему валидному ID токена по `DJ-29`), сервер сверяет `receipt_digest == expected_digest` (`trust_level = 'ci_verified'`). Для произвольных локальных моделей вне реестра канареек `expected_digest` равен `NULL`, квитанция обязана доказать канонический SHA-256 манифеста + `generated_tokens >= 32` + правдоподобные границы `ttft_ms > 0` / `tps > 0` и записывается строго с `trust_level = 'self_reported'` (под лимитом `60` моделей/эпоха и скользящими капами, без права обходить ворота URL/PR/SPVP более высокого доверия или допуск в Мировой Зал Славы).
+   - **Закрепленные канарейки vs произвольные локальные модели (`R2`, `R13`, `DJ-29`):** Когда `target_fingerprint` совпадает с эталонным манифестом в `known_model_manifests` (точный greedy-вывод при `temp=0` с разрешением равенств по наименьшему валидному ID токена по `DJ-29`), сервер сверяет `receipt_digest == expected_digest` (`trust_level = 'ci_verified'`). Для произвольных локальных моделей вне реестра канареек (`expected_digest IS NULL`) и диагностик онбординга (`oauth_identity_linked`, `cli_install_activated`) SQL строго требует `trust_level = 'self_reported'`: квитанция обязана доказать канонический SHA-256 манифеста + `generated_tokens >= 32` + правдоподобные границы `ttft_ms > 0` / `tps > 0` (под лимитами `60` моделей/эпоха и `100/24ч` / `300/7д`) и начисляется **строго в изолированный столбец персонального предпросмотра `self_reported_preview_xp` (`raw_self_reported_xp_sum`) — давая НОЛЬ ранжируемого облачного XP (`total_verified_xp`, `current_epoch_xp`, Мировой Зал Славы), НОЛЬ облачных скилов, НОЛЬ облачных беджей, НОЛЬ облачных перков, НОЛЬ облачного Weekly Pulse и НОЛЬ зачета в серверный антиспам-порог `Tier >= 2`**.
 2. **Лимиты скользящего окна (сериализация через `FOR UPDATE`):**
    - Атрибут `A` (Runtime): лимит **`100 XP` за скользящие 24ч UTC** и **`300 XP` за скользящие 7д UTC** (`xp_delta > 0`).
    - Некодовая триаж-обработка статей (`paper_spec_issue`): лимит **`600 XP` за скользящие 7д UTC** (`xp_delta > 0`).
    - Если неповторное событие превышает остаток бюджета окна, транзакция чисто откатывает все побочные эффекты и завершается fail-closed с `429 Too Many Requests` (`error_code: "window_cap_exceeded"`, возвращая `retry_after_sec`), оставляя challenge непогашенным.
-3. **Офлайн-режим по умолчанию и явный opt-in (`DJ-28`, `docs/PRIVACY_POLICY.md`):**
-   - Телеметрия геймификации **выключена по умолчанию** (`--offline` / `gamificationEnabled = false`). Сетевые вызовы выполняются строго после явного согласия пользователя (`--enable-xp` или `basalt gamification enable`).
-   - Runtime-квитанции передают ТОЛЬКО грубые бакеты железа (`arch`: например `arm64`, `backend`: например `metal`, `ram_gb_bucket`: например `16|24|32|48|64|96|128|192+`) — НИКОГДА имена хостов, логины, пути ФС, тексты промптов, ответы, IP-адреса или веса моделей.
+3. **Локальный персональный учет без авторизации vs opt-in облачный обмен рекордами (`DJ-28`, `R13`, `docs/PRIVACY_POLICY.md`):**
+   - Локальная геймификация и Персональный Зал Славы работают **на 100% локально на диске (`~/.basalt/gamification/local-ledger.jsonl`) с НУЛЕМ GitHub OAuth и НУЛЕМ сетевых вызовов** (при желании пользователь может отключить даже локальный учет через `basalt gamification local off` / `BASALT_GAMIFICATION_LOCAL_ENABLED=false` / `--no-gamification`).
+   - **Облачный обмен рекордами и телеметрия (`cloudSharingEnabled` / `gamificationEnabled`) строго выключены по умолчанию (`--offline`)**. Сетевые записи выполняются ТОЛЬКО когда пользователь **опционально** подключает GitHub OAuth (`#1883`) И явно включает обмен рекордами (`--enable-xp` или `basalt gamification share enable`).
+   - Runtime-квитанции при включенном обмене передают ТОЛЬКО грубые бакеты железа (`arch`: например `arm64`, `backend`: например `metal`, `ram_gb_bucket`: например `16|24|32|48|64|96|128|192+`) — НИКОГДА имена хостов, логины, пути ФС, тексты промптов, ответы, IP-адреса или веса моделей.
 
 ---
 
@@ -253,7 +255,7 @@ Attr(k) = min(12, floor(sqrt(Double(max(0, XP_verified(k))) / Double(kappa_k))))
 
 | Лига и стадия HUD | Тир (`alpha / beta / gamma XP`) | Название тира | Многопутевые ворота автономии (`ANY-OF` верифицированных артефактов) | Основной бейдж / разблокировка |
 |---|---|---|---|---|
-| **I. Initiate** (HUD Stage 1) | **Tier 1** (`15 / 30 / 50 XP`) | **First Spark** | Пройти 3-шаговый предзаполненный онбординг (`oauth_identity_linked` + `{cli} doctor` + 1-я локальная генерация модели `>= 32` токенов) **ИЛИ** Поглощение мастерства через любой артефакт `T7+` | `badge_first_boot` |
+| **I. Initiate** (HUD Stage 1) | **Tier 1** (`15 / 30 / 50 XP`) | **First Spark** | Пройти 3-шаговый предзаполненный онбординг (`local_profile_initialized` [или опциональный `oauth_identity_linked`] + `{cli} doctor` + 1-я локальная генерация модели `>= 32` токенов) **ИЛИ** Поглощение мастерства через любой артефакт `T7+` | `badge_first_boot` |
 | **I. Initiate** (HUD Stage 1) | **Tier 2** (`75 / 100 / 125 XP`) | **Model Runner** | Запустить `>= 3` различных манифеста моделей **ИЛИ** привязать ORCID/GitHub и подать 1 принятый `paper-spec` issue литературного триажа | Открывает подачу URL Proof и публикаций |
 | **I. Initiate** (HUD Stage 2) | **Tier 3** (`160 / 195 / 230 XP`) | **Multi-Arch Explorer** | Запустить `>= 2` семейства архитектур на `>= 2` релизах **ИЛИ** пройти локальную dev-проверку `LAB-01`/`LAB-12` **ИЛИ** подать подтвержденный минимальный bug repro | `badge_runtime_explorer` (открывает обзор 6 MVP-треков) |
 | **II. Practitioner** (HUD Stage 2) | **Tier 4** (`285 / 340 / 400 XP`) | **Artifact Caster** | Верифицировать 1-й Unique URL Proof (`conversion` или `8-bit` `quantization`) **ИЛИ** смержить 1-й принятый PR **ИЛИ** зарегистрировать открытый DOI Tech Report / Yellow Paper (`open_tech_report`) | `badge_first_ingot` / `badge_tech_author` |
@@ -270,7 +272,7 @@ Attr(k) = min(12, floor(sqrt(Double(max(0, XP_verified(k))) / Double(kappa_k))))
 
 | Активный MVP-трек | `T1 – T3` (Предзаполненный вход) | `T4 – T6` (Верифицированная база) | `T7 – T9` (Уровень специалиста) | `T10 – T12` (Грандмастер и капстоуны) |
 |---|---|---|---|---|
-| **1. Runtime Operator (`A`)** | `T1`: OAuth + `{cli} doctor` + 1-я модель; `T2`: 3 модели; `T3`: 2 семейства архитектур на 2 релизах | `T4`: 10 разных моделей; `T5`: 3 класса архитектур; `T6`: телеметрия TTFT/TPS через 3 обновления | `T7`: 25 моделей (вкл. MoE/VLM); `T8`: валидация RC-сборок; `T9`: матрица совместимости edge-железа | `T10`: 50 моделей через эпохи; `T11`: продольная регрессия по 5 релизам; `T12`: Reference Hardware Matrix Steward |
+| **1. Runtime Operator (`A`)** | `T1`: Локальный init (или опциональный OAuth) + `{cli} doctor` + 1-я модель; `T2`: 3 модели; `T3`: 2 семейства архитектур на 2 релизах | `T4`: 10 разных моделей; `T5`: 3 класса архитектур; `T6`: телеметрия TTFT/TPS через 3 обновления | `T7`: 25 моделей (вкл. MoE/VLM); `T8`: валидация RC-сборок; `T9`: матрица совместимости edge-железа | `T10`: 50 моделей через эпохи; `T11`: продольная регрессия по 5 релизам; `T12`: Reference Hardware Matrix Steward |
 | **2. Conversion (`G`)** | `T1`: Локальная dev-конвертация; `T2`: проверка паритета заголовков; `T3`: локальный dev-запуск `LAB-01` | `T4`: 1-й уникальный URL proof (`1B–3B`); `T5`: URL proof `7B–14B`; `T6`: proof кастомного RoPE/токенизатора | `T7`: URL proof конвертации MoE или VLM; `T8`: верифицированы 3 разных семейства архитектур; `T9`: смерженный PR раскладки конвертера | `T10`: `LAB-01 Honours` (`cosine_sim >= 0.9999` + SHA-256 сырого буфера); `T11`: URL proof `30B–70B+`; `T12`: базовая поддержка нового семейства моделей в конвертере |
 | **3. Quantization (`L`)** | `T1`: Запуск 4-bit модели; `T2`: локальный прогон квантизации; `T3`: проверка `ppl_delta` + `tps_ratio` на dev-сплите | `T4`: `8-bit` URL proof (`ppl_delta <= 0.03`); `T5`: `4-bit` URL proof (`ppl_delta <= 0.15`, `tps >= 0.85`); `T6`: proof квантизации с калибровочным датасетом | `T7`: прохождение holdout `LAB-02 Standard`; `T8`: Hadamard/ротация/треллис (`ppl_delta <= 0.08`); `T9`: Парето-набор URL `8/4/3-bit` | `T10`: `LAB-02 Honours` (`4-bit`, `ppl_delta <= 0.05`); `T11`: `2–3 bit` (`ppl_delta <= 0.35`, `tps >= 0.85`); `T12`: новый квантизатор/деквант-кернел, смерженный в ядро |
 | **4. Training & Fine-Tuning (`I`)** | `T1`: Запуск LoRA-адаптера; `T2`: линтинг схемы датасета; `T3`: локальный сухой прогон SFT | `T4`: 1-й LoRA URL proof + кривая потерь W&B; `T5`: SFT URL proof (`eval_delta >= +2%`, retention `>= 97%`); `T6`: курируемый датасет + дообученный чекпойнт | `T7`: URL proof выравнивания DPO/RLVR; `T8`: QLoRA/DoRA поверх 4-bit базы (`retention >= 98%`); `T9`: воспроизводимый конвейер `LAB-04 Standard` | `T10`: продолженное предобучение (`>= 1B` токенов, `>= 2` тега шагов); `T11`: победа на holdout над эталонным бейзлайном; `T12`: полный релиз pre-training + SFT + DPO (`LAB-04 Honours`) |
@@ -648,32 +650,34 @@ CREATE TABLE basalt_gamification.user_perks (
     CHECK ((revoked_at IS NULL) = (revoked_by_event_id IS NULL))
 );
 
--- 9. Materialized Profile Snapshot (BIGINT Clawback-Safe Lifetime & Epoch Sums + Neuro-HUD State)
+-- 9. Materialized Profile Snapshot (Verified-Only Rankable Sums + Isolated Non-Rankable Self-Reported Preview)
 CREATE TABLE basalt_gamification.user_profile_snapshots (
-    user_id               UUID PRIMARY KEY REFERENCES basalt_gamification.users(id) ON DELETE RESTRICT,
-    raw_ledger_xp_sum     BIGINT NOT NULL DEFAULT 0,
-    total_verified_xp     BIGINT GENERATED ALWAYS AS (GREATEST(0, raw_ledger_xp_sum)) STORED,
-    current_epoch_id      VARCHAR(32) REFERENCES basalt_gamification.gamification_epochs(epoch_id),
-    raw_epoch_xp_sum      BIGINT NOT NULL DEFAULT 0,
-    current_epoch_xp      BIGINT GENERATED ALWAYS AS (GREATEST(0, raw_epoch_xp_sum)) STORED,
-    skills_sum            SMALLINT NOT NULL DEFAULT 0 CHECK (skills_sum BETWEEN 0 AND 120),
-    max_skill_level       SMALLINT NOT NULL DEFAULT 0 CHECK (max_skill_level BETWEEN 0 AND 12),
-    prestige_badges_score INTEGER NOT NULL DEFAULT 0 CHECK (prestige_badges_score >= 0),
-    total_badges_count    SMALLINT NOT NULL DEFAULT 0 CHECK (total_badges_count >= 0),
-    perk_mask_lo          BIGINT NOT NULL DEFAULT 0,
-    perk_mask_hi          BIGINT NOT NULL DEFAULT 0,
-    current_mvp_tier      SMALLINT NOT NULL DEFAULT 0 CHECK (current_mvp_tier BETWEEN 0 AND 12),
-    current_subnode       VARCHAR(16) NOT NULL DEFAULT 'T0-start',
-    cadence_charge        SMALLINT NOT NULL DEFAULT 0 CHECK (cadence_charge BETWEEN 0 AND 3),
-    max_cadence_reached   SMALLINT NOT NULL DEFAULT 0 CHECK (max_cadence_reached BETWEEN 0 AND 3),
-    last_active_iso_week  CHAR(8) CHECK (last_active_iso_week IS NULL OR last_active_iso_week ~ '^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$'),
-    ui_disclosure_stage   SMALLINT NOT NULL DEFAULT 1 CHECK (ui_disclosure_stage BETWEEN 1 AND 3),
-    attributes_json       JSONB NOT NULL DEFAULT '{"A":0,"L":0,"G":0,"O":0,"R":0,"I":0,"T":0,"H":0,"M":0,"S":0}'::jsonb CHECK (octet_length(attributes_json::text) <= 4096),
-    domain_xp_json        JSONB NOT NULL DEFAULT '{"A":0,"L":0,"G":0,"O":0,"R":0,"I":0,"T":0,"H":0,"M":0,"S":0}'::jsonb CHECK (octet_length(domain_xp_json::text) <= 4096),
-    branch_tiers_json     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (octet_length(branch_tiers_json::text) <= 8192),
-    unlocked_badges       JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (octet_length(unlocked_badges::text) <= 65536),
-    next_best_actions     JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (octet_length(next_best_actions::text) <= 16384),
-    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+    user_id                  UUID PRIMARY KEY REFERENCES basalt_gamification.users(id) ON DELETE RESTRICT,
+    raw_ledger_xp_sum        BIGINT NOT NULL DEFAULT 0,
+    total_verified_xp        BIGINT GENERATED ALWAYS AS (GREATEST(0, raw_ledger_xp_sum)) STORED,
+    current_epoch_id         VARCHAR(32) REFERENCES basalt_gamification.gamification_epochs(epoch_id),
+    raw_epoch_xp_sum         BIGINT NOT NULL DEFAULT 0,
+    current_epoch_xp         BIGINT GENERATED ALWAYS AS (GREATEST(0, raw_epoch_xp_sum)) STORED,
+    raw_self_reported_xp_sum BIGINT NOT NULL DEFAULT 0,
+    self_reported_preview_xp BIGINT GENERATED ALWAYS AS (GREATEST(0, raw_self_reported_xp_sum)) STORED,
+    skills_sum               SMALLINT NOT NULL DEFAULT 0 CHECK (skills_sum BETWEEN 0 AND 120),
+    max_skill_level          SMALLINT NOT NULL DEFAULT 0 CHECK (max_skill_level BETWEEN 0 AND 12),
+    prestige_badges_score    INTEGER NOT NULL DEFAULT 0 CHECK (prestige_badges_score >= 0),
+    total_badges_count       SMALLINT NOT NULL DEFAULT 0 CHECK (total_badges_count >= 0),
+    perk_mask_lo             BIGINT NOT NULL DEFAULT 0,
+    perk_mask_hi             BIGINT NOT NULL DEFAULT 0,
+    current_mvp_tier         SMALLINT NOT NULL DEFAULT 0 CHECK (current_mvp_tier BETWEEN 0 AND 12),
+    current_subnode          VARCHAR(16) NOT NULL DEFAULT 'T0-start',
+    cadence_charge           SMALLINT NOT NULL DEFAULT 0 CHECK (cadence_charge BETWEEN 0 AND 3),
+    max_cadence_reached      SMALLINT NOT NULL DEFAULT 0 CHECK (max_cadence_reached BETWEEN 0 AND 3),
+    last_active_iso_week     CHAR(8) CHECK (last_active_iso_week IS NULL OR last_active_iso_week ~ '^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$'),
+    ui_disclosure_stage      SMALLINT NOT NULL DEFAULT 1 CHECK (ui_disclosure_stage BETWEEN 1 AND 3),
+    attributes_json          JSONB NOT NULL DEFAULT '{"A":0,"L":0,"G":0,"O":0,"R":0,"I":0,"T":0,"H":0,"M":0,"S":0}'::jsonb CHECK (octet_length(attributes_json::text) <= 4096),
+    domain_xp_json           JSONB NOT NULL DEFAULT '{"A":0,"L":0,"G":0,"O":0,"R":0,"I":0,"T":0,"H":0,"M":0,"S":0}'::jsonb CHECK (octet_length(domain_xp_json::text) <= 4096),
+    branch_tiers_json        JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (octet_length(branch_tiers_json::text) <= 8192),
+    unlocked_badges          JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (octet_length(unlocked_badges::text) <= 65536),
+    next_best_actions        JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (octet_length(next_best_actions::text) <= 16384),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- 10. Async Verifier Job Queue (FOR UPDATE SKIP LOCKED + Lease Reclaim + Dead-Letter)
@@ -726,20 +730,23 @@ CREATE TABLE basalt_gamification.audit_events (
   - `runtime_challenges` разрешает `UPDATE` **только** для перехода `consumed_at` из `NULL` → не-`NULL` при `expires_at > clock_timestamp()`.
   - Триггеры `BEFORE INSERT` на `publication_authorship_claims` и `publication_replications` ОБА блокируют `publication_work_groups` (`FOR UPDATE`) и проверяют симметричное взаимное исключение (`author_user_id <> replicator_user_id`).
 - **Ограниченные `SECURITY DEFINER` доверенные процедуры (владелец `basalt_gamify_migrator`, `SET search_path = pg_catalog, basalt_gamification, pg_temp`, `R12` / `H1`, `H3`, `H4`):**
-  1. `lock_user_for_award(p_user_id UUID)`: проверяет, что вызывающий — `verifier_worker` или `p_user_id = app.user_id`, блокирует `users` (`FOR UPDATE`) и возвращает `(is_suspended, deleted_at, principal_kind)` — решает требование `UPDATE`-права для `SELECT ... FOR UPDATE` в PostgreSQL 17 без выдачи `basalt_gamify_worker` широкого `UPDATE` на `users` и сохраняет Issue 1 на 100% независимой от таблиц Issue 2! (`set_hall_of_fame_opt_in` и `refresh_hof_projection` из Issue 2 блокируют `users FOR UPDATE`, ЗАТЕМ `hall_of_fame_preferences FOR UPDATE` в том же каноническом порядке — ноль взаимных блокировок.)
-  2. `record_verified_ledger_award(...)` / `record_reward_revocation(...)`: выполняет проверенные сервером записи XP/доверия, пересчет `user_domain_rollups` / `user_perks` / `user_profile_snapshots` и проверенное по согласию обновление проекций Зала Славы — `basalt_gamify_app_rw` имеет **НОЛЬ прямого `INSERT` в `xp_ledger_events`, `runtime_executions`, `user_perks`, `user_domain_rollups` и `user_profile_snapshots`**!
+  1. `lock_user_for_award(p_user_id UUID)`: проверяет, что вызывающий — `verifier_worker` или `p_user_id = app.user_id`, блокирует `users` (`FOR UPDATE`) и возвращает `(is_suspended, deleted_at, principal_kind)` — решает требование `UPDATE`-права для `SELECT ... FOR UPDATE` в PostgreSQL 17 без выдачи `basalt_gamify_worker` широкого `UPDATE` на `users` и сохраняет Issue 1 на 100% независимой от таблиц Issue 2!
+  2. `record_verified_ledger_award(...)` / `record_reward_revocation(...)`: выполняет проверенные сервером записи XP/доверия и пересчет `user_domain_rollups` / `user_perks` / `user_profile_snapshots` чисто внутри транзакции Issue 1 **без затрагивания `hof_*`** — `basalt_gamify_app_rw` имеет **НОЛЬ прямого `INSERT` в `xp_ledger_events`, `runtime_executions`, `user_perks`, `user_domain_rollups` и `user_profile_snapshots`**!
   3. `enqueue_verification_job(p_job_type, p_target_id)` и `submit_scholarly_publication(...)`: проверяют владение (`app.user_id`) `pending`-строкой `url_proofs` (или атомарно создают предварительную `publication_work_groups` + `pending` `scholarly_publications` + задачу `verify_publication`), так что `app_rw` не требует прямого `INSERT` в `verification_jobs`, `publication_work_groups` или `scholarly_publications`.
   4. `append_denied_audit_event(p_reason_code, p_route_key, p_actor_hash)`: закрытый enum-аудит без произвольного текста, работающий даже для неаутентифицированных `401` отказов с пустым `app.user_id`.
-  5. `set_hall_of_fame_opt_in(p_opt_in BOOLEAN)` и `refresh_hof_projection(p_user_id UUID)` (§6.4, §7).
-- **Коммит-упорядоченная сериализация и порядок `ON CONFLICT` под `READ COMMITTED` (`R3`, `R8`, `R12` / `H3`):**
+  5. `set_hall_of_fame_opt_in(p_opt_in BOOLEAN, p_expected_consent_version BIGINT DEFAULT NULL)` и `refresh_hof_projection(p_user_id UUID)` (§6.4, §7).
+- **Коммит-упорядоченная сериализация, бездедлочный порядок блокировок Зала Славы и `ON CONFLICT` под `READ COMMITTED` (`R3`, `R8`, `R12` / `H3`, `R14` / `M1`):**
   - Блокировка `users` через `lock_user_for_award` (`FOR UPDATE`) до вставки в `xp_ledger_events` гарантирует совпадение порядка выделения `ledger_seq` и порядка коммитов для пользователя.
+  - **Бездедлочное разделение записей базового журнала и проекции Зала Славы (`R14` / `codex #17280` M1):** НИКОГДА не вызывайте `refresh_hof_projection`, `set_hall_of_fame_opt_in` или `withdraw_hall_of_fame_user` внутри транзакции, которая УЖЕ захватила `users` без предварительного `pg_catalog.pg_advisory_xact_lock(74208101, 1)` (это инвертирует порядок блокировок относительно параллельного `withdraw_hall_of_fame_user`, вызывая дедлок `40P01`!). По умолчанию Issue 1 чисто коммитит транзакцию базового журнала **без обращения к `hof_*`**, а Issue 2 выполняет `refresh_hof_projection(user_id)` в **отдельной пост-коммитной транзакции** (которая берет `pg_advisory_xact_lock(74208101, 1)` ПЕРВОЙ до блокировок `users` → `hall_of_fame_preferences` → `hof_*`, в точном соответствии с §11!). Если какая-либо единая транзакция затрагивает и ядро, и `hof_*`, она ОБЯЗАНА выполнить `PERFORM pg_catalog.pg_advisory_xact_lock(74208101, 1);` **самой первой блокировкой ДО любой построчной блокировки** (`publication_work_groups`, `users`, `hall_of_fame_preferences`).
   - Точный порядок шагов транзакции:
-    1. Захватить `publication_work_groups FOR UPDATE` (если применимо), затем `lock_user_for_award` (`users` по `user_id ASC`; проектор Issue 2 затем блокирует `hall_of_fame_preferences FOR UPDATE`).
+    1. **Tx 1 (Базовое начисление/отзыв Issue 1 — ноль обращений к `hof_*`):** Захватить `publication_work_groups FOR UPDATE` (если применимо), затем `lock_user_for_award` (`users` по `user_id ASC`).
     2. **Проверка идемпотентности ПЕРВОЙ** (`SELECT * FROM xp_ledger_events WHERE user_id = $1 AND action_kind = $2 AND idempotency_key = $3`): совпадение вычисленного сервером `payload_sha256` сразу возвращает исходный `200 OK` (ноль списания капа/challenge при повторе потерянного `200`!); расхождение откатывает транзакцию с `409 Conflict`.
     3. Проверить скользящие капы 24ч/7д строго по UTC-часам сервера; при превышении вернуть `429` без списания challenge.
-    4. Погасить одноразовый challenge с проверкой `expires_at > clock_timestamp()`; вставить строку журнала (`ON CONFLICT DO NOTHING` + отдельный `SELECT` против вычисленного сервером `payload_sha256` с полным откатом побочных эффектов при `409`); пересчитать `user_domain_rollups`, `user_perks`, `user_profile_snapshots` и проверенные по согласию проекции Зала Славы.
+    4. Погасить одноразовый challenge с проверкой `expires_at > clock_timestamp()`; вставить строку журнала (`ON CONFLICT DO NOTHING` + отдельный `SELECT` против вычисленного сервером `payload_sha256` с полным откатом побочных эффектов при `409`); пересчитать `user_domain_rollups`, `user_perks` и `user_profile_snapshots` (`COMMIT`).
+    5. **Tx 2 (Пост-коммитная проекция Зала Славы Issue 2 — отдельная транзакция):** Вызвать `refresh_hof_projection(user_id)`, берущую `pg_catalog.pg_advisory_xact_lock(74208101, 1)` ПЕРВОЙ до блокировок `users` → `hall_of_fame_preferences` → `hof_*` (`COMMIT`).
 
 ```sql
+-- Tx 1: Core Issue-1 Award (Commits cleanly WITHOUT touching hof_* — zero 40P01 lock inversion!)
 BEGIN;
 SELECT set_config('app.principal_id', $1, true),
        set_config('app.role', $2, true),
@@ -747,7 +754,7 @@ SELECT set_config('app.principal_id', $1, true),
 SET LOCAL statement_timeout = '10s';
 SET LOCAL lock_timeout = '3s';
 
--- 1. Lock user in canonical order via constrained procedure (Issue 2 projector locks hall_of_fame_preferences next)
+-- 1. Lock user in canonical order via constrained procedure
 SELECT * FROM basalt_gamification.lock_user_for_award($3::uuid);
 
 -- 2. Check idempotency replay FIRST (before rolling cap or challenge debit)
@@ -755,9 +762,18 @@ SELECT ledger_seq, event_type, xp_delta, payload_sha256
   FROM basalt_gamification.xp_ledger_events
  WHERE user_id = $3::uuid AND action_kind = $4 AND idempotency_key = $5;
 
--- 3. Only if not a replay: verify rolling 24h/7d window caps on server UTC clock,
---    consume challenge with clock_timestamp() check, insert ledger event, and recompute
---    user_domain_rollups, user_perks, user_profile_snapshots, and Hall of Fame projections.
+-- 3. Only if not a replay: verify rolling 24h/7d caps on server UTC clock, consume challenge
+--    with clock_timestamp(), insert ledger event, and update user_domain_rollups / user_perks /
+--    user_profile_snapshots via record_verified_ledger_award(...).
+COMMIT;
+
+-- Tx 2: Post-Commit Issue-2 Hall of Fame Projection (Separate Tx — advisory lock FIRST!)
+-- (If ever combined into Tx 1, PERFORM pg_catalog.pg_advisory_xact_lock(74208101, 1) MUST run BEFORE Step 1!)
+BEGIN;
+SELECT set_config('app.role', 'verifier_worker', true);
+SET LOCAL statement_timeout = '10s';
+SET LOCAL lock_timeout = '3s';
+SELECT basalt_gamification.refresh_hof_projection($3::uuid, 100);
 COMMIT;
 ```
 
@@ -917,7 +933,7 @@ CREATE TABLE basalt_gamification.hof_global_rankings (
     - `skills (attr:<K>)`: `(skill_level, domain_xp, lifetime_xp, user_id)`
     - `badges (lifetime)`: `(prestige_badges_score, total_badges_count, lifetime_xp, user_id)`
   - Разнонаправленный keyset-предикат курсора: `(s1 < $c1) OR (s1 = $c1 AND s2 < $c2) OR (s1 = $c1 AND s2 = $c2 AND s3 < $c3) OR (s1 = $c1 AND s2 = $c2 AND s3 = $c3 AND user_id > $c_uid)`.
-  - **Точная формула паритета `/me`:** Считает `strictly_ahead` по `hof_eligible_profiles` (`hof_user_skills` для отдельного атрибута) с ИДЕНТИЧНЫМ 4-кортежным сравнением (`user_id <> $self_id AND ((s1 > $m1) OR ... OR (s1=$m1 AND s2=$m2 AND s3=$m3 AND user_id < $self_id))`). Возвращает `rank = strictly_ahead + 1`, `eligible_count = N_eligible`, `denom = self_in_eligible ? N_eligible : (N_eligible + 1)`, `top_percentile = round_half_to_even_2dp(100.0 * Double(rank) / Double(denom))` и `percentile_better_than = round_half_to_even_2dp(100.0 * Double(denom - rank) / Double(denom))` (при `N_eligible == 0` и приватном профиле возвращает `rank = 1, eligible_count = 0, top_percentile = nil, percentile_better_than = nil`).
+  - **Точная формула паритета `/me`:** Считает `strictly_ahead` по `hof_eligible_profiles` (`hof_user_skills` для отдельного атрибута; с фильтром `current_epoch_id = $active_epoch_id AND epoch_xp > 0` для активного `horizon = 'epoch'`, совпадая с `refill_hof_rankings()`, чтобы пользователи с `0` XP никогда не занимали место в рейтинге активной эпохи!) с ИДЕНТИЧНЫМ 4-кортежным сравнением (`user_id <> $self_id AND ((s1 > $m1) OR ... OR (s1=$m1 AND s2=$m2 AND s3=$m3 AND user_id < $self_id))`). Возвращает `rank = strictly_ahead + 1`, `eligible_count = N_eligible`, `denom = self_in_eligible ? N_eligible : (N_eligible + 1)`, `top_percentile = round_half_to_even_2dp(100.0 * Double(rank) / Double(denom))` и `percentile_better_than = round_half_to_even_2dp(100.0 * Double(denom - rank) / Double(denom))` (при `N_eligible == 0` и приватном профиле возвращает `rank = 1, eligible_count = 0, top_percentile = nil, percentile_better_than = nil`).
 - **Атомарное дозаполнение Топ-1000 при отзыве, привязанные курсоры и ограниченные мультиперковые запросы (`R12` / `H1`, `H2`):**
   - `set_hall_of_fame_opt_in(false)` (плюс блокировка и GDPR-удаление) блокирует `hall_of_fame_preferences FOR UPDATE`, инкрементирует `consent_version`, удаляет строку `hof_eligible_profiles` (каскадно удаляя `hof_user_perks`, `hof_user_skills`, `hof_global_rankings`) И **атомарно пересобирает/перенумеровывает затронутые срезы `hof_global_rankings` (`1..min(total_eligible, 1000)`) с инкрементом `hof_snapshot_meta.snapshot_version`**, гарантируя НОЛЬ дыр в рангах (`#11` мгновенно поднимается на `#10`!) и сбрасывая серверный кэш ETag.
   - Каждый курсор пагинации подписан HMAC по `{snapshot_version, horizon, epoch_id, category, scope_key, perk_filter_hash, perk_mode, bracket_cap, returned_so_far, last_s1, last_s2, last_s3, last_user_id}`; любое несовпадение или устаревшая `snapshot_version` завершается fail-closed с `409 Conflict` (`error_code: "stale_leaderboard_cursor"`).
@@ -926,9 +942,28 @@ CREATE TABLE basalt_gamification.hof_global_rankings (
 
 ---
 
-## 7. Граница аутентификации (`CloudPrincipal` из отдельной задачи GitHub OAuth), роли Neon без `neon_superuser` и fail-closed RLS (`R4`, `R12`)
+## 7. Граница опционального GitHub OAuth для публикации рекордов (`#1883`), `CloudPrincipal`, роли Neon без `neon_superuser` и fail-closed RLS (`R4`, `R12`, `R13`)
 
-Первичный вход GitHub OAuth / OIDC, device flow, веб-коллбэк, выпуск JWT, per-repo RBAC и отзыв токенов находятся строго в **отдельной задаче GitHub OAuth (`Issue B`)**, выровненной 1:1 с `docs/specs/cloud-defect-journal-neon.{en,ru}.md` §4 и `codex #16903/#16904`.
+### 7.1 Строго опциональный GitHub OAuth (`#1883`): локальный режим без авторизации vs opt-in публикация рекордов, анти-спуфинг и чистое отключение (`R13`)
+GitHub OAuth (`#1883`, `Issue B`) **строго опционален** и существует исключительно для того, чтобы пользователь мог **делиться верифицированными рекордами** в облачном журнале Neon / Мировом Зале Славы (`Топ 10 / 100 / 1000` с фильтрами по перкам) и включать кросс-девайс синхронизацию. Пользователю НИКОГДА не требуются аккаунт GitHub, OAuth-токен или доступ к сети, чтобы зарабатывать скилы `A.L.G.O.R.I.T.H.M.S.`, XP, тиры, беджи, перки или просматривать/вести свой **Персональный Зал Славы (Личные рекорды)**.
+
+1. **Четырехсостоятельный авторитетный цикл обмена рекордами (`SharingState` — `R14` / `codex #17279` H2):**
+   - **`local_only` (по умолчанию — ноль авторизации, ноль сети):** Вся локальная прогрессия, 3-шаговый предзаполненный `Tier 1` (`50 XP`), скилы `A.L.G.O.R.I.T.H.M.S.`, беджи, перки и Персональный Зал Славы (`basalt status`, `basalt hof me`, `BasaltMac`, Web `/admin`) читают и пишут строго `~/.basalt/gamification/local-ledger.jsonl` и `local-snapshot.json` (`0` стен входа GitHub, `0` облачных запросов, `0` неаутентифицированных циклов опроса `401`). Публичное чтение Мирового Зала Славы (`GET /api/v1/hall-of-fame/global/*`, `/perks`) опционально доступно онлайн без GitHub OAuth через `basalt_gamify_app_ro` (строго соблюдая `--offline`).
+   - **`connected_unconfirmed` (переходное состояние — подключено до авторитетной гидратации):** Сразу после подключения/повторного входа в GitHub OAuth (`#1883`) или входа со второго устройства (Device B) клиент НЕ ИМЕЕТ ПРАВА вслепую помечать аккаунт как `connected_private`! Он обязан получить авторитетные `{public_opt_in: bool, consent_version: uint64}` из аутентифицированного `GET /api/v1/hall-of-fame/me` (который ВСЕГДА возвращает авторитетные `public_opt_in` и `consent_version` даже для скрытых пользователей — конкретно **`{public_opt_in: false, consent_version: 0}`** до создания первой строки в `hall_of_fame_preferences`, совпадая с начальным `0` в `set_hall_of_fame_opt_in`, `Cache-Control: no-store`). До гидратации (или при офлайне/устаревшем кэше) состояние остается `connected_unconfirmed`, чтобы пользователь, включивший публикацию на Device A и отключившийся офлайн или с `--keep-public`, никогда не отображался ложно приватным и не пропускал отзыв!
+   - **`connected_private` (значение по умолчанию для новых аккаунтов / подтвержденный `public_opt_in = FALSE`):** Подтвержденная приватность после авторитетной гидратации (`public_opt_in = FALSE`, по умолчанию для впервые подключенных аккаунтов — ноль неожиданной автопубликации!): открывает приватную облачную верификацию в Neon, кросс-девайс синхронизацию и точный согласованный по тай-брейкам гипотетический мировой ранг/перцентиль в Персональном Зале Славы, сохраняя пользователя **на 100% невидимым (`0` строк)** в Мировом `Топ 10 / 100 / 1000` и всех представлениях `v_public_*`.
+   - **`connected_public` (подтвержденный `public_opt_in = TRUE`):** Пользователь явно включает публичный показ рекордов через `PUT /api/v1/hall-of-fame/preferences {public_opt_in: true, expected_consent_version: N}` (`set_hall_of_fame_opt_in(true, N)`, `basalt hof privacy --public` / `basalt hof share --public` / переключатель в UI), публикуя ТОЛЬКО свои **подтвержденные сервером** рекорды в Мировом `Топ 10 / 100 / 1000` (с фильтрами по перкам) и публичных проекциях `v_public_*`.
+2. **Строгий анти-спуфинг, ключевое слияние вех и серверные пороги тиров (`record_origin` — `R14` / `codex #17277`, `#17282` M2):**
+   - Каждая запись несет явный маркер происхождения: **`local_unattested`** (записана офлайн в `~/.basalt/gamification/local-ledger.jsonl`) против **`cloud_verified`** (сохранена в Neon `basalt_gamification.*` после серверной аттестации).
+   - **Ноль загрузки сырых локальных записей, строгая изоляция `self_reported` и серверные пороги тиров (`R13` / `codex #17277`):** Подключение GitHub OAuth **НИКОГДА** не выгружает и не продвигает сырые неподписанные строки `local-ledger.jsonl` в `xp_ledger_events` Neon или Мировой `Топ 10 / 100 / 1000` (в облачном API не существует эндпоинта импорта сырого локального журнала; правка локального JSONL на диске влияет только на локальный показ!). Более того, внутри самого Neon облачные события `self_reported` (незакрепленные локальные модели с `expected_digest IS NULL` и диагностики онбординга `oauth_identity_linked` / `cli_install_activated`) **строго изолированы в `user_profile_snapshots.self_reported_preview_xp` (`raw_self_reported_xp_sum`)** — они добавляют **`0`** в `total_verified_xp`, **`0`** в `current_epoch_xp`, **`0`** в `verified_non_self_events_count`, **`0`** в облачные `attributes_json`/`skills_sum`, **`0`** в облачные `unlocked_badges`/`prestige_badges_score`, **`0`** в облачные `user_perks` (контролируется SQL в `sync_user_perk_state`), **`0`** в облачный Weekly Pulse и **`0`** в серверный антиспам-порог `current_mvp_tier` (`Tier >= 2` или поглощение `T7+` на `POST /api/v1/proofs/url` и `POST /api/v1/publications`!). Публикация рекорда в Мировой Зал Славы строго требует серверно-подтвержденного уровня доверия (`trust_level IN ('ci_verified', 'url_verified', 'scholarly_verified')` через квитанцию закрепленной канарейки, UUPP v2 URL proof, 5-этапную SPVP-публикацию или GitHub HMAC webhook) ПЛЮС `public_opt_in = TRUE`.
+   - **Ключевые верифицированные вехи и ноль двойного подсчета (`mergePersonalView` — `R14`/`R15` / `codex #17282` M2, `@gamify-verifier #206` #3):** Поскольку одни суммы не отличают дубликаты от разных вех равного XP, аутентифицированный `GET /api/v1/hall-of-fame/me` (инлайн до `200` записей) и постраничный **`GET /api/v1/hall-of-fame/me/milestones?cursor=...&limit<=200`** (по принципалу, `Cache-Control: no-store`, привязка к `ledger_watermark_seq` с `409` при сдвиге; НОЛЬ сырых локальных строк на сервер!) возвращают ключевые верифицированные вехи `{local_dedup_key, net_xp, trust_level, record_origin: "cloud_verified", is_revoked, ledger_seq, epoch_id}` **строго в области `trust_level IN ('ci_verified', 'url_verified', 'scholarly_verified')` (НОЛЬ строк `self_reported` — поэтому `SUM(net_xp)` по активным `verified_milestones` чисто совпадает с `total_verified_xp`!)**. Канонический `local_dedup_key` для верифицированных сервером вех 1:1 соответствует `target_fingerprint` из §2: `runtime:distinct_model_executed:<epoch_id>:<model_sha256>`, `runtime:engine_version_adopted:lifetime:<semver>`, `runtime:new_arch_family_executed:lifetime:<arch_family>`, `runtime:multi_version_regression_check:lifetime:<release_minor_pair>`, `artifact:<track_id>:<artifact_fingerprint_sha256>` и `publication:<work_group_id>:<pub_grade>`. Облачные диагностики онбординга `self_reported` (`oauth_identity_linked`, `cli_install_activated`) остаются строго в `self_reported_preview_xp` (исключены из `verified_milestones`, `cloud_verified_totals` и `personal_totals`), сохраняя локальные `onboarding:step1` / `onboarding:cli_v1` в `personal_totals` с нулем двойного подсчета и нулем потери XP при привязке GitHub! Точное совпадение ключа с активной (`is_revoked == false`) облачной вехой детерминированно подавляет локального двойника `local_unattested` в сводных `personal_totals` (ноль двойного подсчета!); отозванные облачные вехи (`is_revoked == true`) дают `0` облачного XP и помечают локального двойника как `Локальный (Отозван в облаке)`. Если лента вех офлайн, неполна (`has_more == true` без полной догрузки) или сдвинулась по курсору, `HallOfFameCore.mergePersonalView` НИКОГДА не угадывает вычитание по суммам XP — он детерминированно переходит в раздельный показ **`merge_status: "separate_unmerged"`** (`local_personal_totals` + `cloud_verified_totals`), а мировой ранг/перцентиль ВСЕГДА считается строго по `cloud_verified` итогам Neon.
+3. **Чистое отключение, безусловный отзыв и долговечный outbox отзывов (`R14` / `codex #17279` H2, `#17281` H3):**
+   - **Отмена активных публикаций до отзыва и безусловное снятие по умолчанию (`withdraw_public = true`):** До ожидания отзыва при отключении по умолчанию (если аккаунт подключен И вызывающий явно не передал `--keep-public` / `withdraw_public = false`) клиент **ПЕРВЫМ делом инкрементирует `sessionEpoch` и отменяет/дожидается завершения всех активных `PUT(true)` / `basalt hof share --public`**, чтобы гоночный запрос не включил публикацию после отзыва! Затем он **БЕЗУСЛОВНО вызывает `PUT /api/v1/hall-of-fame/preferences {public_opt_in: false}`** (`set_hall_of_fame_opt_in(false)` под `pg_advisory_xact_lock(74208101, 1)`) независимо от того, показывает ли локальный кэш `connected_public`, `connected_private` или `connected_unconfirmed` — атомарно удаляя пользователя из `hof_eligible_profiles` / `hof_global_rankings`, дозаполняя непрерывные ранги `1..1000` и инкрементируя `consent_version` (из-за чего любой устаревший `PUT(true, expected_consent_version)` падает с `409 consent_version_conflict`!). Далее вызывается `POST /v1/auth/sessions/revoke` в `#1883`, удаляются учетные данные из OS Keychain, отменяются остальные синхронизации (`withTaskCancellationShield`), очищаются только облачный `outbox.json`, кэшированные облачные Персональные оверлеи/вехи (по `principalID`) и Мировые представления, и состояние переходит в `local_only` (возвращая `public_listing_retained: true` ТОЛЬКО при явном `--keep-public`).
+   - **Предупреждение о неподтвержденном снятии (НОЛЬ тихого успеха при любом не-`200`!):** ТОЛЬКО явный ответ `200 OK {public_opt_in: false, consent_version}` подтверждает снятие с Мирового Зала Славы. ЛЮБОЙ иной исход — офлайн, таймаут, `5xx`, **`401`, `403`, `429` ИЛИ неоднозначный `404`** — ВСЕ РАВНО удаляет локальные токены Keychain, останавливает исходящую синхронизацию, очищает облачный `outbox.json` + кэшированные облачные Персональные оверлеи/вехи и Мировые представления, инкрементирует `sessionEpoch`, переходит в `local_only` И выдает **`warning_code: "cloud_withdrawal_unconfirmed"`** (явно фиксируя, что успешный отзыв сессии в `#1883` сам по себе НИКОГДА не доказывает удаление из Зала Славы!).
+   - **Долговечный внеполосный outbox отзыва GitHub App, сверка пре-коммитного входа и окно видимости при простое (`#1883` → `POST /api/v1/webhooks/auth-revoked` — `R14`/`R15` / `codex #17281` H3, `#17315` H2):** Поскольку GitHub НЕ пересылает автоматически упавшие вебхуки, `#1883` (единственный приемник `github_app_authorization` `action == "revoked"` на `/v1/webhooks/github`) ОБЯЗАН реализовать **ДВА уровня надежности**: (а) **Сверка пре-коммитного входа** — периодический воркер сверки доставок GitHub App, опрашивающий `GET /app/hook/deliveries` в 3-дневном окне хранения GitHub для выявления доставок, упавших по таймауту/`503`/откату БД ДО первой вставки в `#1883`, и вызывающий `POST /app/hook/deliveries/{delivery_id}/attempts` с продвижением сохраненного курсора контрольной точки ТОЛЬКО после учета всех доставок до этой отметки и алертингом по неучтенным разрывам; и (б) **Пост-коммитный транзакционный outbox** — атомарно в ОДНОЙ транзакции Neon `basalt_auth.*` сохранить И отметку `principal_revocations` (мгновенно отзывая все до-отзывные токены пользователя на `GET` и `POST`/`PUT`), И долговечную строку ожидания доставки (`basalt_auth.downstream_revocation_outbox`: `delivery_id`, `principal_id`, `event_name`, `payload_sha256`, `target_service = 'basalt-gamification'`, `status = 'pending'`) **ДО возврата HTTP `200`/`202` ACK в GitHub**. Воркер outbox `#1883` отправляет **`POST /api/v1/webhooks/auth-revoked`** с ограниченным экспоненциальным backoff + джиттером (и сверкой dead-letter), выпуская **свежий `jti`** на каждый повтор для **того же логического `delivery_id`** внутри асимметричного JWT `JWKSKeyManager` (`aud == "basalt-gamification-revocation-hook"`, `exp - iat <= 60s`), скрепляющего подписанные клеймы `(delivery_id, event, principal_id, body_sha256)`. Внутри одной транзакции `basalt_gamify_worker` (`SET LOCAL app.role = 'verifier_worker'`), берущей `pg_advisory_xact_lock(74208101, 1)` ПЕРВОЙ, геймификация проверяет JWT и дайджест тела, дедуплицирует `delivery_id` в `webhook_deliveries` (возвращая идемпотентный **`200 OK` `{"status":"duplicate_ok"}`** при повторе потерянного `200` с тем же `payload_sha256` и **`409 Conflict`** при расхождении `payload_sha256`!), находит `users.id` по `principal_id = 'gh:' || sender.id` (`principal_kind = 'github_user'`), вызывает **`withdraw_hall_of_fame_user(user_id)`** (инкрементируя `consent_version`, удаляя `hof_eligible_profiles` и дозаполняя Топ-1000!) и возвращает идемпотентный `200 OK` (`{"status":"noop"}`), если у пользователя еще нет строки в геймификации. **Явное окно видимости при простое:** При временной недоступности `#1888` (`5xx`/таймаут/`404`) `#1883` сохраняет строку в outbox для ограниченных повторов/сверки и шлет алерт при затяжном отставании — уже опубликованная проекция `hof_eligible_profiles` / `hof_global_rankings` **может оставаться видимой на публичных чтениях на время простоя `#1888` до фактического коммита `withdraw_hall_of_fame_user`** (если публичные чтения Зала Славы не настроены на fail-closed `503` при превышении лага синхронизации отзывов `REVOCATION_LAG_FAIL_CLOSED_SEC`); после коммита отзыва рейтинг остается приватным до **новой пост-отзывной сессии GitHub OAuth + нового явного `PUT(true, expected_consent_version)`** (до-отзывные запросы включения отклоняются и по `401`, и по `409 consent_version_conflict` / `P0409`!).
+   - **Гарантия 100% сохранности локальных данных:** Отключение или отзыв GitHub OAuth **НИКОГДА не удаляет, не обрезает, не сбрасывает и не деградирует** `~/.basalt/gamification/local-ledger.jsonl`, `~/.basalt/gamification/local-snapshot.json`, локальный XP, скилы `A.L.G.O.R.I.T.H.M.S.`, тиры, беджи, перки или записи Персонального Зала Славы на диске.
+
+### 7.2 Контракт `CloudPrincipal`, роли Neon без `neon_superuser` и fail-closed RLS (`R4`, `R12`)
+Первичный вход GitHub OAuth / OIDC, device flow, веб-коллбэк, выпуск одноаудиторных JWT (`aud == "basalt-gamification"`, изолированных от `"basalt-cloud-dj"`), per-repo RBAC и отзыв токенов находятся строго в **отдельной опциональной задаче GitHub OAuth (`#1883`, `Issue B`)**, выровненной 1:1 с `docs/specs/cloud-defect-journal-neon.{en,ru}.md` §4 и `codex #16903/#16904`.
 
 1. **Контракт верифицированного `CloudPrincipal` (`Sources/BasaltCore/CloudAuth/CloudPrincipal.swift`):**
    - `principalID: String` — неизменяемый числовой ID GitHub (`"gh:<uint64>"`) или закрепленный идентификатор GitHub Actions OIDC (`"gh-oidc:<repository_id>:<job_workflow_ref_sha256>"`); НИКОГДА не мутабельный логин GitHub и не неаутентифицированный заголовок `X-Handle`.
@@ -1273,15 +1308,21 @@ DECLARE
     v_user basalt_gamification.users%ROWTYPE;
     v_existing RECORD;
     v_epoch VARCHAR(32);
+    v_expected_digest CHAR(64);
+    v_verified_delta INTEGER;
+    v_self_delta INTEGER;
     v_seq BIGINT;
     v_id UUID;
 BEGIN
     IF NOT COALESCE((
         (SESSION_USER = 'basalt_gamify_worker' AND current_setting('app.role', true) IS NOT DISTINCT FROM 'verifier_worker')
-        OR (SESSION_USER = 'basalt_gamify_app_rw' AND p_user_id IS NOT NULL AND NULLIF(current_setting('app.user_id', true), '') IS NOT NULL AND p_user_id = NULLIF(current_setting('app.user_id', true), '')::uuid AND p_event_type IS NOT DISTINCT FROM 'runtime_verified' AND p_attribute_code IS NOT DISTINCT FROM 'A' AND p_branch_id IS NOT DISTINCT FROM 'runtime' AND p_base_xp BETWEEN 1 AND 20 AND p_xp_delta BETWEEN 1 AND 35)
+        OR (SESSION_USER = 'basalt_gamify_app_rw' AND p_user_id IS NOT NULL AND NULLIF(current_setting('app.user_id', true), '') IS NOT NULL AND p_user_id = NULLIF(current_setting('app.user_id', true), '')::uuid AND p_event_type IS NOT DISTINCT FROM 'runtime_verified' AND p_trust_level IN ('self_reported', 'ci_verified') AND p_attribute_code IS NOT DISTINCT FROM 'A' AND p_branch_id IS NOT DISTINCT FROM 'runtime' AND p_base_xp BETWEEN 1 AND 20 AND p_xp_delta BETWEEN 1 AND 35)
         OR SESSION_USER = 'basalt_gamify_migrator'
     ), FALSE) THEN RAISE EXCEPTION 'forbidden_ledger_award' USING ERRCODE = '42501'; END IF;
     IF p_event_type IS NULL OR p_event_type = 'reward_revoked' THEN RAISE EXCEPTION 'use_record_reward_revocation' USING ERRCODE = '23514'; END IF;
+    IF p_trust_level IS NULL OR p_trust_level NOT IN ('self_reported', 'url_verified', 'scholarly_verified', 'ci_verified') THEN
+        RAISE EXCEPTION 'invalid_trust_level' USING ERRCODE = '23514';
+    END IF;
 
     SELECT * INTO v_user FROM basalt_gamification.users WHERE id = p_user_id FOR UPDATE;
     IF NOT FOUND OR COALESCE(v_user.is_suspended, TRUE) OR v_user.deleted_at IS NOT NULL THEN
@@ -1309,7 +1350,11 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'no_active_epoch' USING ERRCODE = '55000'; END IF;
 
     IF p_event_type = 'runtime_verified' THEN
-        IF p_runtime_subtype IS DISTINCT FROM 'oauth_identity_linked' AND p_runtime_subtype IS DISTINCT FROM 'cli_install_activated' THEN
+        IF p_runtime_subtype IN ('oauth_identity_linked', 'cli_install_activated') THEN
+            IF p_challenge_nonce IS NOT NULL OR p_trust_level <> 'self_reported' THEN
+                RAISE EXCEPTION 'onboarding_runtime_must_be_self_reported' USING ERRCODE = '23514';
+            END IF;
+        ELSE
             IF COALESCE((SELECT sum(le.xp_delta) FROM basalt_gamification.xp_ledger_events le
                           WHERE le.user_id = p_user_id AND le.event_type = 'runtime_verified'
                             AND le.created_at >= clock_timestamp() - INTERVAL '24 hours'), 0) + p_xp_delta > 100
@@ -1318,13 +1363,18 @@ BEGIN
                                AND le.created_at >= clock_timestamp() - INTERVAL '7 days'), 0) + p_xp_delta > 300 THEN
                 RAISE EXCEPTION 'runtime_window_cap_exceeded' USING ERRCODE = '23514';
             END IF;
-        END IF;
-        IF p_challenge_nonce IS NOT NULL THEN
+            IF p_challenge_nonce IS NULL THEN
+                RAISE EXCEPTION 'runtime_challenge_required' USING ERRCODE = '23514';
+            END IF;
             UPDATE basalt_gamification.runtime_challenges
                SET consumed_at = clock_timestamp()
              WHERE nonce = p_challenge_nonce AND user_id = p_user_id
-               AND event_subtype = p_runtime_subtype AND target_fingerprint = p_target_fingerprint;
+               AND event_subtype = p_runtime_subtype AND target_fingerprint = p_target_fingerprint
+            RETURNING expected_digest INTO v_expected_digest;
             IF NOT FOUND THEN RAISE EXCEPTION 'runtime_challenge_not_found' USING ERRCODE = '23514'; END IF;
+            IF v_expected_digest IS NULL AND p_trust_level <> 'self_reported' THEN
+                RAISE EXCEPTION 'unpinned_challenge_must_be_self_reported' USING ERRCODE = '23514';
+            END IF;
         END IF;
         INSERT INTO basalt_gamification.runtime_executions (
             user_id, epoch_id, event_subtype, target_fingerprint, engine_version, arch_family, challenge_nonce, hw_bucket
@@ -1344,20 +1394,37 @@ BEGIN
         p_source_proof_id, p_source_publication_id, COALESCE(p_payload, '{}'::jsonb)
     ) RETURNING xp_ledger_events.ledger_seq, xp_ledger_events.id INTO v_seq, v_id;
 
+    v_verified_delta := CASE WHEN p_trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified') THEN p_xp_delta ELSE 0 END;
+    v_self_delta     := CASE WHEN p_trust_level = 'self_reported' THEN p_xp_delta ELSE 0 END;
+
     INSERT INTO basalt_gamification.user_domain_rollups (user_id, verified_non_self_events_count, updated_at)
-    VALUES (p_user_id, CASE WHEN p_trust_level <> 'self_reported' THEN 1 ELSE 0 END, now())
+    VALUES (p_user_id, CASE WHEN v_verified_delta > 0 THEN 1 ELSE 0 END, now())
     ON CONFLICT (user_id) DO UPDATE
-       SET verified_non_self_events_count = user_domain_rollups.verified_non_self_events_count + CASE WHEN p_trust_level <> 'self_reported' THEN 1 ELSE 0 END,
+       SET verified_non_self_events_count = user_domain_rollups.verified_non_self_events_count + CASE WHEN v_verified_delta > 0 THEN 1 ELSE 0 END,
            updated_at = now();
 
-    INSERT INTO basalt_gamification.user_profile_snapshots (user_id, raw_ledger_xp_sum, current_epoch_id, raw_epoch_xp_sum, updated_at)
-    VALUES (p_user_id, p_xp_delta, v_epoch, p_xp_delta, now())
-    ON CONFLICT (user_id) DO UPDATE
-       SET raw_ledger_xp_sum = user_profile_snapshots.raw_ledger_xp_sum + p_xp_delta,
-           raw_epoch_xp_sum  = CASE WHEN user_profile_snapshots.current_epoch_id = v_epoch
-                                    THEN user_profile_snapshots.raw_epoch_xp_sum + p_xp_delta ELSE p_xp_delta END,
-           current_epoch_id  = v_epoch,
-           updated_at        = now();
+    INSERT INTO basalt_gamification.user_profile_snapshots (
+        user_id, raw_ledger_xp_sum, current_epoch_id, raw_epoch_xp_sum, raw_self_reported_xp_sum, updated_at
+    ) VALUES (
+        p_user_id,
+        v_verified_delta,
+        CASE WHEN v_verified_delta > 0 THEN v_epoch ELSE NULL END,
+        v_verified_delta,
+        v_self_delta,
+        now()
+    ) ON CONFLICT (user_id) DO UPDATE
+       SET raw_ledger_xp_sum        = user_profile_snapshots.raw_ledger_xp_sum + v_verified_delta,
+           raw_epoch_xp_sum         = CASE
+                                          WHEN v_verified_delta = 0 THEN user_profile_snapshots.raw_epoch_xp_sum
+                                          WHEN user_profile_snapshots.current_epoch_id = v_epoch THEN user_profile_snapshots.raw_epoch_xp_sum + v_verified_delta
+                                          ELSE v_verified_delta
+                                      END,
+           raw_self_reported_xp_sum = user_profile_snapshots.raw_self_reported_xp_sum + v_self_delta,
+           current_epoch_id         = CASE
+                                          WHEN v_verified_delta > 0 THEN v_epoch
+                                          ELSE user_profile_snapshots.current_epoch_id
+                                      END,
+           updated_at               = now();
 
     RETURN QUERY SELECT v_seq, v_id, p_xp_delta, FALSE;
 END $$;
@@ -1399,42 +1466,106 @@ BEGIN
         tgt.source_proof_id, tgt.source_publication_id, tgt.id, COALESCE(p_reason, '{}'::jsonb)
     ) RETURNING xp_ledger_events.ledger_seq, xp_ledger_events.id INTO v_seq, v_id;
 
-    IF tgt.trust_level <> 'self_reported' THEN
+    IF tgt.trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified') THEN
         UPDATE basalt_gamification.user_domain_rollups
            SET verified_non_self_events_count = GREATEST(0, verified_non_self_events_count - 1),
                updated_at = now()
          WHERE user_id = tgt.user_id;
+        UPDATE basalt_gamification.user_profile_snapshots
+           SET raw_ledger_xp_sum = raw_ledger_xp_sum - tgt.xp_delta,
+               raw_epoch_xp_sum  = CASE WHEN current_epoch_id = tgt.epoch_id THEN raw_epoch_xp_sum - tgt.xp_delta ELSE raw_epoch_xp_sum END,
+               updated_at        = now()
+         WHERE user_id = tgt.user_id;
+    ELSE
+        UPDATE basalt_gamification.user_profile_snapshots
+           SET raw_self_reported_xp_sum = raw_self_reported_xp_sum - tgt.xp_delta,
+               updated_at               = now()
+         WHERE user_id = tgt.user_id;
     END IF;
-
-    UPDATE basalt_gamification.user_profile_snapshots
-       SET raw_ledger_xp_sum = raw_ledger_xp_sum - tgt.xp_delta,
-           raw_epoch_xp_sum  = CASE WHEN current_epoch_id = tgt.epoch_id THEN raw_epoch_xp_sum - tgt.xp_delta ELSE raw_epoch_xp_sum END,
-           updated_at        = now()
-     WHERE user_id = tgt.user_id;
 
     RETURN QUERY SELECT v_seq, v_id, -tgt.xp_delta, FALSE;
 END $$;
 
 CREATE FUNCTION basalt_gamification.sync_user_perk_state(
-    p_user_id UUID, p_perk_id VARCHAR(48), p_active BOOLEAN, p_event_id UUID
+    p_user_id UUID, p_perk_id VARCHAR(48), p_active BOOLEAN, p_event_id UUID,
+    p_expected_grant_event_id UUID DEFAULT NULL
 ) RETURNS TABLE(perk_mask_lo BIGINT, perk_mask_hi BIGINT)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, basalt_gamification, pg_temp AS $$
-DECLARE v_lo BIGINT; v_hi BIGINT;
+DECLARE
+    v_ev basalt_gamification.xp_ledger_events%ROWTYPE;
+    v_existing basalt_gamification.user_perks%ROWTYPE;
+    v_has_existing BOOLEAN := FALSE;
+    v_cur_seq BIGINT;
+    v_lo BIGINT;
+    v_hi BIGINT;
 BEGIN
     IF NOT COALESCE((
         (SESSION_USER = 'basalt_gamify_worker' AND current_setting('app.role', true) IS NOT DISTINCT FROM 'verifier_worker')
         OR SESSION_USER = 'basalt_gamify_migrator'
-    ), FALSE) OR p_user_id IS NULL OR p_active IS NULL THEN RAISE EXCEPTION 'forbidden_perk_sync' USING ERRCODE = '42501'; END IF;
+    ), FALSE) OR p_user_id IS NULL OR p_perk_id IS NULL OR p_active IS NULL OR p_event_id IS NULL THEN
+        RAISE EXCEPTION 'forbidden_perk_sync' USING ERRCODE = '42501';
+    END IF;
     PERFORM 1 FROM basalt_gamification.users WHERE id = p_user_id FOR UPDATE;
+    SELECT * INTO v_existing FROM basalt_gamification.user_perks WHERE user_id = p_user_id AND perk_id = p_perk_id FOR UPDATE;
+    v_has_existing := FOUND;
+
     IF p_active THEN
-        INSERT INTO basalt_gamification.user_perks (user_id, perk_id, granted_by_event_id, granted_at, revoked_by_event_id, revoked_at)
-        VALUES (p_user_id, p_perk_id, p_event_id, now(), NULL, NULL)
-        ON CONFLICT (user_id, perk_id) DO UPDATE
-           SET granted_by_event_id = EXCLUDED.granted_by_event_id, granted_at = now(), revoked_by_event_id = NULL, revoked_at = NULL;
+        SELECT * INTO v_ev FROM basalt_gamification.xp_ledger_events e
+         WHERE e.id = p_event_id AND e.user_id = p_user_id
+           AND e.event_type <> 'reward_revoked'
+           AND e.trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified');
+        IF NOT FOUND THEN RAISE EXCEPTION 'self_reported_perk_forbidden' USING ERRCODE = '23514'; END IF;
+        IF EXISTS (
+            SELECT 1 FROM basalt_gamification.xp_ledger_events r WHERE r.revokes_event_id = p_event_id
+        ) THEN RAISE EXCEPTION 'perk_grant_event_revoked' USING ERRCODE = '23514'; END IF;
+
+        IF v_has_existing THEN
+            IF v_existing.revoked_at IS NULL THEN
+                IF v_existing.granted_by_event_id <> p_event_id THEN
+                    SELECT e.ledger_seq INTO v_cur_seq FROM basalt_gamification.xp_ledger_events e WHERE e.id = v_existing.granted_by_event_id;
+                    IF v_ev.ledger_seq < v_cur_seq THEN
+                        RAISE EXCEPTION 'stale_perk_grant_event' USING ERRCODE = '23514';
+                    END IF;
+                    UPDATE basalt_gamification.user_perks
+                       SET granted_by_event_id = p_event_id, granted_at = now()
+                     WHERE user_id = p_user_id AND perk_id = p_perk_id;
+                END IF;
+            ELSE
+                SELECT e.ledger_seq INTO v_cur_seq FROM basalt_gamification.xp_ledger_events e WHERE e.id = v_existing.revoked_by_event_id;
+                IF v_ev.ledger_seq <= v_cur_seq THEN
+                    RAISE EXCEPTION 'stale_perk_grant_event' USING ERRCODE = '23514';
+                END IF;
+                UPDATE basalt_gamification.user_perks
+                   SET granted_by_event_id = p_event_id, granted_at = now(), revoked_by_event_id = NULL, revoked_at = NULL
+                 WHERE user_id = p_user_id AND perk_id = p_perk_id;
+            END IF;
+        ELSE
+            INSERT INTO basalt_gamification.user_perks (user_id, perk_id, granted_by_event_id, granted_at, revoked_by_event_id, revoked_at)
+            VALUES (p_user_id, p_perk_id, p_event_id, now(), NULL, NULL);
+        END IF;
     ELSE
-        UPDATE basalt_gamification.user_perks
-           SET revoked_by_event_id = p_event_id, revoked_at = now()
-         WHERE user_id = p_user_id AND perk_id = p_perk_id AND revoked_at IS NULL;
+        SELECT * INTO v_ev FROM basalt_gamification.xp_ledger_events e
+         WHERE e.id = p_event_id AND e.user_id = p_user_id
+           AND e.event_type = 'reward_revoked' AND e.revokes_event_id IS NOT NULL
+           AND e.trust_level IN ('url_verified', 'scholarly_verified', 'ci_verified');
+        IF NOT FOUND THEN RAISE EXCEPTION 'invalid_perk_revocation_event' USING ERRCODE = '23514'; END IF;
+
+        IF v_has_existing THEN
+            IF v_existing.revoked_at IS NOT NULL THEN
+                IF v_existing.revoked_by_event_id <> p_event_id THEN
+                    RAISE EXCEPTION 'stale_perk_revocation_event' USING ERRCODE = '23514';
+                END IF;
+            ELSE
+                SELECT e.ledger_seq INTO v_cur_seq FROM basalt_gamification.xp_ledger_events e WHERE e.id = v_existing.granted_by_event_id;
+                IF v_ev.ledger_seq <= v_cur_seq
+                   OR (p_expected_grant_event_id IS NOT NULL AND v_existing.granted_by_event_id IS DISTINCT FROM p_expected_grant_event_id) THEN
+                    RAISE EXCEPTION 'stale_perk_revocation_event' USING ERRCODE = '23514';
+                END IF;
+                UPDATE basalt_gamification.user_perks
+                   SET revoked_by_event_id = p_event_id, revoked_at = now()
+                 WHERE user_id = p_user_id AND perk_id = p_perk_id AND revoked_at IS NULL;
+            END IF;
+        END IF;
     END IF;
     SELECT COALESCE(bit_or(CASE WHEN pc.bit_index < 64 THEN (1::bigint << pc.bit_index) ELSE 0::bigint END), 0::bigint),
            COALESCE(bit_or(CASE WHEN pc.bit_index >= 64 THEN (1::bigint << (pc.bit_index - 64)) ELSE 0::bigint END), 0::bigint)
@@ -1531,7 +1662,7 @@ REVOKE ALL ON FUNCTION basalt_gamification.lock_user_for_award(UUID) FROM PUBLIC
 REVOKE ALL ON FUNCTION basalt_gamification.consume_runtime_challenge(UUID, UUID, VARCHAR, VARCHAR) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.record_verified_ledger_award(UUID, VARCHAR, VARCHAR, CHAR, VARCHAR, VARCHAR, VARCHAR, INTEGER, NUMERIC, NUMERIC, INTEGER, CHAR, UUID, VARCHAR, VARCHAR, VARCHAR, VARCHAR, JSONB, UUID, UUID, JSONB) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.record_reward_revocation(UUID, VARCHAR, CHAR, JSONB) FROM PUBLIC;
-REVOKE ALL ON FUNCTION basalt_gamification.sync_user_perk_state(UUID, VARCHAR, BOOLEAN, UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION basalt_gamification.sync_user_perk_state(UUID, VARCHAR, BOOLEAN, UUID, UUID) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.enqueue_verification_job(VARCHAR, UUID) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.submit_scholarly_publication(CHAR, VARCHAR, TEXT, VARCHAR, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.append_denied_audit_event(VARCHAR, VARCHAR, VARCHAR) FROM PUBLIC;
@@ -1541,7 +1672,7 @@ GRANT EXECUTE ON FUNCTION basalt_gamification.lock_user_for_award(UUID) TO basal
 GRANT EXECUTE ON FUNCTION basalt_gamification.consume_runtime_challenge(UUID, UUID, VARCHAR, VARCHAR) TO basalt_gamify_app_rw, basalt_gamify_worker;
 GRANT EXECUTE ON FUNCTION basalt_gamification.record_verified_ledger_award(UUID, VARCHAR, VARCHAR, CHAR, VARCHAR, VARCHAR, VARCHAR, INTEGER, NUMERIC, NUMERIC, INTEGER, CHAR, UUID, VARCHAR, VARCHAR, VARCHAR, VARCHAR, JSONB, UUID, UUID, JSONB) TO basalt_gamify_app_rw, basalt_gamify_worker;
 GRANT EXECUTE ON FUNCTION basalt_gamification.record_reward_revocation(UUID, VARCHAR, CHAR, JSONB) TO basalt_gamify_worker;
-GRANT EXECUTE ON FUNCTION basalt_gamification.sync_user_perk_state(UUID, VARCHAR, BOOLEAN, UUID) TO basalt_gamify_worker;
+GRANT EXECUTE ON FUNCTION basalt_gamification.sync_user_perk_state(UUID, VARCHAR, BOOLEAN, UUID, UUID) TO basalt_gamify_worker;
 GRANT EXECUTE ON FUNCTION basalt_gamification.enqueue_verification_job(VARCHAR, UUID) TO basalt_gamify_app_rw;
 GRANT EXECUTE ON FUNCTION basalt_gamification.submit_scholarly_publication(CHAR, VARCHAR, TEXT, VARCHAR, TEXT) TO basalt_gamify_app_rw;
 GRANT EXECUTE ON FUNCTION basalt_gamification.append_denied_audit_event(VARCHAR, VARCHAR, VARCHAR) TO basalt_gamify_app_rw, basalt_gamify_worker;
@@ -1665,8 +1796,11 @@ BEGIN
             (horizon, epoch_id, category, scope_key, rank, user_id, handle, score_primary, score_secondary, score_tertiary, perk_mask_lo, perk_mask_hi, computed_at)
         SELECT 'epoch', v_active_epoch, 'xp', 'all', rn::smallint, user_id, handle, epoch_xp, total_badges_count, skills_sum, perk_mask_lo, perk_mask_hi, now()
           FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY epoch_xp DESC, total_badges_count DESC, skills_sum DESC, user_id ASC) AS rn
-                  FROM basalt_gamification.hof_eligible_profiles WHERE current_epoch_id = v_active_epoch) s WHERE rn <= 1000;
-        SELECT count(*) INTO v_epoch_total FROM basalt_gamification.hof_eligible_profiles WHERE current_epoch_id = v_active_epoch;
+                  FROM basalt_gamification.hof_eligible_profiles
+                 WHERE current_epoch_id = v_active_epoch AND epoch_xp > 0) s WHERE rn <= 1000;
+        SELECT count(*) INTO v_epoch_total
+          FROM basalt_gamification.hof_eligible_profiles
+         WHERE current_epoch_id = v_active_epoch AND epoch_xp > 0;
         UPDATE basalt_gamification.hof_snapshot_meta
            SET total_eligible = v_epoch_total, snapshot_version = snapshot_version + 1, computed_at = now()
          WHERE horizon = 'epoch' AND epoch_id = v_active_epoch AND category = 'xp' AND scope_key = 'all';
@@ -1711,6 +1845,9 @@ BEGIN
         (SESSION_USER = 'basalt_gamify_worker' AND current_setting('app.role', true) IS NOT DISTINCT FROM 'verifier_worker')
         OR SESSION_USER = 'basalt_gamify_migrator'
     ), FALSE) OR p_user_id IS NULL THEN RAISE EXCEPTION 'forbidden_hof_refresh' USING ERRCODE = '42501'; END IF;
+    IF p_min_verified_xp IS NULL OR p_min_verified_xp < 100 THEN
+        RAISE EXCEPTION 'invalid_min_verified_xp' USING ERRCODE = '22023';
+    END IF;
 
     -- Serialize ALL mutating HoF entrypoints BEFORE touching users/prefs/profiles/rankings (zero 40P01 deadlocks!)
     PERFORM pg_catalog.pg_advisory_xact_lock(74208101, 1);
@@ -1775,12 +1912,21 @@ BEGIN
     RETURN TRUE;
 END $$;
 
-CREATE FUNCTION basalt_gamification.set_hall_of_fame_opt_in(p_opt_in BOOLEAN)
+CREATE FUNCTION basalt_gamification.set_hall_of_fame_opt_in(
+    p_opt_in BOOLEAN, p_expected_consent_version BIGINT DEFAULT NULL
+)
 RETURNS TABLE(public_opt_in BOOLEAN, consent_version BIGINT)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, basalt_gamification, pg_temp AS $$
-DECLARE v_uid UUID := NULLIF(current_setting('app.user_id', true), '')::uuid; v_user basalt_gamification.users%ROWTYPE; v_ver BIGINT;
+DECLARE
+    v_uid UUID := NULLIF(current_setting('app.user_id', true), '')::uuid;
+    v_user basalt_gamification.users%ROWTYPE;
+    v_cur_ver BIGINT;
+    v_ver BIGINT;
 BEGIN
     IF p_opt_in IS NULL THEN RAISE EXCEPTION 'invalid_opt_in_flag' USING ERRCODE = '22023'; END IF;
+    IF p_opt_in AND p_expected_consent_version IS NULL THEN
+        RAISE EXCEPTION 'expected_consent_version_required' USING ERRCODE = '22023';
+    END IF;
     IF SESSION_USER NOT IN ('basalt_gamify_app_rw', 'basalt_gamify_migrator') OR v_uid IS NULL THEN
         RAISE EXCEPTION 'unauthenticated_opt_in' USING ERRCODE = '42501';
     END IF;
@@ -1791,6 +1937,14 @@ BEGIN
     -- Active human eligibility enforced strictly on opt-in (TRUE); opt-out (FALSE) ALWAYS succeeds (incl. suspended/erased)!
     IF p_opt_in AND (v_user.principal_kind <> 'github_user' OR COALESCE(v_user.is_suspended, TRUE) OR v_user.deleted_at IS NOT NULL) THEN
         RAISE EXCEPTION 'ineligible_for_hall_of_fame' USING ERRCODE = '42501';
+    END IF;
+    SELECT hp.consent_version INTO v_cur_ver
+      FROM basalt_gamification.hall_of_fame_preferences hp
+     WHERE hp.user_id = v_uid
+       FOR UPDATE;
+    IF NOT FOUND THEN v_cur_ver := 0; END IF;
+    IF p_opt_in AND v_cur_ver IS DISTINCT FROM p_expected_consent_version THEN
+        RAISE EXCEPTION 'consent_version_conflict' USING ERRCODE = 'P0409';
     END IF;
     INSERT INTO basalt_gamification.hall_of_fame_preferences (user_id, public_opt_in, consent_version, opted_in_at, withdrawn_at, updated_at)
     VALUES (v_uid, p_opt_in, 1, CASE WHEN p_opt_in THEN now() ELSE NULL END, CASE WHEN NOT p_opt_in THEN now() ELSE NULL END, now())
@@ -1831,11 +1985,11 @@ END $$;
 
 REVOKE ALL ON FUNCTION basalt_gamification.refill_hof_rankings() FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.refresh_hof_projection(UUID, BIGINT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION basalt_gamification.set_hall_of_fame_opt_in(BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION basalt_gamification.set_hall_of_fame_opt_in(BOOLEAN, BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION basalt_gamification.withdraw_hall_of_fame_user(UUID) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION basalt_gamification.refresh_hof_projection(UUID, BIGINT) TO basalt_gamify_worker;
-GRANT EXECUTE ON FUNCTION basalt_gamification.set_hall_of_fame_opt_in(BOOLEAN) TO basalt_gamify_app_rw;
+GRANT EXECUTE ON FUNCTION basalt_gamification.set_hall_of_fame_opt_in(BOOLEAN, BIGINT) TO basalt_gamify_app_rw;
 GRANT EXECUTE ON FUNCTION basalt_gamification.withdraw_hall_of_fame_user(UUID) TO basalt_gamify_worker;
 ```
 
@@ -2076,17 +2230,20 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 
 ---
 
-## 9. Архитектура Swift 6.4 (`#300`), дельта `Package.swift`, офлайн-outbox и приватность (`R5`, `R6`, `R12`)
+## 9. Архитектура Swift 6.4 (`#300`), дельта `Package.swift`, локальный журнал, опциональный outbox и приватность (`R5`, `R6`, `R12`, `R13`)
 
-### 9.1 Карта границ SPM в Basalt и точная дельта `Package.swift` (`swift-64-architecture`, `#300`, `SR-2`)
+### 9.1 Карта границ SPM в Basalt и точная дельта `Package.swift` (`swift-64-architecture`, `#300`, `SR-2`, `R13`)
 Сейчас `BasaltServer` НЕ зависит от `BasaltCloud`, а `Package.swift` еще не содержит `postgres-nio`. Мы сохраняем строго однонаправленные зависимости (`Domain <- Application <- Adapters`):
-- **`BasaltCore`** определяет все чистые `Sendable` value-ядра И узкие протоколы портов хранения/аутентификации (`GamificationStorePort`, `HallOfFameStorePort`, `CloudPrincipalVerifier`).
-- **`BasaltCloud`** добавляет `.package(url: "https://github.com/vapor/postgres-nio.git", from: "1.25.0")` (настроенный на безымянные/параметризованные транзакционные запросы PgBouncer поверх TLS 1.3) и реализует `NeonGamificationClient`, `NeonHallOfFameClient`, `GamificationSyncActor` и `SSRFVerifierWorkerActor`.
-- **`BasaltServer`** зависит ТОЛЬКО от протоколов `BasaltCore` (`GamificationStorePort`, `HallOfFameStorePort`, `CloudPrincipalVerifier`) — **ноль новой связанности с `BasaltCloud`!** Конкретные адаптеры `BasaltCloud` связываются в корне композиции (`BasaltCLI` / `BasaltBin`), а серверные тесты инжектируют детерминированные in-memory `Sendable` заглушки.
+- **`BasaltCore`** определяет все чистые `Sendable` value-ядра (включая `LocalGamificationLedgerCore` для локального JSONL-кодека, дедупликации и состояния обмена) И узкие протоколы портов хранения/аутентификации (`LocalGamificationStorePort`, `GamificationStorePort`, `HallOfFameStorePort`, `CloudPrincipalVerifier`) с **нулем сторонних зависимостей и нулем дискового/сетевого I/O**.
+- **`BasaltCloud`** добавляет `.package(url: "https://github.com/vapor/postgres-nio.git", from: "1.25.0")` (настроенный на безымянные/параметризованные транзакционные запросы PgBouncer поверх TLS 1.3) и реализует `LocalGamificationLedgerActor` (локальный дисковый актор без авторизации!), `NeonGamificationClient`, `NeonHallOfFameClient`, `GamificationSyncActor` и `SSRFVerifierWorkerActor`.
+- **`BasaltServer`** зависит ТОЛЬКО от протоколов `BasaltCore` (`LocalGamificationStorePort`, `GamificationStorePort`, `HallOfFameStorePort`, `CloudPrincipalVerifier`) — **ноль новой связанности с `BasaltCloud`!** Конкретные адаптеры связываются в корне композиции (`BasaltCLI` / `BasaltBin`, безусловно подключая `LocalGamificationLedgerActor` для локальной работы без авторизации и опциональные адаптеры Neon только при включенном облачном обмене/серверном режиме), а серверные тесты инжектируют детерминированные in-memory `Sendable` заглушки.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Local Host (macOS / Linux) — Offline-First by Default (--offline)          │
+│ Local Host (macOS / Linux) — Zero-Auth Local-First (0 GitHub OAuth needed!)│
+│  ~/.basalt/gamification/local-ledger.jsonl   (0o600 append-only local XP)  │
+│  ~/.basalt/gamification/local-snapshot.json  (0o600 Personal HoF & HUD)    │
+│  ~/.basalt/gamification/outbox.json          (optional cloud share queue)  │
 │  Sources/BasaltCore/Gamification/ (Pure Sendable Value Core, ZERO await)   │
 │   ├─ GamificationConfig        (white-label JSON + BasaltEnvironmentKey)   │
 │   ├─ ALGORITHMSMatrixCore      (kappa_k attribute math + 18-branch map)    │
@@ -2097,12 +2254,14 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 │   ├─ UUPPFingerprintCore       (canonical URL + metadata-invariant SHA256) │
 │   ├─ GamificationRedactionCore (fail-closed PII/secret/path scrubber)      │
 │   ├─ NextBestActionsCore       (strict weak order top-3 Zeigarnik ranker)  │
+│   ├─ LocalGamificationLedgerCore (local JSONL, dedup_key, SharingState)    │
 │   ├─ GamificationOutboxReducer (pure reducer, sessionEpoch & cursor state) │
-│   └─ HallOfFameCore [Issue 2]  (Top 10/100/1000 brackets, 128b perk mask)  │
-│        │ (narrow Sendable ports: GamificationStorePort, HallOfFamePort)    │
+│   └─ HallOfFameCore [Issue 2]  (Top 10/100/1000, mergePersonalView, 128b)  │
+│        │ (ports: LocalGamificationStorePort, GamificationStorePort, HoF)   │
 │        ▼                                                                   │
 │  Sources/BasaltCloud/Gamification/ (Thin Actor Shell — ONE owner/state)    │
-│   ├─ GamificationSyncActor     (1.5s non-blocking outbox drain + shield)   │
+│   ├─ LocalGamificationLedgerActor (zero-auth local JSONL + atomic snap)    │
+│   ├─ GamificationSyncActor     (optional 1.5s cloud share drain + shield)  │
 │   ├─ NeonGamificationClient    (postgres-nio TLS 1.3 + SET LOCAL RLS bind) │
 │   ├─ NeonHallOfFameClient [I2] (bounded Top 10/100/1000 + bitmask queries) │
 │   └─ SSRFVerifierWorkerActor   (SKIP LOCKED pool, pinned-IP TLS, SPVP)     │
@@ -2114,24 +2273,27 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 │   └─ MCP/GamificationMCPTools  └─ HallOfFameCmd [I2]    │   @Observable,   │
 │                                                         │   REST-only!)    │
 └───────────────────────────────────┬────────────────────────────────────────┘
-                                    │ TLS 1.3 + Short-Lived CloudPrincipal JWT
-                                    │ (Minted by Separate GitHub OAuth Issue)
+                                    │ OPTIONAL TLS 1.3 + CloudPrincipal JWT
+                                    │ (GitHub OAuth #1883 — Record Sharing!)
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ Neon Serverless Postgres (`basalt_gamification` schema, PgBouncer + RLS)   │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 9.2 Инженерные правила Swift 6.4, безопасность outbox и приватность (`#300`, `DJ-6`, `DJ-16`, `DJ-26`, `DJ-27`, `DJ-28`)
+### 9.2 Инженерные правила Swift 6.4, локальный журнал, опциональный outbox и приватность (`#300`, `DJ-6`, `DJ-16`, `DJ-26`, `DJ-27`, `DJ-28`, `R13`)
 - **Ноль запрещенных примитивов конкурентности:** Ноль `DispatchQueue`, `NSLock`, `NSCondition`, `os_unfair_lock`, `Task.detached`, `@unchecked Sendable`, `nonisolated(unsafe)` или устаревших `ObservableObject`/`@Published`.
 - **Бюджеты размера и стиля:** Тело каждого нового Swift-типа `<= 200` LOC, extension `<= 150` LOC, функция `<= 60` LOC / CCN `<= 15` / `<= 6` параметров, файл `<= 600` LOC, ноль комментариев в Swift (`check_no_new_comments.swift`), типизированные ошибки `throws(GamificationError)` в value core, `Span`/`InlineArray` для буферов фиксированной ширины отпечатков там, где это оправдано, ноль `try! NSRegularExpression` (`DJ-26`).
-- **Офлайн-первый атомарный outbox (`~/.basalt/gamification/outbox.json`):**
-  - Строго opt-in (`--enable-xp`); локальные запуски НИКОГДА не блокируются дольше таймаута телеметрии `1.5s` при недоступности Neon/API — квитанции ставятся в локальную очередь (`pending -> inflight(attempt) -> acked | quarantined`) с привязкой к `(principalID, sessionEpoch)`.
-  - Хранилище по умолчанию находится в домашней директории `~/.basalt/gamification/`; Issue 1 также добавляет `.basalt/gamification/` в `.gitignore` и завершается fail-closed через `git check-ignore`, если для тестов задан путь внутри репозитория (`R12`).
-  - Использует межпроцессный lock-дескриптор директории, открытый с `O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (`DJ-16`), проверяет `(st_dev, st_ino, st_size, st_mtime)` после последнего чтения закрепленного обычного файла, подготавливает временный файл с SHA-256 именем рядом с целью (`0o600`, без `chmod` существующих родительских директорий по `DJ-27`), вызывает `fsync`, публикует атомарно через `renameat` + `fsync(dirFD)`.
+- **Локальный персональный журнал без авторизации (`~/.basalt/gamification/local-ledger.jsonl` и `local-snapshot.json`):**
+  - Хранит весь локальный персональный прогресс (скилы `A.L.G.O.R.I.T.H.M.S.`, локальный XP, 12 тиров / 36 подузлов, локальные беджи, перки и **Персональный Зал Славы / Личные рекорды**) с **нулем GitHub OAuth и нулем сетевых вызовов**, детерминированно назначая офлайн-`epoch_id` по календарному кварталу UTC `YYYY-Q[1-4]` (`Q1=янв–мар`..`Q4=окт–дек`, совпадая с `gamification_epochs`) и соблюдая те же локальные правила по-эпохальной/пожизненной дедупликации и лимиты `100 XP/24ч` / `300 XP/7д` по локальным UTC-часам, чтобы локальная прогрессия совпадала с облачной семантикой.
+  - Каждая запись несет `record_origin = "local_unattested"` и детерминированный `local_dedup_key` (§7.1); `local-ledger.jsonl` ограничивает строки `<= 64 KiB/строка`, а `local-snapshot.json` `<= 16 MiB` и детерминированно пересобирается из `local-ledger.jsonl` через `LocalGamificationLedgerCore` + `HallOfFameCore`.
+  - Хранилище по умолчанию находится в домашней директории `~/.basalt/gamification/` (создается с `0o700` при отсутствии; без `chmod` существующих родительских директорий по `DJ-27`); Issue 1 также добавляет `.basalt/gamification/` в `.gitignore` и завершается fail-closed через `git check-ignore`, если для тестов задан путь внутри репозитория (`R12`).
+  - **Предзаписное восстановление хвоста и целостность файла под `ledger.lock` (`R14`/`R15` / `codex #17283` M3, `#17316` M2, `@gamify-verifier #206`, `DJ-16`, `DJ-27`):** Использует родительский обход `O_NOFOLLOW | O_DIRECTORY` (проверяя `st_uid == geteuid()` и `(st_mode & 0o022) == 0`) для получения `dirFD` и открывает `ledger.lock`, `local-ledger.jsonl` И `local-quarantine.jsonl` строго через **`openat(dirFD, ..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`** (`0o600`, плюс `O_CREAT` при отсутствии), проверяя по `fstat` (`S_ISREG(st_mode)`, `st_uid == geteuid()`, `(st_mode & 0o077) == 0` И **`st_nlink == 1`** — fail-closed при подмене симлинком/жесткой ссылкой/FIFO/правами на ВСЕХ трех файлах!), сериализуясь через `flock(LOCK_EX | LOCK_NB)` с ограниченными повторами на `ledger.lock`. До **КАЖДОЙ** дозаписи под `ledger.lock`: (1) открыть/проверить `local-ledger.jsonl` через `openat(dirFD, ...)` + `fstat`; (2) если `st_size > 0` и последний байт НЕ `\n` (`0x0A`, оборванный хвост после падения без промежуточного читателя!), открыть/проверить `local-quarantine.jsonl` через `openat(dirFD, ...)` + `fstat`, надежно скопировать неполный хвостовой диапазон + `fsync(quarantineFD)` И **`fsync(dirFD)` при первом создании `local-quarantine.jsonl`** ДО изменения исходного журнала (при **ЛЮБОМ** сбое открытия, `fstat`, копирования, `fsync(quarantineFD)` или `fsync(dirFD)` **немедленно прерваться, оставив `local-ledger.jsonl` на 100% нетронутым / необрезанным!**), затем выполнить **`ftruncate(fd, truncate_offset)` + `fsync(fd)`**, где `truncate_offset` — явно **смещение байта сразу после последнего `\n` (`0x0A`) (`last_lf_index + 1`, сохраняя завершающий разделитель `\n` последней полной записи), либо `0`, если в файле нет `\n`**, ДО записи новой строки; (3) выполнить локальную дедупликацию `local_dedup_key` и проверки скользящих лимитов `100/24ч` / `300/7д` / `60/эпоха` под тем же `ledger.lock` (безопасно отводя поврежденную внутреннюю строку без потери валидных записей); (4) записать одну каноническую UTF-8 JSON-строку с `\n` (`<= 64 KiB`) в цикле с обработкой `EINTR` и неполных записей, затем `fsync(fd)` (плюс `fsync(dirFD)` при первом создании) — с откатом через `ftruncate(fd, pre_append_offset)` + `fsync(fd)` и **БЕЗ обновления `local-snapshot.json`** при любой ошибке записи/`fsync`; (5) опубликовать `local-snapshot.json` через временный SHA-256 файл (`0o600`) + `fsync` + `renameat` + `fsync(dirFD)` до снятия `ledger.lock`. Чтения также проверяют `fstat(S_IFREG)` + post-read `(st_dev, st_ino, st_size, st_mtime)`.
+- **Опциональный outbox облачного обмена рекордами (`~/.basalt/gamification/outbox.json`):**
+  - Строго opt-in и активируется **ТОЛЬКО** после опционального подключения GitHub OAuth (`#1883`) И включения облачного обмена (`--enable-xp` / `basalt gamification share enable`). Локальные запуски НИКОГДА не блокируются дольше таймаута телеметрии `1.5s` при недоступности Neon/API — серверно-аттестуемые полезные нагрузки обмена ставятся в локальную очередь (`pending -> inflight(attempt) -> acked | quarantined`) с привязкой к `(principalID, sessionEpoch)` по тому же атомарному `0o600` протоколу staging и блокировки.
   - Завершение и фиксация курсора выполняются внутри `withTaskCancellationShield` (`DJ-6`); ресурсы освобождаются через `consuming close()`, никогда в `deinit`.
-- **Смена аккаунта/сессии и инварианты приватности (`DJ-26`, `DJ-28`, `DJ-29`):**
-  - После каждого `await` повторно проверяются `(principalID, sessionEpoch)`; смена аккаунта или выход отменяет активные синхронизации, очищает кэшированные профили и Зал Славы, сбрасывает формы подачи в `BasaltMac` и Web `/admin` и отбрасывает запоздалые ответы.
+- **Смена аккаунта/сессии, отключение и инварианты приватности (`DJ-26`, `DJ-28`, `DJ-29`, `R13`):**
+  - После каждого `await` повторно проверяются `(principalID, sessionEpoch)`; смена аккаунта GitHub или отключение отменяет активные облачные синхронизации, очищает **И** кэшированные облачные Персональные оверлеи (по `principalID`, исключая «протекание» оверлея `cloud_verified` Аккаунта A в Персональный Зал Славы Аккаунта B!), **И** кэшированные облачные Мировые представления + `outbox.json`, сбрасывает формы облачной подачи в `BasaltMac` и Web `/admin`, отбрасывает запоздалые облачные ответы и **на 100% сохраняет `~/.basalt/gamification/local-ledger.jsonl` и `local-snapshot.json` нетронутыми на диске**.
   - Соблюдается `X-Cache-Store: off` / `--offline` на всех локальных уровнях кэша (`DJ-19`, `DJ-28`).
   - `GamificationRedactionCore` завершается fail-closed (`DJ-26`) при ошибках настройки regex/валидации, отклоняя полезные нагрузки с PEM-ключами, токенами (`gh*`, `hf_*`, `sk-*`), DSN, абсолютными путями или сырыми email.
   - **Удаление по GDPR vs append-only журнал (`R6`, `R12`):** Удаление аккаунта выставляет `users.deleted_at = now()`, заменяет `users.handle` на детерминированный `"deleted_<sha256_prefix>"`, очищает `user_external_identities.external_username` до `"[erased]"` с `revoked_at = now()`, вызывает `set_hall_of_fame_opt_in(false)` (удаляя `hof_eligible_profiles`, каскадно удаляя `hof_user_perks`/`hof_user_skills`/`hof_global_rankings`, атомарно дозаполняя Топ-1000 и инкрементируя `snapshot_version`), записывает надгробие в `audit_events` (`outcome = 'erased'`) и сохраняет анонимные строки `xp_ledger_events` без нарушения неизменяемости класса A.
@@ -2141,60 +2303,68 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 ## 10. Замороженные поверхности OpenAPI 3.1 REST, CLI, MCP, SwiftUI `BasaltMac` и Web `/admin` (`R7`, `R12`, `DJ-4`, `DJ-19`, `DJ-23`, `swiftui-pro`)
 
 ### 10.1 Замороженная таблица маршрутов OpenAPI 3.1 REST — Ядро (Issue 1) и Зал Славы (Issue 2)
-Все маршруты регистрируются в `/api/v1/openapi.json`, проверяют `Origin` на привилегированных/локальных маршрутах админки (`DJ-19`), отклоняют вложенные дубликаты ключей JSON (`OrderedJSON` `DJ-15`), возвращают явный HTTP `500` при ошибке кодировщика (никогда `(try? encoder.encode) ?? Data()`) и настраивают `.nonConformingFloatEncodingStrategy = .convertToString` (`DJ-16`). Точные лимиты маршрутов регистрируются ДО префиксных (`DJ-14`) и синхронизируются в `JSONNestingLimitMiddleware.bodyLimit(for:)`. Отозванный `jti` / `auth_epoch` завершается fail-closed с `401` на **ОБОИХ типах запросов: `GET` и `POST`/`PUT`** (`R4`), а все аутентифицированные и чувствительные к opt-out ответы выставляют `Cache-Control: no-store`.
+Все маршруты регистрируются в `/api/v1/openapi.json`, проверяют `Origin` через `RequestGuardMiddleware.parseOrigin` (отклоняя несовпадающие источники И `Origin: null`, `DJ-19`) на привилегированных/локальных маршрутах админки, отклоняют вложенные дубликаты ключей JSON (`OrderedJSON` `DJ-15`), возвращают явный HTTP `500` при ошибке кодировщика (никогда `(try? encoder.encode) ?? Data()`) и настраивают `.nonConformingFloatEncodingStrategy = .convertToString` (`DJ-16`). Точные лимиты маршрутов регистрируются ДО префиксных (`DJ-14`) и синхронизируются в `JSONNestingLimitMiddleware.bodyLimit(for:)`. Отозванный `jti` / `auth_epoch` завершается fail-closed с `401` на **ОБОИХ типах запросов: `GET` и `POST`/`PUT`** (`R4`), а все аутентифицированные, локально-персональные и чувствительные к opt-out ответы выставляют `Cache-Control: no-store`. **Строгий fail-closed контроль локальности loopback для маршрутов `/local/*` (`R14` / `codex #17283` M4):** Все три маршрута `/local/*` требуют **ТРИ совокупных fail-closed проверки**: (1) `BASALT_GAMIFICATION_CLOUD_SERVER == false && BASALT_GAMIFICATION_NEON_POOLED_DSN == nil` И loopback-слушатель (`404` при заданном `NEON_POOLED_DSN` ИЛИ `CLOUD_SERVER=true`, `DJ-14`/`DJ-26`); (2) **реальный адрес TCP-пира сокета `remoteAddress` ∈ `{127.0.0.1, ::1}`** (НИКОГДА не доверяя заголовкам `X-Forwarded-For` / `Forwarded` — ЛЮБОЙ не-loopback пир получает **`404 Not Found` ДАЖЕ при валидном удаленном админском API-ключе!**); и (3) для валидных loopback-пиров «без GitHub OAuth» означает отсутствие токена `#1883`, при этом локальный Bearer-ключ `APIKeyAuthenticator` ВСЕ РАВНО обязателен при `--api-key` / `strictNonHealthAuth` (`DJ-21`), `POST /api/v1/gamification/local/disconnect` зарегистрирован в **`APIKeyAuthenticator.adminExactPaths`**, а несовпадающие источники и `Origin: null` отклоняются (`DJ-19`).
 
 | Задача | Метод и маршрут | Требование аутентификации | Лимит тела | Rate Limit | Ответ и ключевые контракты |
 |---|---|---|---:|---|---|
-| **I1** | `POST /api/v1/runtime/challenge` | `CloudPrincipal` (`.githubUser` JWT) | `8 KiB` | `20 / мин / user` | `201 Created`: `{nonce, prompt_seed, prompt_seed_hash, expires_at}` (TTL `300s`) |
-| **I1** | `POST /api/v1/runtime/receipt` | `CloudPrincipal` (`.githubUser` JWT) | `32 KiB` | `30 / мин / user` | `200`/`201` (идемпотентно до капа/challenge), `409` конфликт, `429` лимит окна (`100/24ч`, `300/7д`) |
-| **I1** | `POST /api/v1/proofs/url` | `CloudPrincipal` (`Tier >= 2` или поглощение `T7+`) | `64 KiB` | `10 / ч / user` | `202 Accepted`: `{proof_id, status: "pending", job_id}`; `409` активный дубликат |
+| **I1** | `GET /api/v1/gamification/local/profile` | **Без GitHub OAuth** (строгий loopback-пир `127.0.0.1`/`::1` + `CLOUD_SERVER=false && NEON_POOLED_DSN==nil` [не-loopback → `404` даже с админ-ключом!]; локальный `APIKeyAuthenticator` при `--api-key` + `Origin` с отклонением `Origin: null`) | — | `120 / мин / local` | `200 OK`, `Cache-Control: no-store`: локальный HUD из `local-snapshot.json` (с объединенным облачным слоем при подключении), `sharing_state: "local_only"\|"connected_unconfirmed"\|"connected_private"\|"connected_public"`, `A.L.G.O.R.I.T.H.M.S.`, тиры, беджи, `next_best_actions` |
+| **I1** | `POST /api/v1/gamification/local/disconnect` | **Без GitHub OAuth** (строгий loopback-пир `127.0.0.1`/`::1` [не-loopback → `404` даже с админ-ключом!]; **`APIKeyAuthenticator.adminExactPaths`** при `--api-key` + `Origin` с отклонением `Origin: null`) | `4 KiB` | `20 / мин / local` | `200 OK`, `Cache-Control: no-store`: validate-before-mutate `{withdraw_public?: bool}` (по умолчанию `true`); сначала отменяет/гейтит по эпохе активные `PUT(true)`, безусловно пытается вызвать облачный `set_hall_of_fame_opt_in(false)` ДО отзыва в `#1883` если не задан `withdraw_public=false`, выдает `warning_code: "cloud_withdrawal_unconfirmed"` при ЛЮБОМ не-`200` (офлайн/`5xx`/таймаут/`401`/`403`/`429`/`404`), очищает Keychain/outbox/облачные оверлеи, **на 100% сохраняет локальный журнал** |
+| **I1** | `POST /api/v1/runtime/challenge` | Опциональный облачный `CloudPrincipal` (`.githubUser` JWT, только для обмена) | `8 KiB` | `20 / мин / user` | `201 Created`: `{nonce, prompt_seed, prompt_seed_hash, expires_at}` (TTL `300s`) |
+| **I1** | `POST /api/v1/runtime/receipt` | Опциональный облачный `CloudPrincipal` (`.githubUser` JWT, только для обмена) | `32 KiB` | `30 / мин / user` | `200`/`201` (идемпотентно до капа/challenge), `409` конфликт, `429` лимит окна (`100/24ч`, `300/7д`); **отклоняет загрузку сырого локального журнала** |
+| **I1** | `POST /api/v1/proofs/url` | Опциональный облачный `CloudPrincipal` (подтвержденный сервером Neon `Tier >= 2` или поглощение `T7+` — никогда локальный тир) | `64 KiB` | `10 / ч / user` | `202 Accepted`: `{proof_id, status: "pending", job_id}`; `409` активный дубликат |
 | **I1** | `GET /api/v1/proofs/{proof_id}` | `CloudPrincipal` (владелец/maintainer; безопасная проекция через `v_public_verified_proofs`) | — | `60 / мин / user` | `200 OK`: только безопасные поля публично (`track_id`, `canonical_url`, `pareto_percentile`, `status`); полные детали владельцу |
-| **I1** | `POST /api/v1/publications` | `CloudPrincipal` (`.githubUser`, `Tier >= 2` или `T7+`) | `64 KiB` | `10 / д / user` | `202 Accepted`: `{pub_id, work_group_id, status: "pending", job_id}` |
+| **I1** | `POST /api/v1/publications` | Опциональный облачный `CloudPrincipal` (`.githubUser`, подтвержденный сервером Neon `Tier >= 2` или `T7+` — никогда локальный тир) | `64 KiB` | `10 / д / user` | `202 Accepted`: `{pub_id, work_group_id, status: "pending", job_id}` |
 | **I1** | `GET /api/v1/publications/{pub_id}` | `CloudPrincipal` (владелец/maintainer; безопасная проекция через `v_public_verified_publications`) | — | `60 / мин / user` | `200 OK`: безопасные библиографические поля публично; статусы этапов SPVP владельцу |
-| **I1** | `POST /api/v1/webhooks/github` | GitHub `X-Hub-Signature-256` (const-time HMAC) + `X-GitHub-Delivery` | `256 KiB` | `120 / мин / ip` | `202`/`200` дубликат noop; PR merge, `review:substantive`, `paper-spec`, `LAB-12`, откаты `git revert` |
+| **I1** | `POST /api/v1/webhooks/github` | Репозиторный GitHub `X-Hub-Signature-256` (const-time HMAC) + `X-GitHub-Delivery` | `256 KiB` | `120 / мин / ip` | `202`/`200` дубликат noop; PR merge, `review:substantive`, `paper-spec`, `LAB-12`, откаты `git revert` |
+| **I2** | `POST /api/v1/webhooks/auth-revoked` | Долговечный outbox `#1883`: сервисный JWT `JWKSKeyManager` (`aud == "basalt-gamification-revocation-hook"`, `TTL <= 60s`, свежий `jti` на повтор, подписанные `(delivery_id, event, principal_id, body_sha256)`) | `8 KiB` | `120 / мин / service` | `200 OK` (идемпотентный `duplicate_ok` при повторе `webhook_deliveries` с тем же хешем, `409` при конфликте хеша, `noop` при отсутствии строки): берет HoF xact-блокировку ПЕРВОЙ, находит `users.id` по `principal_id = 'gh:' \|\| sender.id`, запускает `withdraw_hall_of_fame_user(user_id)` от `basalt_gamify_worker` |
 | **I1** | `GET /api/v1/profiles/{handle}` | Публично через `v_public_profiles` (только opt-in; `404` + `no-store` если приватен) или `CloudPrincipal` (полный HUD владельца) | — | `120 / мин / ip` | `200 OK`, `Cache-Control: no-store` для self/отозванных; `total_verified_xp`, `current_mvp_tier`, `current_subnode`, `cadence_charge`, `ui_disclosure_stage`, `attributes_json`, `branch_tiers_json`, `unlocked_badges`, `next_best_actions` |
 | **I1** | `GET /api/v1/badges/{handle}.svg` | Публичное чтение (только opt-in через `v_public_profiles`; `404` + `no-store` если приватен) или владелец | — | `120 / мин / ip` | `200 OK`, `Content-Type: image/svg+xml; charset=utf-8`, `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, строгое XML-экранирование |
-| **I1** | `GET /api/v1/epochs/current/leaderboard` | Публичное чтение (совместимый алиас на Issue 2 `epoch/xp/top100`) | — | `60 / мин / ip` | `200 OK`: привязанный к версии keyset-курсор (`limit <= 100`, ноль `OFFSET`) |
-| **I2** | `GET /api/v1/hall-of-fame/me` | `CloudPrincipal` (`.githubUser` JWT, только владелец) | — | `60 / мин / user` | `200 OK`, `Cache-Control: no-store`: Персональный Зал Славы (скилы, XP, беджи, перки, точный согласованный по тай-брейкам мировой ранг и перцентиль даже в приватном режиме, опционально `?perks=...&perk_mode=all\|any`) |
-| **I2** | `PUT /api/v1/hall-of-fame/preferences` | `CloudPrincipal` (`.githubUser` JWT, только владелец) | `4 KiB` | `20 / мин / user` | `200 OK`, `Cache-Control: no-store`: атомарный validate-before-mutate `{public_opt_in: bool}` через `set_hall_of_fame_opt_in`; синхронное удаление + дозаполнение Топ-1000 + инкремент `snapshot_version` при `false` |
-| **I2** | `GET /api/v1/hall-of-fame/perks` | Публичное чтение (кэш ETag) | — | `120 / мин / ip` | `200 OK`: канонический `perks_catalog` (`perk_id`, `attribute_code`, `branch_id`, `min_tier`, `rarity`, EN/RU ключи) |
-| **I2** | `GET /api/v1/hall-of-fame/global/{category}/{bracket}` | Публичное чтение (`category ∈ {xp,skills,badges}`, `bracket ∈ {top10,top100,top1000}`) | — | `60 / мин / ip` | `200 OK`: `?horizon=epoch\|lifetime&epoch_id=...&attribute=A..S&perks=p1,p2&perk_mode=all\|any&cursor=...&limit<=100`; соблюдает матрицу §6.4 (`400` на невалидный горизонт/атрибут/перк/`>5` перков), `409` на устаревший курсор, `503` на превышение бюджета скана; ноль `OFFSET` |
+| **I1** | `GET /api/v1/epochs/current/leaderboard` | Публичное чтение (без авторизации; совместимый алиас на Issue 2 `epoch/xp/top100`) | — | `60 / мин / ip` | `200 OK`: привязанный к версии keyset-курсор (`limit <= 100`, ноль `OFFSET`) |
+| **I2** | `GET /api/v1/hall-of-fame/local/me` | **Без GitHub OAuth** (строгий loopback-пир `127.0.0.1`/`::1` + `CLOUD_SERVER=false && NEON_POOLED_DSN==nil` [не-loopback → `404` даже с админ-ключом!]; локальный `APIKeyAuthenticator` при `--api-key` + `Origin` с отклонением `Origin: null`) | — | `120 / мин / local` | `200 OK`, `Cache-Control: no-store`: локальный Персональный Зал Славы без авторизации (`?perks=...&perk_mode=all\|any`), `sharing_state`, `merge_status` (`merged`\|`separate_unmerged`), `record_origin` по записям (`local_unattested`\|`cloud_verified`), ключево-дедуплицированные `personal_totals` + `cloud_verified_totals` + мировой ранг/перцентиль при подключении |
+| **I2** | `GET /api/v1/hall-of-fame/me` | Опциональный облачный `CloudPrincipal` (`.githubUser` JWT, только владелец) | — | `60 / мин / user` | `200 OK`, `Cache-Control: no-store`: Облачный Персональный Зал Славы — ВСЕГДА возвращает авторитетные `{public_opt_in, consent_version}` (даже в приватном режиме; **`{public_opt_in: false, consent_version: 0}`** до первой строки настроек!), верифицированные скилы/XP/беджи/перки, точный мировой ранг и перцентиль (`epoch_xp > 0` для активной эпохи), `ledger_watermark_seq` и инлайн только серверно-верифицированные (`ci_verified`/`url_verified`/`scholarly_verified`) `verified_milestones` (`<= 200` записей + флаг `has_more`; опционально `?perks=...&perk_mode=all\|any`) |
+| **I2** | `GET /api/v1/hall-of-fame/me/milestones` | Опциональный облачный `CloudPrincipal` (`.githubUser` JWT, только владелец) | — | `60 / мин / user` | `200 OK`, `Cache-Control: no-store`: ограниченная постраничная лента ключевых `verified_milestones` (`?cursor=...&limit<=200`, привязка к watermark `409` при сдвиге) с `{local_dedup_key, net_xp, trust_level, record_origin, is_revoked, ledger_seq, epoch_id}` для `mergePersonalView` (ноль сырых локальных строк!) |
+| **I2** | `PUT /api/v1/hall-of-fame/preferences` | Опциональный облачный `CloudPrincipal` (`.githubUser` JWT, только владелец) | `4 KiB` | `20 / мин / user` | `200 OK`, `Cache-Control: no-store`: атомарный validate-before-mutate `{public_opt_in: bool, expected_consent_version?: uint64}` (`expected_consent_version` обязателен при `true` → `409 consent_version_conflict` на устаревшем включении!) через `set_hall_of_fame_opt_in`; безусловное синхронное удаление + дозаполнение Топ-1000 + инкремент `snapshot_version` и `consent_version` при `false` |
+| **I2** | `GET /api/v1/hall-of-fame/perks` | Публичное чтение (без GitHub OAuth, кэш ETag) | — | `120 / мин / ip` | `200 OK`: канонический `perks_catalog` (`perk_id`, `attribute_code`, `branch_id`, `min_tier`, `rarity`, EN/RU ключи) |
+| **I2** | `GET /api/v1/hall-of-fame/global/{category}/{bracket}` | Публичное чтение (без GitHub OAuth; `category ∈ {xp,skills,badges}`, `bracket ∈ {top10,top100,top1000}`) | — | `60 / мин / ip` | `200 OK`: `?horizon=epoch\|lifetime&epoch_id=...&attribute=A..S&perks=p1,p2&perk_mode=all\|any&cursor=...&limit<=100`; соблюдает матрицу §6.4 (`400` на невалидный горизонт/атрибут/перк/`>5` перков), `409` на устаревший курсор, `503` на превышение бюджета скана; ноль `OFFSET` |
 
 ### 10.2 CLI и централизованные переменные окружения (`BasaltCLI` + `BasaltCore/Config/BasaltEnvironment.swift`)
 Единый источник `GamificationConfig` через `BasaltEnvironmentKey` (ноль разрозненных чтений `ProcessInfo.processInfo.environment` по `DJ-21`):
-- Ключи окружения: `BASALT_GAMIFICATION_ENABLED`, `BASALT_GAMIFICATION_API_URL`, `BASALT_GAMIFICATION_NEON_POOLED_DSN` (только сервер/воркер, никогда CLI разработчика), `BASALT_GAMIFICATION_NEON_DIRECT_DSN` (только мигратор/ops), `BASALT_GAMIFICATION_CONFIG_PATH`, `BASALT_GAMIFICATION_THRESHOLDS_PATH`, `BASALT_GAMIFICATION_RULES_PATH`, `BASALT_GAMIFICATION_PERKS_PATH`, `BASALT_GAMIFICATION_WEBHOOK_SECRET`, `BASALT_GAMIFICATION_EMAIL_PEPPER`.
-- Базовые команды CLI — **Issue 1** (новые верхнеуровневые подкоманды `DoctorCommand`, `StatusCommand` и `GamificationCommand`, регистрируемые в `BasaltCLI`; ноль Optional `@Option` со значениями по умолчанию `var x: T? = ...` по `DJ-4`):
-  - `basalt doctor [--enable-xp] [--offline] [--json]` — проверка железа и бэкенда (`cli_install_activated` +15 XP при opt-in).
-  - `basalt status [--expert-hud] [--json]` — отображает прогрессивный 3-стадийный HUD, текущий подузел (`T4-beta`), Еженедельный пульс (`0..3`) и топ-3 `next_best_actions` Зейгарник.
-  - `basalt gamification enable | disable` — явный переключатель opt-in / opt-out в `~/.basalt/config.json`.
-  - `basalt gamification submit-proof --track <conversion|quantization|fine_tuning|pretraining> --url <https://...> [--telemetry-url <https://...>] [--json]`
-  - `basalt gamification submit-paper --identifier <doi|arxiv|openreview> --grade <open_tech_report|verified_preprint|peer_reviewed_workshop|peer_reviewed_main> --artifact-url <https://...> [--proof-method <orcid_match|openreview_match|institutional_email|repo_citation_cff>] [--json]`
-  - `basalt gamification guide --track <track_id> --guided` — локальный скаффолдинг рецептов для новичков (Цикл 06).
-  - `basalt gamification sync [--dry-run] [--json]` — чистая выгрузка локального outbox.
-  - `basalt gamification rebuild-snapshots --confirm [--user-id <uuid>]` (инструмент проверки/пересборки снимков на прямом подключении БД для ops/мейнтейнеров).
+- Ключи окружения: `BASALT_GAMIFICATION_LOCAL_ENABLED` (по умолчанию `true`, без сети), `BASALT_GAMIFICATION_CLOUD_SHARING_ENABLED` (по умолчанию `false`, алиас `BASALT_GAMIFICATION_ENABLED`), `BASALT_GAMIFICATION_CLOUD_SERVER` (по умолчанию `false`; флаг серверного развертывания, отключающий маршруты `/local/*`), `BASALT_GAMIFICATION_API_URL`, `BASALT_GAMIFICATION_NEON_POOLED_DSN` (только сервер/воркер, никогда CLI разработчика), `BASALT_GAMIFICATION_NEON_DIRECT_DSN` (только мигратор/ops), `BASALT_GAMIFICATION_CONFIG_PATH`, `BASALT_GAMIFICATION_THRESHOLDS_PATH`, `BASALT_GAMIFICATION_RULES_PATH`, `BASALT_GAMIFICATION_PERKS_PATH`, `BASALT_GAMIFICATION_WEBHOOK_SECRET`, `BASALT_GAMIFICATION_EMAIL_PEPPER`.
+- Базовые команды CLI — **Issue 1** (новые верхнеуровневые подкоманды `DoctorCommand`, `StatusCommand` и `GamificationCommand`, регистрируемые в `BasaltCLI`; ноль Optional `@Option` со значениями по умолчанию `var x: T? = ...` по `DJ-4`; **все локальные команды работают с НУЛЕМ GitHub OAuth!**):
+  - `basalt doctor [--enable-xp] [--offline] [--no-gamification] [--json]` — локальная проверка железа и бэкенда (`cli_install_activated` `+15 XP` фиксируется локально без авторизации; также синхронизируется в облако только при подключенном опциональном GitHub OAuth и включенном `--enable-xp` / облачном обмене).
+  - `basalt status [--expert-hud] [--json]` — локальный прогрессивный 3-стадийный HUD без авторизации, текущий подузел (`T4-beta`), Еженедельный пульс (`0..3`), `sharing_state` и топ-3 `next_best_actions` Зейгарник.
+  - `basalt gamification local on | off` — переключает локальный бессетевой учет в `~/.basalt/config.json` без затрагивания облачных настроек.
+  - `basalt gamification share enable | disable` (алиас `enable | disable`) — включает/отключает опциональный облачный обмен рекордами и синхронизацию (подсказывает опциональный `basalt auth login --github`, если аккаунт не привязан).
+  - `basalt gamification submit-proof --track <conversion|quantization|fine_tuning|pretraining> --url <https://...> [--telemetry-url <https://...>] [--json]` *(требует опциональной привязки GitHub OAuth для публикации/аттестации)*
+  - `basalt gamification submit-paper --identifier <doi|arxiv|openreview> --grade <open_tech_report|verified_preprint|peer_reviewed_workshop|peer_reviewed_main> --artifact-url <https://...> [--proof-method <orcid_match|openreview_match|institutional_email|repo_citation_cff>] [--json]` *(требует опциональной привязки GitHub OAuth для публикации/аттестации)*
+  - `basalt gamification guide --track <track_id> --guided` — локальный скаффолдинг рецептов для новичков (Цикл 06, без авторизации).
+  - `basalt gamification sync [--dry-run] [--json]` — чистая выгрузка опционального облачного outbox при подключенном GitHub OAuth.
+  - `basalt gamification rebuild-snapshots --confirm [--local | --user-id <uuid>]` (локальная пересборка снимка из `local-ledger.jsonl` или инструмент проверки/пересборки на прямом подключении БД для ops/мейнтейнеров).
 - Команды CLI Зала Славы — **Issue 2** (новая верхнеуровневая подкоманда `HallOfFameCommand` `basalt hof`):
-  - `basalt hof me [--perks <p1,p2>] [--perk-mode <all|any>] [--json]` — Персональный Зал Славы (скилы, XP, беджи, перки, точный согласованный по тай-брейкам ранг и перцентиль).
-  - `basalt hof global --category <xp|skills|badges> --bracket <top10|top100|top1000> [--horizon <epoch|lifetime>] [--epoch <YYYY-Qq>] [--attribute <A..S>] [--perks <p1,p2>] [--perk-mode <all|any>] [--limit <N>] [--json]`
-  - `basalt hof perks [--json]` — список канонических идентификаторов перков и условий.
-  - `basalt hof privacy --public | --private [--json]` — явное включение в Мировой Зал Славы / мгновенный отзыв.
+  - `basalt hof me [--perks <p1,p2>] [--perk-mode <all|any>] [--json]` — **локальный Персональный Зал Славы без авторизации** (скилы, XP, беджи, перки, личные рекорды с пометками `Локальный` vs `Подтвержден в облаке / Опубликован`; добавляет точный согласованный по тай-брейкам мировой ранг и перцентиль при подключенном GitHub OAuth).
+  - `basalt hof global --category <xp|skills|badges> --bracket <top10|top100|top1000> [--horizon <epoch|lifetime>] [--epoch <YYYY-Qq>] [--attribute <A..S>] [--perks <p1,p2>] [--perk-mode <all|any>] [--limit <N>] [--json]` — чтение Мирового Зала Славы (**без требования GitHub OAuth** в онлайн-режиме).
+  - `basalt hof perks [--json]` — список канонических идентификаторов перков и условий (**без требования GitHub OAuth**).
+  - `basalt hof share [--canary <model>] [--public] [--json]` — опциональный сценарий публикации рекорда: проверяет/подсказывает опциональный `basalt auth login --github` (`#1883`), запускает серверную аттестацию (канарейка / URL proof / публикация) и опционально выставляет `public_opt_in = TRUE`.
+  - `basalt hof privacy --public | --private [--json]` — явное включение в Мировой Зал Славы / мгновенный отзыв *(требует опциональной привязки GitHub OAuth)*.
+  - `basalt hof disconnect [--keep-public] [--json]` (согласовано с `basalt auth logout --withdraw-public`) — по умолчанию безопасно снимает публикацию в Мировом Зале Славы до отзыва сессии `#1883`, предупреждает в офлайн-режиме, переходит в `local_only` и **на 100% сохраняет локальные рекорды на диске**.
 
 ### 10.3 Read-Only MCP-инструменты (`BasaltServer/MCP/GamificationMCPTools.swift`)
-- **Issue 1:** `gamification_profile` (только чтение HUD вызывающего), `gamification_next_actions` (только чтение топ-3 рекомендаций Зейгарник).
-- **Issue 2:** `gamification_hall_of_fame` (только чтение Персонального или Мирового `top10|top100|top1000` по `xp|skills|badges` с валидированным фильтром `perks`). Мутации на запись остаются строго в CLI/REST за аутентифицированным `CloudPrincipal`.
+- **Issue 1:** `gamification_profile` (только чтение HUD вызывающего из `LocalGamificationStorePort`, без GitHub OAuth), `gamification_next_actions` (только чтение топ-3 рекомендаций Зейгарник, без GitHub OAuth).
+- **Issue 2:** `gamification_hall_of_fame` (только чтение Локального Персонального Зала Славы без GitHub OAuth либо Мирового `top10|top100|top1000` по `xp|skills|badges` с валидированным фильтром `perks`). Облачные мутации публикации/записи остаются строго в CLI/REST за опциональным аутентифицированным `CloudPrincipal`.
 
-### 10.4 Нативный macOS SwiftUI (`BasaltMac`) и офлайн Web `/admin` (`swiftui-pro`, `GEMINI.md`)
-1. **Строгая отвязка REST-клиента:** `BasaltMac` (`Sources/BasaltApp/Gamification/`, `Sources/BasaltAppCore/Gamification/`) и Web `/admin` (`Sources/BasaltServer/WebAdmin/`) НИКОГДА не импортируют акторы `BasaltCloud` или `MLXInferenceEngine`; все чтения и подачи идут строго через версионированные маршруты OpenAPI 3.1 REST с Bearer JWT-аутентификацией (ноль неаутентифицированных циклов опроса `401`).
+### 10.4 Нативный macOS SwiftUI (`BasaltMac`) и офлайн Web `/admin` (`swiftui-pro`, `GEMINI.md`, `R13`)
+1. **Строгая отвязка REST-клиента и отсутствие стены входа:** `BasaltMac` (`Sources/BasaltApp/Gamification/`, `Sources/BasaltAppCore/Gamification/`) и Web `/admin` (`Sources/BasaltServer/WebAdmin/`) НИКОГДА не импортируют акторы `BasaltCloud` или `MLXInferenceEngine`; все чтения и подачи идут строго через версионированные маршруты OpenAPI 3.1 REST (передавая локальный Bearer-ключ `APIKeyAuthenticator`, если включен `basalt serve --api-key`, `swiftui-pro` §1). В режиме `local_only` (по умолчанию, без GitHub OAuth) оба клиента читают `/api/v1/gamification/local/profile` и `/api/v1/hall-of-fame/local/me` у локального демона с **нулем стен входа GitHub и нулем неаутентифицированных циклов опроса `401`**, отображая ненавязчивую опциональную кнопку **«Подключить GitHub, чтобы делиться рекордами»** (`"Connect GitHub to Share Records"`). Облачные маршруты обмена/настроек вызываются ТОЛЬКО когда `sharing_state != .localOnly`.
 2. **`@MainActor @Observable` состояние и опрос по видимости:** `GamificationProfileViewModel` (Issue 1) и `HallOfFameViewModel` (Issue 2) используют `@MainActor @Observable` (ноль `ObservableObject`/`@Published`), повторно проверяют `(principalID, sessionEpoch)` после каждого `await`, отключают кнопки отправки при локальных ошибках валидации до `POST`/`PUT` (validate-before-mutate `DJ-19`) и останавливают опрос при скрытом окне (`0%` простоя CPU).
 3. **Прогрессивный 3-стадийный базовый HUD (Issue 1):**
-   - *Стадия 1 (`T1–T2`):* 3-шаговая шкала предзаполненного прогресса (`30% → 60% → 100%`) + пилюля Еженедельного пульса (`0..3`) + топ-3 `next_best_actions`.
-   - *Стадия 2 (`T3–T6`):* 6 карточек активных MVP-треков с шаговым индикатором 36 подузлов `alpha/beta/gamma` + форма подачи URL Proof / публикаций + переключатель `--expert-hud`.
+   - *Стадия 1 (`T1–T2`):* 3-шаговая локальная шкала предзаполненного прогресса (`30% → 60% → 100%`, без авторизации) + пилюля Еженедельного пульса (`0..3`) + топ-3 `next_best_actions` + опциональная плашка «Подключить GitHub, чтобы делиться рекордами».
+   - *Стадия 2 (`T3–T6`):* 6 карточек активных MVP-треков с шаговым индикатором 36 подузлов `alpha/beta/gamma` + форма подачи URL Proof / публикаций (предлагает опциональное подключение GitHub только при отправке облачного доказательства) + переключатель `--expert-hud`.
    - *Стадия 3 (`T7–T12`):* Полная 10-осевая радар-диаграмма `A.L.G.O.R.I.T.H.M.S.` (с доступной табличной альтернативой для VoiceOver!), галерея дорогостоящих сигнальных бейджей с provenance (`Bronze/Silver/Gold/Obsidian/Relic`, показывающая проверяемый DOI / commit / префикс отпечатка + кнопку копирования SVG).
-4. **Интерфейс Персонального и Мирового Зала Славы с фильтрами по перкам (Issue 2):**
-   - **Вкладка «Персональный Зал Славы»:** Единая витрина скилов (`0..12` радар + прогресс веток), опыта XP (Lifetime + Epoch + Еженедельный пульс + пики RPE), беджей (с хешами provenance), перков, персональных плашек ранга/перцентиля (индикатор близости к `Топ 10` / `Топ 100` / `Топ 1000`) и явный переключатель **Участвовать в мировом рейтинге / Мгновенно скрыть** (`public_opt_in`, по умолчанию ВЫКЛ, явный баннер статуса).
-   - **Вкладка «Мировой Зал Славы»:** Сегментированный переключатель **Категории** (`Скилы | Опыт (XP) | Беджи`), переключатель **Брекета** (`Топ 10 | Топ 100 | Топ 1000`), переключатель **Горизонта** (`Текущая эпоха | За всё время`, корректно отключенный для lifetime-категорий `Скилы`/`Беджи`), опциональный фильтр отдельного скила (`A..S` для `Скилы`) и мультивыбор **Чипов фильтров по перкам** (переключатель `И (all)` / `ИЛИ (any)`, макс. `5` чипов, кнопка сброса, счетчик валидных фильтров) с привязанной к версии keyset-кнопкой «Загрузить еще» (с чистым перезапуском при `409 stale_leaderboard_cursor`).
+4. **Интерфейс Персонального и Мирового Зала Славы с фильтрами по перкам и опциональным обменом (Issue 2):**
+   - **Вкладка «Персональный Зал Славы» (100% работает офлайн с нулевым GitHub OAuth):** Единая витрина скилов (`0..12` радар + прогресс веток), опыта XP (Lifetime + Epoch + Еженедельный пульс + пики RPE), беджей (с хешами provenance), перков (с локальной фильтрацией!), явные плашки происхождения **`Локальный` vs `Подтвержден в облаке / Опубликован`** на рекордах, опциональная кнопка **«Подключить GitHub, чтобы делиться рекордами»** в `local_only`, а при подключении — персональные плашки ранга/перцентиля (индикатор близости к `Топ 10` / `Топ 100` / `Топ 1000`), явный переключатель **Участвовать в мировом рейтинге / Мгновенно скрыть** (`public_opt_in`, по умолчанию ВЫКЛ) и действие **«Отключить GitHub»** с явным подтверждением, что локальные рекорды остаются на 100% целы.
+   - **Вкладка «Мировой Зал Славы» (читается онлайн без GitHub OAuth):** Сегментированный переключатель **Категории** (`Скилы | Опыт (XP) | Беджи`), переключатель **Брекета** (`Топ 10 | Топ 100 | Топ 1000`), переключатель **Горизонта** (`Текущая эпоха | За всё время`, корректно отключенный для lifetime-категорий `Скилы`/`Беджи`), опциональный фильтр отдельного скила (`A..S` для `Скилы`) и мультивыбор **Чипов фильтров по перкам** (переключатель `И (all)` / `ИЛИ (any)`, макс. `5` чипов, кнопка сброса, счетчик валидных фильтров) с привязанной к версии keyset-кнопкой «Загрузить еще» (с чистым перезапуском при `409 stale_leaderboard_cursor`).
    - Типографика `monospacedDigit()` без дрожания для рангов, XP, множителей и перцентилей; семантические токены OKLCH через `OKLCHThemeGenerator` / `OKLCHThemeSeed` / `OKLCHThemePalette` (`Sources/BasaltAppCore/Pro/OKLCHThemeCore.swift`) с контрастностью **WCAG 4.5:1** для текста и **3:1** для контролов/радара (ноль зашитых hex-литералов); Enhanced Readability (подписи `>= 12pt`); zero-CDN офлайн-ассеты Web `/admin` встроены локально.
-5. **100% паритет локализации EN / RU (`DJ-4`, `DJ-7`):** Каждая пользовательская строка (тиры/треки/атрибуты/беджи/перки из Issue 1 + заголовки Персонального и Мирового Зала Славы, `Топ 10/100/1000`, чипы перков, текст согласия приватности из Issue 2) поставляется с идентичными ключами в `Localization/en.lproj/Localizable.strings` и `Localization/ru.lproj/Localizable.strings` (`Text(verbatim:)` для нелокализуемых числовых токенов).
-6. **Обязательный визуальный скриншот-гейт (`GEMINI.md`, `swiftui-pro`):** UI PR обеих задач (Issue 1 и Issue 2) ОБЯЗАНЫ снять и визуально проверить через `read_file` скриншоты **Light + Dark** в локалях **EN + RU** (выравнивание, контраст WCAG, укладка кириллицы на узких ширинах, перенос чипов перков и отсутствие перекрытий контролов).
+5. **100% паритет локализации EN / RU (`DJ-4`, `DJ-7`):** Каждая пользовательская строка (тиры/треки/атрибуты/беджи/перки из Issue 1 + заголовки Персонального и Мирового Зала Славы, `Топ 10/100/1000`, чипы перков, `"Connect GitHub to Share Records"` / «Подключить GitHub, чтобы делиться рекордами», `Локальный` / `Подтвержден в облаке`, «Отключить GitHub» и текст предупреждения при офлайн-отключении) поставляется с идентичными ключами в `Localization/en.lproj/Localizable.strings` и `Localization/ru.lproj/Localizable.strings` (`Text(verbatim:)` для нелокализуемых числовых токенов).
+6. **Обязательный визуальный скриншот-гейт (`GEMINI.md`, `swiftui-pro`):** UI PR обеих задач (Issue 1 и Issue 2) ОБЯЗАНЫ снять и визуально проверить через `read_file` скриншоты **Light + Dark** в локалях **EN + RU** для **ОБОИХ состояний**: `local_only` без авторизации (полный локальный HUD / Персональный Зал Славы + опциональная кнопка «Подключить GitHub, чтобы делиться рекордами») И `connected_public` (выравнивание, контраст WCAG, укладка кириллицы на узких ширинах, перенос чипов перков и отсутствие перекрытий контролов).
 
 ---
 
@@ -2203,9 +2373,9 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 1. **Смена эпох и согласованность Зала Славы (`R8`, `R12`):**
    - `epoch_id` для каждого нового события журнала определяется атомарно на сервере запросом `SELECT epoch_id FROM basalt_gamification.gamification_epochs WHERE is_active = TRUE AND clock_timestamp() >= starts_at AND clock_timestamp() < ends_at` (завершается fail-closed с `503 Service Unavailable`, если ни одно активное окно эпохи не покрывает `clock_timestamp()`).
    - Непересечение интервалов эпох гарантируется декларативно через `excl_gamification_epochs_no_overlap` (GiST-исключение `tstzrange [)`, невосприимчивое к гонкам `READ COMMITTED`).
-   - При смене квартала переход эпохи берет `pg_catalog.pg_advisory_xact_lock(74208101, 1)` ДО изменения `gamification_epochs` или `hof_*`; закрытые эпохи остаются замороженными в `hof_global_rankings` (неизменяемый архив `1..1000`, уплотняемый строго через локальный PL/pgSQL-массив `<= 1,000` записей + `unnest WITH ORDINALITY`, НОЛЬ `TEMP TABLE`!), а `hof_eligible_profiles` / `hof_user_perks` фильтруются строго по `current_epoch_id = $active_epoch_id` для активного `horizon = 'epoch'`. Все мутирующие точки входа Зала Славы (`set_hall_of_fame_opt_in`, `withdraw_hall_of_fame_user`, `refresh_hof_projection`, `refill_hof_rankings`) сериализуются на входе по `pg_advisory_xact_lock(74208101, 1)` ДО блокировки `users`/`hall_of_fame_preferences`/`hof_snapshot_meta` (внешние транзакции НИКОГДА не вызывают мутаторы Зала Славы после захвата `users`), а обертки транзакций БД применяют ограниченный повтор с джиттером (`<= 3` попытки) при `40P01`/`40001`.
-2. **Детерминированный повтор и сверка откатов XP (`R8`, `R12`):**
-   - Повторное воспроизведение `xp_ledger_events`, отсортированных по `ledger_seq ASC` для любого `user_id`, ОБЯЗАНО побитово воспроизводить `raw_ledger_xp_sum`, `total_verified_xp`, `raw_epoch_xp_sum`, `current_epoch_xp`, `skills_sum`, `max_skill_level`, `prestige_badges_score`, `attributes_json`, `domain_xp_json`, `current_mvp_tier`, `current_subnode`, `unlocked_badges`, `user_perks` (`perk_mask_lo`/`perk_mask_hi`), `next_best_actions`, `hof_eligible_profiles` и `hof_user_skills`.
+   - При смене квартала переход эпохи берет `pg_catalog.pg_advisory_xact_lock(74208101, 1)` ДО изменения `gamification_epochs` или `hof_*`; закрытые эпохи остаются замороженными в `hof_global_rankings` (неизменяемый архив `1..1000`, уплотняемый строго через локальный PL/pgSQL-массив `<= 1,000` записей + `unnest WITH ORDINALITY`, НОЛЬ `TEMP TABLE`!), а `hof_eligible_profiles` / `hof_user_perks` фильтруются строго по `current_epoch_id = $active_epoch_id AND epoch_xp > 0` для активного `horizon = 'epoch'` (при этом события `self_reported` НИКОГДА не сдвигают `current_epoch_id`!). Все мутирующие точки входа Зала Славы (`set_hall_of_fame_opt_in`, `withdraw_hall_of_fame_user`, `refresh_hof_projection`, `refill_hof_rankings`) сериализуются на входе по `pg_advisory_xact_lock(74208101, 1)` ДО блокировки `users`/`hall_of_fame_preferences`/`hof_snapshot_meta` (внешние транзакции НИКОГДА не вызывают мутаторы Зала Славы после захвата `users`), а обертки транзакций БД применяют ограниченный повтор с джиттером (`<= 3` попытки) ТОЛЬКО при `40P01`/`40001` — выделенный SQLSTATE **`P0409` (`consent_version_conflict`) НИКОГДА не повторяется** и напрямую отображается в HTTP `409 Conflict`.
+2. **Детерминированный повтор и сверка откатов XP (`R8`, `R12`, `R13`):**
+   - Повторное воспроизведение `xp_ledger_events`, отсортированных по `ledger_seq ASC` для любого `user_id`, ОБЯЗАНО побитово воспроизводить `raw_ledger_xp_sum`, `total_verified_xp`, `raw_epoch_xp_sum`, `current_epoch_xp`, `raw_self_reported_xp_sum`, `self_reported_preview_xp`, `skills_sum`, `max_skill_level`, `prestige_badges_score`, `attributes_json`, `domain_xp_json`, `current_mvp_tier`, `current_subnode`, `unlocked_badges`, `user_perks` (`perk_mask_lo`/`perk_mask_hi`), `next_best_actions`, `hof_eligible_profiles` и `hof_user_skills`, строго исключая `trust_level = 'self_reported'` из всех верифицированных ранжируемых XP, скилов, беджей, перков, Weekly Pulse, антиспам-тиров и итогов Мирового Зала Славы.
    - `NextBestActionsCore` и `HallOfFameCore` сортируют точным строгим слабым порядком (`DJ-15`): ноль компараторов с `epsilon > 0`, явный tie-breaker `user_id ASC` в каждом кортеже рейтинга.
 3. **Квоты, автоматические выключатели воркеров и потолки CU в Neon (`R9`):**
    - Пул воркеров верификации ограничивает параллельный egress (`<= 4` одновременных HTTP-запроса на хост из белого списка, `<= 16` глобально), использует ограниченный экспоненциальный backoff `min(3600, 15 * (1 << min(attempts, 10)))` (`DJ-19`) + джиттер, возвращает зависшие задачи `processing` с `locked_at < now() - INTERVAL '5 minutes'` и переводит задачи сверх `max_attempts` (`5`) в `dead_letter` с алерт-телеметрией.
@@ -2224,17 +2394,17 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 ### 12.1 Непересекающееся разбиение параллельных `jj`-воркспейсов по обеим отдельным задачам (Consolidation-First)
 По `DJ-23` каждый воркер использует собственный `jj workspace add` (ноль `git worktree`), уникальный `AGENT_NAME` для `bus run`, локально запускает только быстрые статические проверки (`check_no_new_comments.swift`, `check_size_limits.swift --impact`, `defect_journal.swift scan --vcs jj`) и передает результат координатору консолидации для ОДНОЙ Debug-сборки, ОДНОГО единого `swift test --parallel` и ОДНОЙ Release-сборки на прогретом кэше `.build`:
 
-- **Gamification Issue 1 (Ядро геймификации, журнал и синхронизация на Neon Postgres):**
-  1. **Воркер I1-A (`Sources/BasaltCore/Gamification/`):** Базовые value-типы, математика, компилятор DSL v4.0.0, отпечатки UUPP, редакция, каталог перков, `GamificationStorePort` + pure-CPU юнит-тесты.
+- **Gamification Issue 1 (`#1887` — Локальное ядро без авторизации, журнал и опциональная синхронизация на Neon Postgres):**
+  1. **Воркер I1-A (`Sources/BasaltCore/Gamification/`):** Базовые value-типы, математика, `LocalGamificationLedgerCore` (JSONL-кодек, `local_dedup_key`, `SharingState`), компилятор DSL v4.0.0, отпечатки UUPP, редакция, каталог перков, `LocalGamificationStorePort` и `GamificationStorePort` + pure-CPU юнит-тесты.
   2. **Воркер I1-B (`migrations/gamification/`):** Базовый PostgreSQL 17 DDL, триггеры классов A/B, доверенные процедуры `SECURITY DEFINER`, 5 не-владельческих SQL-ролей (без `neon_superuser`), fail-closed RLS, безопасные публичные представления, seed-файлы (`system_config.json`, `thresholds.json`, `badges.json`, `perks.json`) + эфемерные тесты Neon SQL/RLS/бэкапа.
-  3. **Воркер I1-C (`Sources/BasaltCloud/Gamification/` + `Package.swift` `postgres-nio` + `.gitignore` `.basalt/gamification/`):** `GamificationSyncActor`, `NeonGamificationClient`, `SSRFVerifierWorkerActor`, атомарный `0o600` outbox + TSan и SSRF-тесты.
-  4. **Воркер I1-D (`Sources/BasaltServer/` + `Sources/BasaltCLI/`):** Базовые маршруты OpenAPI 3.1 REST, XSS-защищенный генератор SVG-бейджей, GitHub HMAC webhook, базовые MCP-инструменты, новые команды CLI (`DoctorCommand`, `StatusCommand`, `GamificationCommand`), `BasaltEnvironmentKey` + тесты HTTP/CLI.
-  5. **Воркер I1-E (`Sources/BasaltAppCore/Gamification/` + `Sources/BasaltApp/Gamification/` + `WebAdmin/` + `Localization/{en,ru}.lproj/`):** REST-only `@MainActor @Observable` 3-стадийный HUD, 10-осевой OKLCH-радар (`OKLCHThemeGenerator`/`OKLCHThemePalette`), галерея provenance-бейджей, EN/RU L10n + скриншот-гейт Light/Dark.
-- **Gamification Issue 2 (Строго отдельная задача — Персональный и Мировой Зал Славы `Топ 10 / 100 / 1000` + фильтры по перкам):**
-  1. **Воркер I2-A (`Sources/BasaltCore/Gamification/HallOfFameCore.swift` + `migrations/gamification_hof/`):** Value-ядро брекетов/полного порядка/128-битной маски перков/HMAC-курсоров, `HallOfFameStorePort`, DDL/RLS/представления/процедуры для `hall_of_fame_preferences` / `hof_eligible_profiles` / `v_public_profiles` / `hof_user_skills` / `hof_user_perks` / `hof_snapshot_meta` / `hof_global_rankings` + тесты `EXPLAIN`, дозаполнения и гонок отзыва в Neon.
-  2. **Воркер I2-B (`Sources/BasaltCloud/Gamification/NeonHallOfFameClient.swift` + `Sources/BasaltServer/` + `Sources/BasaltCLI/HallOfFameCommand.swift`):** Ограниченные запросы `Топ 10/100/1000` и `?attribute=A..S` в Neon, маршруты REST (`/api/v1/hall-of-fame/*`), CLI (`basalt hof *`), read-only MCP `gamification_hall_of_fame` + тесты HTTP/TSan.
-  3. **Воркер I2-C (`Sources/BasaltAppCore/Gamification/HallOfFame*` + `Sources/BasaltApp/Gamification/HallOfFame*` + `WebAdmin/` + `Localization/{en,ru}.lproj/`):** REST-only `@MainActor @Observable` экраны Персонального Зала Славы и Мирового `Топ 10 / 100 / 1000` с чипами фильтров по перкам и переключателем opt-in приватности, EN/RU L10n + скриншот-гейт Light/Dark.
-- **Внешняя зависимость (Отдельная задача GitHub OAuth `Issue B`):** Предоставляет JWT `CloudPrincipal`, per-repo права, JWKS и отзыв `jti`/`auth_epoch` на чтение и запись; в тестах Issue 1 и Issue 2 детерминированно подменяется `StaticTestPrincipalVerifier`.
+  3. **Воркер I1-C (`Sources/BasaltCloud/Gamification/` + `Package.swift` `postgres-nio` + `.gitignore` `.basalt/gamification/`):** `LocalGamificationLedgerActor` (локальный `0o600` JSONL без авторизации + атомарный снимок), `GamificationSyncActor` (опциональная выгрузка обмена), `NeonGamificationClient`, `SSRFVerifierWorkerActor`, атомарный `0o600` outbox + TSan и SSRF-тесты.
+  4. **Воркер I1-D (`Sources/BasaltServer/` + `Sources/BasaltCLI/`):** Локальные loopback-маршруты демона (`/api/v1/gamification/local/profile`, `/disconnect`), облачные маршруты OpenAPI 3.1 REST, XSS-защищенный генератор SVG-бейджей, GitHub HMAC webhook, локальные MCP-инструменты без авторизации, новые команды CLI (`DoctorCommand`, `StatusCommand`, `GamificationCommand`, вкл. `local on|off`, `share enable|disable`), `BasaltEnvironmentKey` + тесты HTTP/CLI.
+  5. **Воркер I1-E (`Sources/BasaltAppCore/Gamification/` + `Sources/BasaltApp/Gamification/` + `WebAdmin/` + `Localization/{en,ru}.lproj/`):** REST-only `@MainActor @Observable` 3-стадийный HUD без авторизации + опциональная кнопка «Подключить GitHub, чтобы делиться рекордами», 10-осевой OKLCH-радар (`OKLCHThemeGenerator`/`OKLCHThemePalette`), галерея provenance-бейджей, EN/RU L10n + скриншот-гейт Light/Dark (и `local_only`, и `connected_public`).
+- **Gamification Issue 2 (`#1888` — Строго отдельная задача — Персональный Зал Славы без авторизации и Мировой `Топ 10 / 100 / 1000` + фильтры по перкам):**
+  1. **Воркер I2-A (`Sources/BasaltCore/Gamification/HallOfFameCore.swift` + `migrations/gamification_hof/`):** Value-ядро брекетов/полного порядка/128-битной маски перков/HMAC-курсоров/`mergePersonalView(local:cloud:)`, `HallOfFameStorePort`, DDL/RLS/представления/процедуры для `hall_of_fame_preferences` / `hof_eligible_profiles` / `v_public_profiles` / `hof_user_skills` / `hof_user_perks` / `hof_snapshot_meta` / `hof_global_rankings` + тесты `EXPLAIN`, дозаполнения и гонок отзыва в Neon.
+  2. **Воркер I2-B (`Sources/BasaltCloud/Gamification/NeonHallOfFameClient.swift` + `Sources/BasaltServer/` + `Sources/BasaltCLI/HallOfFameCommand.swift`):** Локальный loopback `GET /api/v1/hall-of-fame/local/me` без авторизации, ограниченные запросы `Топ 10/100/1000` и `?attribute=A..S` в Neon, облачные маршруты REST (`/api/v1/hall-of-fame/*`), CLI (`basalt hof me|global|perks|share|privacy|disconnect`), read-only MCP `gamification_hall_of_fame` + тесты HTTP/TSan.
+  3. **Воркер I2-C (`Sources/BasaltAppCore/Gamification/HallOfFame*` + `Sources/BasaltApp/Gamification/HallOfFame*` + `WebAdmin/` + `Localization/{en,ru}.lproj/`):** REST-only `@MainActor @Observable` экраны Персонального Зала Славы без авторизации (`Локальный` vs `Подтвержден в облаке`, опциональная кнопка «Подключить GitHub, чтобы делиться рекордами», «Отключить GitHub» с сохранением локальных данных) и Мирового `Топ 10 / 100 / 1000` с чипами фильтров по перкам и переключателем opt-in приватности, EN/RU L10n + скриншот-гейт Light/Dark.
+- **Строго опциональная внешняя зависимость (Отдельная задача GitHub OAuth `#1883`, `Issue B`):** Предоставляет опциональные одноаудиторные JWT `CloudPrincipal` (`aud == "basalt-gamification"`), per-repo права, JWKS, отзыв `jti`/`auth_epoch` на чтение и запись и хук отзыва `github_app_authorization.revoked`; в тестах Issue 1 и Issue 2 детерминированно подменяется `StaticTestPrincipalVerifier`.
 
 ### 12.2 Матрица верификации и приемочного тестирования (только `Swift Testing` — ноль `XCTestCase`, ноль `Task.sleep`)
 - **A. Pure-CPU юнит-тесты и TSan (`swift test --parallel --sanitize=thread`, инжектированный `Clock`, динамические PEM-заголовки по `DJ-23`):**
@@ -2245,12 +2415,18 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
   2. **Граница аутентификации, Webhook и SVG XSS (Issues 1 & 2):** Отозванный `jti`/`auth_epoch` возвращает `401` на **ОБОИХ типах запросов: `GET` и `POST`/`PUT`**; принципал `github_oidc` отклоняется на заявке SPVP, runtime-квитанции и opt-in Зала Славы (`403`); невалидный/устаревший HMAC отклоняется и дубликат `X-GitHub-Delivery` дает noop; `<script>` / обработчики событий в handle/DOI/title XML-экранированы + `Content-Security-Policy: default-src 'none'; sandbox` + `X-Content-Type-Options: nosniff`; приватный/отозванный handle возвращает `404` + `Cache-Control: no-store`.
 - **C. Интеграционный набор на эфемерной ветке Neon: SQL, RLS, PgBouncer, конкурентность и планы запросов:**
   1. **Базовый SQL (Issue 1):** Расхождение SHA-256 `schema_migrations` завершается fail-closed; `UPDATE`/`DELETE` на таблицах класса A падают с `42501`; исчерпывающий `CHECK` на `xp_ledger_events` отклоняет обычное событие с `xp_delta < 0`, положительный `revokes_event_id`, отзыв с чужим пользователем/эпохой/суммой и повторный отзыв; повтор потерянного `200` при достигнутом капе `100 XP/24ч` возвращает исходный `200` с НУЛЕМ новых событий и списаний challenge; конфликтующая идемпотентная нагрузка чисто откатывает все побочные эффекты (`409`); прямой `INSERT` роли `basalt_gamify_app_rw` или `basalt_gamify_worker` в `xp_ledger_events` запрещен (`42501`), тогда как `record_verified_ledger_award` / `record_reward_revocation` / `consume_runtime_challenge` / `sync_user_perk_state` выполняются сквозным прогоном; `basalt_gamify_app_rw`, выполняя `SET LOCAL app.role = 'verifier_worker'`, видит `0` чужих пользователей (привязка `CURRENT_USER`); заблокированному пользователю запрещен прямой `INSERT` в `url_proofs`/`runtime_challenges` (`42501`); повторный вызов `enqueue_verification_job` возвращает существующий активный `job_id` (ноль флуда); `users` отклоняет несогласованную пару `('gh:9999','github_oidc')`; Issue 1 `0001_core.sql` + `0002_core_rls_and_procs.sql` компилируется на 100% автономно до Issue 2; прямой `SELECT` роли `basalt_gamify_app_ro` на всех 17 приватных базовых таблицах запрещен (`42501`); `pg_dump --enable-row-security --format=custom --snapshot=<id>` от `basalt_gamify_backup_ro` проходит проверку нефильтрованных политик каталога + сверку счетчиков строк того же снимка `backup_table_row_counts()` (с негативным тестом падения при суженной политике И тестом прохождения при конкурентном инкременте последовательности во время дампа!) + поэтапный `pg_restore --section=pre-data` → `--section=data` → `--section=post-data` с проверкой совпадения последовательности с архивом и `> COALESCE(MAX(pk), 0)`; переиспользование PgBouncer между Принципалом A и Принципалом B дает ноль утечки `SET LOCAL`; `excl_gamification_epochs_no_overlap` отклоняет пересекающиеся эпохи; `clock_timestamp()` отклоняет истекший challenge; симметричный мьютекс автора/репликатора на `publication_work_groups` и составной FK проверены; пол отката `raw_epoch_xp_sum` и 100% совпадение `rebuild-snapshots` проверены.
-  2. **SQL Зала Славы (Issue 2):** По умолчанию `public_opt_in = FALSE` удерживает новых пользователей вне всех `hof_*` таблиц и `v_public_*` представлений (`0` строк для доказательств/публикаций приватных пользователей); аккаунты только с `self_reported`, заблокированные и `github_oidc` исключены из мирового Топ 10/100/1000; отзыв единственного верифицированного доказательства пользователя уменьшает `verified_non_self_events_count` `1 -> 0`, так что `refresh_hof_projection` удаляет его из Зала Славы; негативный тест чистой сессии без GUC подтверждает, что КАЖДАЯ процедура `SECURITY DEFINER` отклоняет незаданные `app.role`/`app.user_id` с `42501` (ноль провалов `NULL` в PL/pgSQL!); отзыв `#4` из `11` (`11 -> 10`) И `#4` из `1001` (`1001 -> 1000`) через `set_hall_of_fame_opt_in(false)` атомарно дозаполняет непрерывные ранги `1..10` / `1..1000` (поднимая `#11 -> #10` / `#1001 -> #1000`), обновляет `total_eligible` и инкрементирует `snapshot_version` (`409` stale cursor); 3-соединенный тест конкурентного отзыва (`10 -> 8` при удержании блокировки Зала Славы блокировщиком и последующем отпускании -> ОБА `set_hall_of_fame_opt_in(false)` завершаются успешно с **НУЛЕМ дедлоков `40P01`** и `8` непрерывными строками!); уплотнение закрытой эпохи работает с НУЛЕМ `TEMP TABLE` / `pg_temp_*`; заблокированные и GDPR-удаленные пользователи чисто отзываются (`set_hall_of_fame_opt_in(false)` / `withdraw_hall_of_fame_user`), тогда как opt-in (`true`) отклоняет их `42501`; гонка одновременного отзыва против устаревшего фонового проектора (блокировка `consent_version` внутри `refresh_hof_projection`) НИКОГДА не воскрешает отозванного пользователя; ранг и перцентиль `/me` полностью совпадают с глобальными тай-брейками (включая приватную гипотетическую позицию и пустую доску); `any`-объединение перков дедуплицирует по `user_id` до `LIMIT`; разреженное пересечение `all` при превышении бюджета скана / `3s` возвращает `503` (ноль усеченных частичных результатов); `EXPLAIN` подтверждает индексные планы (ноль `Seq Scan`, ноль `OFFSET`) для нефильтрованных `Топ 10/100/1000`, `?attribute=A..S` и перково-фильтрованного `Топ 1000`; SQL-прогон знаковой `BIGINT`-маски проверен на битах `0, 62, 63, 64, 126, 127`; проверены одновременный opt-out и переход эпохи; прямые `INSERT/UPDATE/DELETE` на `hof_*` от `basalt_gamify_app_rw` или `basalt_gamify_worker` запрещены (`42501`).
+  2. **SQL Зала Славы (Issue 2):** По умолчанию `public_opt_in = FALSE` удерживает новых пользователей вне всех `hof_*` таблиц и `v_public_*` представлений (`0` строк для доказательств/публикаций приватных пользователей); аккаунты только с `self_reported`, заблокированные и `github_oidc` исключены из мирового Топ 10/100/1000; **тест изоляции смешанного доверия, смены эпохи, порога и повторов перков (`R13`/`R15` / `codex #17277`, `#17313–#17314`, `@gamify-verifier #206`)** доказывает: (а) `80` верифицированного XP (`ci_verified`) + `20` незакрепленного `self_reported` XP сохраняет `total_verified_xp = 80`, `current_epoch_xp = 80`, `self_reported_preview_xp = 20` и `refresh_hof_projection = FALSE` (невозможно перешагнуть порог `100`!), (б) `refresh_hof_projection(user, NULL::bigint)` И `refresh_hof_projection(user, 0)` / `< 100` падают с `22023 invalid_min_verified_xp` с НУЛЕМ мутации видимости, (в) `ci_verified` на незакрепленном challenge (`expected_digest IS NULL`), `ci_verified` на онбординге (`oauth_identity_linked`/`cli_install_activated`) и `sync_user_perk_state(..., true, self_reported_event_id)` ВСЕ падают с `23514`, (г) **тесты запоздалых повторов перков в ОБЕ стороны:** после `sync(true, E1) -> revoke(E1) -> sync(false, R1)` запоздалый `sync(true, E1)` падает `23514 perk_grant_event_revoked`, а более ранний до-отзывный `sync(true, E0)` падает `23514 stale_perk_grant_event` (ноль воскрешения перка в Зале Славы!), тогда как после свежего пере-назначения `sync(true, E2)` постороннее положительное начисление `sync(false, E3)` падает `23514 invalid_perk_revocation_event` И запоздалый `sync(false, R1)` (или несовпавший `p_expected_grant_event_id`) падает `23514 stale_perk_revocation_event`, оставляя `E2` нетронутым, (д) **изоляция смены эпохи со смешанным доверием:** `120` верифицированного XP в `2026-Q4` → смена активной эпохи на `2027-Q1` → отправка `self_reported` в `2027-Q1` оставляет `current_epoch_id = '2026-Q4'` и **`0` строк** в `hof_global_rankings('epoch','2027-Q1','xp','all')`, И отзыв верифицированной награды активной эпохи до `0` убирает любую `0`-XP позицию в активной эпохе, (е) когда верифицированный XP достигает `100` при `20` `self_reported` XP, `hof_eligible_profiles.lifetime_xp = 100` / `epoch_xp = 100` (никогда `120`!), (ж) отзыв `self_reported`-события не меняет `total_verified_xp`, `current_epoch_xp` и Мировой Зал Славы, уменьшая только `self_reported_preview_xp`, (з) отзыв `ci_verified`/`url_verified`-события опускает `total_verified_xp` ниже `100` (несмотря на оставшийся `self_reported_preview_xp`), удаляет пользователя через `refresh_hof_projection = FALSE`, атомарно дозаполняет непрерывные ранги (`0` дыр!) и инкрементирует `snapshot_version`, и (и) для нового пользователя до первой строки `GET /me` возвращает `consent_version: 0`, `set_hall_of_fame_opt_in(true, 0)` переводит `0 -> 1`, а устаревший `set_hall_of_fame_opt_in(true, 0)` падает с выделенным неповторяемым **`P0409 consent_version_conflict`** (ноль повторов БД → HTTP `409`); отзыв единственного верифицированного доказательства пользователя уменьшает `verified_non_self_events_count` `1 -> 0`, так что `refresh_hof_projection` удаляет его из Зала Славы; негативный тест чистой сессии без GUC подтверждает, что КАЖДАЯ процедура `SECURITY DEFINER` отклоняет незаданные `app.role`/`app.user_id` с `42501` (ноль провалов `NULL` в PL/pgSQL!); отзыв `#4` из `11` (`11 -> 10`) И `#4` из `1001` (`1001 -> 1000`) через `set_hall_of_fame_opt_in(false)` атомарно дозаполняет непрерывные ранги `1..10` / `1..1000` (поднимая `#11 -> #10` / `#1001 -> #1000`), обновляет `total_eligible` и инкрементирует `snapshot_version` (`409` stale cursor); 3-соединенный тест конкурентного отзыва (`10 -> 8` при удержании блокировки Зала Славы блокировщиком и последующем отпускании -> ОБА `set_hall_of_fame_opt_in(false)` завершаются успешно с **НУЛЕМ дедлоков `40P01`** и `8` непрерывными строками!); уплотнение закрытой эпохи работает с НУЛЕМ `TEMP TABLE` / `pg_temp_*`; заблокированные и GDPR-удаленные пользователи чисто отзываются (`set_hall_of_fame_opt_in(false)` / `withdraw_hall_of_fame_user`), тогда как opt-in (`true`) отклоняет их `42501`; гонка одновременного отзыва против устаревшего фонового проектора (блокировка `consent_version` внутри `refresh_hof_projection`) НИКОГДА не воскрешает отозванного пользователя; ранг и перцентиль `/me` полностью совпадают с глобальными тай-брейками (включая приватную гипотетическую позицию и пустую доску); `any`-объединение перков дедуплицирует по `user_id` до `LIMIT`; разреженное пересечение `all` при превышении бюджета скана / `3s` возвращает `503` (ноль усеченных частичных результатов); `EXPLAIN` подтверждает индексные планы (ноль `Seq Scan`, ноль `OFFSET`) для нефильтрованных `Топ 10/100/1000`, `?attribute=A..S` и перково-фильтрованного `Топ 1000`; SQL-прогон знаковой `BIGINT`-маски проверен на битах `0, 62, 63, 64, 126, 127`; проверены одновременный opt-out и переход эпохи; прямые `INSERT/UPDATE/DELETE` на `hof_*` от `basalt_gamify_app_rw` или `basalt_gamify_worker` запрещены (`42501`).
   3. **Очистка:** Эфемерная ветка `schema-seed` удаляется в `defer`.
-- **D. CLI, REST, MCP, EN/RU L10n и обязательный визуальный скриншот-гейт (Issues 1 & 2):**
-  1. CLI `--offline` делает ноль сетевых вызовов; `--enable-xp`, `doctor`, `status --json`, `basalt hof me/global/perks/privacy --json` проходят проверки схем; тест инвентаря `BasaltEnvironmentKey` зеленый.
-  2. Точный паритет ключей и плейсхолдеров в `Localization/{en,ru}.lproj/Localizable.strings` зеленый по строкам Issue 1 + Issue 2.
-  3. Наборы визуальных снимков `BasaltMac` SwiftUI + офлайн Web `/admin` снимают **Light + Dark** скриншоты на **EN + RU** для: (Issue 1) Стадий 1, 2, 3 (10-осевой радар + галерея provenance); (Issue 2) Персонального Зала Славы + Мирового `Топ 10 / 100 / 1000` по `Скилам / Опыту / Беджам` с активными мультиперковыми чипами и баннером opt-in приватности — визуально проверенные через `read_file` с контрастом WCAG `>= 4.5:1 / 3:1` и нулем внешних CDN-запросов.
+- **D. CLI, REST, MCP, сквозной сценарий опционального OAuth, EN/RU L10n и обязательный визуальный скриншот-гейт (Issues 1 & 2):**
+  1. **Полный офлайн-E2E без авторизации, восстановление хвоста и строгая локальность (`R13`/`R15`, `codex #17283`, `#17316` M2):** Чистый изолированный временный домашний каталог с нулевым токеном GitHub OAuth и отключенной сетью: `local_profile_initialized` (`+15`) → `basalt doctor` (`+15`) → первая локальная модель (`+20`) открывает `Tier 1` (`50 XP`, `badge_first_boot`), вычисляет детерминированный UTC-квартал `epoch_id` (`YYYY-Q[1-4]`), обновляет скилы `A.L.G.O.R.I.T.H.M.S.`, перки, `basalt status --json`, `basalt hof me --perks ... --json`, loopback `/api/v1/gamification/local/profile` и `/api/v1/hall-of-fame/local/me` с **0 исходящих сетевых вызовов и 0 ошибок `401`**; **тесты восстановления хвоста и надежности карантина (`M3`/`#17316`):** (а) имитация оборванного хвоста, за которой СРАЗУ идет писатель 2-го процесса БЕЗ промежуточного читателя, отводит хвост в карантин, делает `ftruncate` ровно по `last_lf_index + 1` (сохраняя `\n`, или `0` без `\n`) и чисто дописывает новую запись без склейки, (б) ранее отсутствующий `local-quarantine.jsonl`, создаваемый при восстановлении с имитацией падения до следующей записи (`fsync(quarantineFD)` + `fsync(dirFD)` проверены!), сохраняет и карантин, и обрезанный журнал, (в) инжектированный сбой `fsync(dirFD)` / `fsync(quarantineFD)` прерывается с `local-ledger.jsonl` **на 100% необрезанным/нетронутым**, (г) поврежденная внутренняя строка безопасно отводится без потери валидных строк, (д) `nlink > 1` / права `0o644` / симлинк на ЛЮБОМ из `ledger.lock`, `local-ledger.jsonl` ИЛИ `local-quarantine.jsonl` отклоняются fail-closed, (е) имитация `EINTR`/неполной записи/сбоя `fsync` откатывает `ftruncate` и не продвигает `local-snapshot.json`; **тесты локальности и auth (`M4`):** все 3 маршрута `/local/*` возвращают **`404`** для не-loopback пиров **ДАЖЕ С валидным удаленным админским API-ключом** (и при поддельном `X-Forwarded-For: 127.0.0.1`), возвращают `404` при заданном `BASALT_GAMIFICATION_NEON_POOLED_DSN` ИЛИ `BASALT_GAMIFICATION_CLOUD_SERVER=true`, требуют `APIKeyAuthenticator` на валидном `127.0.0.1`/`::1` loopback при включенном `--api-key`, отклоняют не-админские виртуальные ключи на `/local/disconnect` (`adminExactPaths`, `403`) и отклоняют поддельные источники + **`Origin: null`** (`403`, `DJ-19`).
+  2. **E2E опционального GitHub OAuth, мульти-девайс согласия, ключевого слияния, анти-спуфинга и долговечного отзыва (`R13`/`R14`, `codex #17277–#17284`):**
+     - Публичное чтение Мирового Зала Славы (`/global/*`, `/perks`, `basalt hof global`) работает в read-only режиме с **нулевым GitHub OAuth**.
+     - Модификация локального `local-ledger.jsonl` влияет ТОЛЬКО на локальное отображение; в облачном API отсутствует эндпоинт импорта сырого локального журнала (`400`/`403` на неподписанные локальные нагрузки), `POST /api/v1/proofs/url` и `POST /api/v1/publications` проверяют подтвержденный сервером Neon `Tier >= 2` (никогда локальный тир с диска), а `self_reported`-квитанции НИКОГДА не увеличивают `total_verified_xp`, `current_epoch_xp`, облачные скилы/беджи/перки или Мировой `Топ 10/100/1000` (проверено в PG16 со смешанным доверием!).
+     - **Ключевое слияние вех (`M2`):** Два облачных ответа с одинаковой суммой (`50 XP`) и разным пересечением ключей `verified_milestones` (100% совпадение → `50 XP` после слияния против 0% совпадения → `100 XP` после слияния), отозванные облачные вехи (`is_revoked == true` → `Локальный (Отозван в облаке)`) и фоллбэк при офлайне/неполной пагинации (`merge_status: "separate_unmerged"`, никогда не угадывая по сырым суммам XP!).
+     - **Мульти-девайс гидратация и гонка активного `PUT(true)` (`H2`):** Device A включает публикацию (`public_opt_in = TRUE, consent_version = 1`) и отключается офлайн или с `--keep-public`; Device B / повторный вход стартует в `connected_unconfirmed`, гидратирует авторитетные `{public_opt_in: true, consent_version: 1}` из `GET /api/v1/hall-of-fame/me` (никогда ложно не показывая `connected_private`!), а отключение по умолчанию ВСЕГДА отменяет/гейтит по эпохе любой активный `PUT(true)` ДО безусловного `PUT(false)` (устаревший `PUT(true, expected_consent_version: 1)` падает с `409 consent_version_conflict`!); любой не-`200` ответ отзыва (офлайн, таймаут, `5xx`, **`401`, `403`, `429` ИЛИ неоднозначный `404`**) ВСЕ РАВНО очищает Keychain/outbox/облачные оверлеи (проверено переключением Аккаунт A → Аккаунт B без призрачного оверлея!), сохраняет `local-ledger.jsonl` и `local-snapshot.json` **на 100% нетронутыми** и возвращает **`warning_code: "cloud_withdrawal_unconfirmed"`**.
+     - **Долговечный outbox отзыва `#1883`, сверка пре-коммитного входа и бездедлочный порядок блокировок (`H3`, `M1`, `codex #17315`):** (а) **Восстановление сбоя до коммита:** `GitHub -> #1883` таймаут/`503`/откат БД ДО первой долговечной вставки → периодический воркер сверки доставок GitHub App (`GET /app/hook/deliveries` в 3-дневном окне → `POST /app/hook/deliveries/{delivery_id}/attempts`, сдвигая чекпоинт ТОЛЬКО после учета и алертируя разрывы) → повторная доставка → идемпотентное сохранение и **ровно 1 снятие из Зала Славы**; (б) **Пост-коммитный outbox и окно простоя:** `#1883` сохраняет отзыв + `downstream_revocation_outbox` ДО ACK в GitHub; ограниченный повтор со свежим `jti` для того же логического `delivery_id` обрабатывает потерянный `200` (`duplicate_ok`), подмену тела (`409`), временную недоступность `#1888` `5xx`/`404` (удержание pending + сверка, честно фиксируя окно видимости / опциональный fail-closed `503` по лагу) и неизвестного пользователя (`200 noop`); до-отзывные `PUT(true)` отклоняются и по `401`, и по `P0409` → `409 consent_version_conflict`; параллельное начисление ядра (`Tx 1` + пост-коммитный `Tx 2` `refresh_hof_projection`, а также единая транзакция с advisory-блокировкой первой) против `withdraw_hall_of_fame_user` проверено на живом PG16 с **`0` дедлоков `40P01`**!
+  3. Точный паритет ключей и плейсхолдеров в `Localization/{en,ru}.lproj/Localizable.strings` зеленый по строкам Issue 1 + Issue 2 (включая `"Connect GitHub to Share Records"` / «Подключить GitHub, чтобы делиться рекордами», плашки происхождения и тексты отключения); тест инвентаря `BasaltEnvironmentKey` зеленый.
+  4. Наборы визуальных снимков `BasaltMac` SwiftUI + офлайн Web `/admin` снимают **Light + Dark** скриншоты на **EN + RU** для: (Issue 1) Стадий 1, 2, 3 в ОБОИХ состояниях `local_only` (без авторизации + опциональная CTA) И `connected_public`; (Issue 2) Локального Персонального Зала Славы без авторизации (записи `Локальный` + опциональная кнопка «Подключить GitHub, чтобы делиться рекордами») + подключенного Персонального и Мирового `Топ 10 / 100 / 1000` по `Скилам / Опыту / Беджам` с активными мультиперковыми чипами и баннером opt-in приватности — визуально проверенные через `read_file` с контрастом WCAG `>= 4.5:1 / 3:1` и нулем внешних CDN-запросов.
 - **E. Статические гейты:** Ноль предупреждений Debug + Release (`-warnings-as-errors`), ноль комментариев Swift, лимиты размера/CCN (`check_size_limits.swift --impact`), `defect_journal.swift scan --vcs jj`, покрытие измененных строк `>= 60%`, прохождение `scripts/security_audit.sh`.
 
 ### 12.3 Таблица соответствия `SR-1..SR-18` и `DJ-1..DJ-30`
@@ -2266,7 +2442,7 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 
 ---
 
-## 13. Журнал 12 раундов ревью и исправлений (`R1..R12` — `agy` + `@gamify-verifier` + `codex`)
+## 13. Журнал ревью и исправлений (`R1..R15` — `agy` + `@gamify-verifier` + `codex`)
 
 | Раунд | Ось аудита | Ревьюер(ы) | Статус | Выявленные проблемы и конкретная дельта усиления |
 |---:|---|---|---|---|
@@ -2281,4 +2457,7 @@ JSON DSL `v4.0.0` вычисляется за `O(1)` поверх `ctx.*` (`user
 | **R9** | Квоты, лимиты частоты, потолки DoS и ограничения стоимости CU Neon | `agy` | Применено | Заданы лимиты на пользователя/IP, размеры тел (`4..256 KiB`, `512 KiB` DSL), максимум `5` перков в фильтре Зала Славы, `statement_timeout = 3s` на публичные запросы Зала Славы, ETag-кэш `60s`, параллелизм egress на хост (`<= 4`), ограниченный backoff `min(attempts, 10)` (`DJ-19`), возврат зависших задач (`5 мин`) + `dead_letter`, потолки CU Neon (`0.25..2.0 CU` main, `suspend_timeout = 300s` dev/CI), алерты хранилища (`10 GiB` / `2 GiB`) и метрики без PII. |
 | **R10** | Миграции, прямой откат, DR и эфемерное ветвление CI от `schema-seed` | `agy` | Применено | Стандартизированы покомпонентные (`core`, `hall_of_fame`) expand/contract миграции на прямом endpoint (`lock_timeout=5s`, `statement_timeout=30s`, `CREATE INDEX CONCURRENTLY`), регламент строго прямого отката, fail-closed проверка SHA-256 `schema_migrations` при старте, ежеквартальное учение PITR + `rebuild-snapshots --verify-only` + проверка полноты `basalt_gamify_backup_ro` под `FORCE RLS` (`RPO < 5м`, `RTO < 15м`) и эфемерное ветвление CI в изолированном zero-PII проекте (`TTL <= 30м`, удаление в `defer` + GC осиротевших `ci-*`). |
 | **R11** | Полная матрица юнит-, TSan-, Neon RLS-, планов запросов, SSRF- и визуальных тестов | `agy` | Применено | Разбиты непересекающиеся `jj`-воркспейсы для Issue 1 (5 воркеров) и Issue 2 (3 воркера) + внешняя задача GitHub OAuth (`DJ-23` Consolidation-First); определена полная матрица `Swift Testing` (ноль `Task.sleep`, инжектированный `Clock`, динамические PEM-заголовки), pure-CPU `--sanitize=thread`, эфемерные тесты Neon SQL/RLS/PgBouncer/бэкапа/`EXPLAIN` планов запросов/opt-out/откатов, тесты SSRF и SVG XSS, паритет EN/RU L10n, визуальный скриншот-гейт Light/Dark и таблица соответствия `SR-1..SR-18` (`§12.3`). |
-| **R12** | Устранение замечаний совместного аудита (`codex #16923–#16927`, `#16944`, `#16953`, `#16958–#16959`, `#16974–#16975` + `@gamify-verifier #38, #66, #80`), паритет EN/RU 1:1 и финальный sign-off | `agy` + `@gamify-verifier` + `codex` | Применено (ожидание финального `APPROVE` R12) | **H1 + `#66 #1` + `#16958/#16974/#16975`:** Убраны протекающие флаги `show_*` в пользу полного `public_opt_in` + `consent_version`; ВСЕ 3 `security_barrier`-представления (`v_public_profiles`, `v_public_verified_proofs`, `v_public_verified_publications`) привязаны строго к `hof_eligible_profiles`; ВСЕ мутирующие точки входа Зала Славы (`set_hall_of_fame_opt_in`, `withdraw_hall_of_fame_user`, `refresh_hof_projection`, `refill_hof_rankings`, смена эпохи) сериализованы на входе PgBouncer-безопасной `pg_advisory_xact_lock(74208101, 1)` ДО блокировок `users`/`prefs`/`hof_snapshot_meta` (живой 3-соединенный тест конкурентного отзыва `10->8` проходит с `0` дедлоков `40P01` + ограниченный повтор `40P01`/`40001`); временная таблица `_hof_arch_compact` заменена локальным массивом `hof_global_rankings[]` + `unnest WITH ORDINALITY` без `TEMP TABLE`; `set_hall_of_fame_opt_in(false)` всегда разрешен для заблокированных/GDPR-удаленных + `Cache-Control: no-store`. **H2 + Verifier #1:** `hof_user_skills` + `hof_snapshot_meta` + `scope_key` (`?attribute=A..S`); замороженная матрица `(horizon, category, epoch_id)`; точный 4-кортежный порядок + keyset + идентичная формула `/me`; HMAC-курсоры (`409`); дедупликация `any` до `LIMIT`, ограниченный `all` (`25k`/`3s`, `503`), биты `BIGINT` `0/62/63/64/126/127`. **H3 + `#66 #2` + `#16959` + `#80 #1/#3`:** Исчерпывающий `CHECK` award/revoke + триггер отзыва; `record_reward_revocation` блокирует `users`→`xp_ledger_events` в каноническом порядке и уменьшает `verified_non_self_events_count`; вызовы `app_rw` в `record_verified_ledger_award` ограничены `('A','runtime',base<=20,delta<=35)`; идемпотентность + капы `100/24ч` и `300/7д` ДО списания challenge; `IF NOT COALESCE((...), FALSE)` + `IS DISTINCT FROM` + привязка `SESSION_USER`/`CURRENT_USER` (0 `NULL`-провалов, 0 спуфинга `SET LOCAL`). **H4 + `#16944`/`#16953` + `#66 #3/#4`:** Разделен SQL §7 на автономный блок Issue 1 (`0002_core_rls_and_procs.sql`) и аддитивный блок Issue 2 (`0002_hof_rls_and_procs.sql`); `uq_vjobs_active_target`, проверки активного человека, `CHECK` `principal_kind`↔`principal_id`; проверены `pg_dump --enable-row-security --format=custom` + манифест только счетчиков строк + проверка последовательности по архиву + поэтапный `pg_restore`; ссылка на задачу GitHub OAuth **`#1883`**. |
+| **R12** | Устранение замечаний совместного аудита (`codex #16923–#16927`, `#16944`, `#16953`, `#16958–#16959`, `#16974–#16975` + `@gamify-verifier #38, #66, #80`), паритет EN/RU 1:1 и финальный sign-off | `agy` + `@gamify-verifier` + `codex` | Одобрено (`codex #16980` + `@gamify-verifier #89`) | **H1 + `#66 #1` + `#16958/#16974/#16975`:** Убраны протекающие флаги `show_*` в пользу полного `public_opt_in` + `consent_version`; ВСЕ 3 `security_barrier`-представления (`v_public_profiles`, `v_public_verified_proofs`, `v_public_verified_publications`) привязаны строго к `hof_eligible_profiles`; ВСЕ мутирующие точки входа Зала Славы (`set_hall_of_fame_opt_in`, `withdraw_hall_of_fame_user`, `refresh_hof_projection`, `refill_hof_rankings`, смена эпохи) сериализованы на входе PgBouncer-безопасной `pg_advisory_xact_lock(74208101, 1)` ДО блокировок `users`/`prefs`/`hof_snapshot_meta` (живой 3-соединенный тест конкурентного отзыва `10->8` проходит с `0` дедлоков `40P01` + ограниченный повтор `40P01`/`40001`); временная таблица `_hof_arch_compact` заменена локальным массивом `hof_global_rankings[]` + `unnest WITH ORDINALITY` без `TEMP TABLE`; `set_hall_of_fame_opt_in(false)` всегда разрешен для заблокированных/GDPR-удаленных + `Cache-Control: no-store`. **H2 + Verifier #1:** `hof_user_skills` + `hof_snapshot_meta` + `scope_key` (`?attribute=A..S`); замороженная матрица `(horizon, category, epoch_id)`; точный 4-кортежный порядок + keyset + идентичная формула `/me`; HMAC-курсоры (`409`); дедупликация `any` до `LIMIT`, ограниченный `all` (`25k`/`3s`, `503`), биты `BIGINT` `0/62/63/64/126/127`. **H3 + `#66 #2` + `#16959` + `#80 #1/#3`:** Исчерпывающий `CHECK` award/revoke + триггер отзыва; `record_reward_revocation` блокирует `users`→`xp_ledger_events` в каноническом порядке и уменьшает `verified_non_self_events_count`; вызовы `app_rw` в `record_verified_ledger_award` ограничены `('A','runtime',base<=20,delta<=35)`; идемпотентность + капы `100/24ч` и `300/7д` ДО списания challenge; `IF NOT COALESCE((...), FALSE)` + `IS DISTINCT FROM` + привязка `SESSION_USER`/`CURRENT_USER` (0 `NULL`-провалов, 0 спуфинга `SET LOCAL`). **H4 + `#16944`/`#16953` + `#66 #3/#4`:** Разделен SQL §7 на автономный блок Issue 1 (`0002_core_rls_and_procs.sql`) и аддитивный блок Issue 2 (`0002_hof_rls_and_procs.sql`); `uq_vjobs_active_target`, проверки активного человека, `CHECK` `principal_kind`↔`principal_id`; проверены `pg_dump --enable-row-security --format=custom` + манифест только счетчиков строк + проверка последовательности по архиву + поэтапный `pg_restore`; ссылка на задачу GitHub OAuth **`#1883`**. |
+| **R13** | Поправка об опциональном GitHub OAuth для публикации рекордов (`#1883`, `#1887`, `#1888`) — локальное ядро и Персональный Зал Славы без авторизации, анти-спуфинг и чистое отключение (`@gamify-verifier #196` #1–#4) | `agy` + `@gamify-verifier` + `codex` | Усилено в R14 (`codex #17284` 3H/4M) | GitHub OAuth (`#1883`) сделан **строго опциональным** — открывает исключительно **публикацию верифицированных рекордов и облачную синхронизацию** (`§7.1`): добавлен локальный append-only журнал без авторизации (`~/.basalt/gamification/local-ledger.jsonl`, UTC-квартал `YYYY-Q[1-4]`, атомарный `local-snapshot.json`, `LocalGamificationLedgerCore` / `LocalGamificationStorePort` / `LocalGamificationLedgerActor`), 3-шаговый локальный `Tier 1` (`50 XP` офлайн), разделение `record_origin`, работа `BasaltMac`/Web `/admin` без стены входа (CTA «Подключить GitHub, чтобы делиться рекордами»), fail-closed контроль `/local/*` (`CLOUD_SERVER == false && NEON_POOLED_DSN == nil`, локальный `APIKeyAuthenticator`, `adminExactPaths`, отклонение `Origin: null`), контракт `#1883` → `POST /api/v1/webhooks/auth-revoked` и сброс оверлеев при смене аккаунта. |
+| **R14** | Устранение всех замечаний `codex #17277–#17284` (`3H + 4M`: `H1` смешанное доверие SQL, `H2` мульти-девайс согласие, `H3` долговечный outbox отзыва, `M1` порядок блокировок `40P01`, `M2` ключевые вехи, `M3` восстановление хвоста до дозаписи, `M4` loopback-пир) | `agy` + `@gamify-verifier` + `codex` | Усилено в R15 (`@gamify-verifier #206` + `codex #17313–#17317`) | **H1 (`#17277–#17278`):** События `self_reported` строго изолированы в `user_profile_snapshots.raw_self_reported_xp_sum` / `self_reported_preview_xp` (`0` в `total_verified_xp`, `current_epoch_xp`, `verified_non_self_events_count`, Мировой Зал Славы, облачные скилы/беджи/перки, Weekly Pulse и антиспам-порог `Tier >= 2`); принудительный `p_trust_level = 'self_reported'` на незакрепленных (`expected_digest IS NULL`) вызовах и диагностиках онбординга, `app_rw` ограничен `('self_reported','ci_verified')`, `sync_user_perk_state` запрещает перки от `self_reported`, разделены отзывы в `record_reward_revocation`. **H2 (`#17279`):** Добавлено состояние `connected_unconfirmed`, авторитетные `{public_opt_in, consent_version}` на `/me` даже в приватном режиме, оптимистическая проверка `p_expected_consent_version` (`409 consent_version_conflict`) в `set_hall_of_fame_opt_in(true, N)`, отмена активных `PUT(true)` до отзыва, безусловный `PUT(false)` при отключении по умолчанию и `cloud_withdrawal_unconfirmed` на ЛЮБОМ не-`200` (вкл. `401/403/429/404`). **H3 (`#17281`):** В `#1883` обязателен долговечный `downstream_revocation_outbox` ДО ACK в GitHub, свежий `jti` на повтор с привязкой `(delivery_id, event, principal_id, body_sha256)`, `200 duplicate_ok` / `409` конфликт / удержание pending при недоступности `#1888`. **M1 (`#17280`):** Исправлен §6.3 на раздельный пост-коммитный `refresh_hof_projection` (либо advisory-блокировка первой до любых построчных блокировок) — проверено в PG16 с `0` `40P01`. **M2 (`#17282`):** Заморожен `/api/v1/hall-of-fame/me/milestones` + точная грамматика §2 `local_dedup_key` + фоллбэк `separate_unmerged`. **M3 (`#17283`):** Предзаписные проверки `fstat` (`S_IFREG`, `st_uid`, `0o600`, `nlink == 1`), карантин хвоста + `ftruncate` + `fsync` ДО записи, откат при `EINTR`/неполной записи. **M4 (`#17283`):** Требование реального loopback TCP-пира (`127.0.0.1`/`::1`, `404` для не-loopback даже с валидным удаленным админским API-ключом). |
+| **R15** | Закрытие всех оставшихся краевых случаев SQL, входа и карантина (`@gamify-verifier #206` `2H/2M/2L` + `codex #17313–#17317` `2H/2M`: смена эпохи `self_reported`, защита порога `NULL`/`<100`, двусторонние запоздалые повторы перков, сверка пре-коммитного входа GitHub и окно простоя, область онбординга `verified_milestones`, `consent_version: 0` и неповторяемый `P0409`, `openat` + `fsync(dirFD)` карантина и точное смещение `ftruncate`) | `agy` + `@gamify-verifier` + `codex` | Применено (ожидание sign-off R15) | **R15-H1 (`#206 #1`):** `record_verified_ledger_award` больше не сдвигает `current_epoch_id` и не обнуляет `raw_epoch_xp_sum` при `self_reported` (`v_verified_delta = 0`), а активная эпоха `refill_hof_rankings()` + ранг `/me` фильтруют по `current_epoch_id = v_active_epoch AND epoch_xp > 0` (исключая `0`-XP допуск в Зал Славы эпохи). **R15-H2 (`codex #17313`, `#206 #5`):** `sync_user_perk_state` усилен в ОБЕ стороны под `users FOR UPDATE` проверкой `NOT EXISTS (revokes_event_id = p_event_id)`, монотонным `ledger_seq` против `granted_by_event_id`/`revoked_by_event_id`, только верифицированной причиной `reward_revoked` и опциональным CAS `p_expected_grant_event_id` (`perk_grant_event_revoked` / `stale_perk_grant_event` / `invalid_perk_revocation_event` / `stale_perk_revocation_event`). **R15-H3 (`codex #17314`, `#206 #2`):** `refresh_hof_projection` отклоняет `p_min_verified_xp IS NULL OR p_min_verified_xp < 100` с `22023 invalid_min_verified_xp` ДО любой блокировки или мутации видимости. **R15-H4 (`codex #17315`):** Потребован периодический воркер сверки доставок GitHub App в `#1883` (`GET /app/hook/deliveries` в 3-дневном окне → `POST .../attempts`, чекпоинт только после учета и алертинг разрывов) + тест `fail-before-commit -> redelivery -> 1 withdrawal`, и честно зафиксировано окно видимости при простое `#1888` (или fail-closed `503` по лагу). **R15-M1 (`#206 #3`):** `verified_milestones` строго ограничен `ci_verified`/`url_verified`/`scholarly_verified` (ноль `self_reported`), убраны `onboarding:step1`/`onboarding:cli_v1`, чтобы локальный онбординг сохранялся в `personal_totals` без потери XP и двойного подсчета. **R15-M2 (`#206 #4`):** Закреплено `{public_opt_in: false, consent_version: 0}` в `GET /me` до первой строки, а `consent_version_conflict` переведен на выделенный неповторяемый SQLSTATE **`P0409`** (исключен из повторов БД `40P01`/`40001` → HTTP `409`). **R15-M3 (`codex #17316`, `#206 #5`):** Потребованы `openat(dirFD, ..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat` (`S_ISREG`, `st_uid`, `0o600`, `st_nlink == 1`) для `ledger.lock`, `local-ledger.jsonl` И `local-quarantine.jsonl`, `fsync(quarantineFD)` + `fsync(dirFD)` при первом создании ДО обрезки (прерывание с целым исходником при любой ошибке), точный `ftruncate(last_lf_index + 1)` (сохраняя `\n`, или `0` без `\n`) плюс тесты инжектированного сбоя `fsync(dirFD)` и создания отсутствующего карантина перед падением. |
