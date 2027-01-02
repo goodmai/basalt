@@ -270,8 +270,9 @@ public extension Qwen4ExpModel {
                 let summary = try model.installRawCore(payload, from: directory)
                 return (model, payload, summary)
             }
-            try model.applyCaleBackboneWeights(payload)
+            let diskKeys = try model.applyCaleBackboneWeights(payload)
             let summary = try model.applyCalePayload(payload)
+            try model.installCaleDiskPlaceholders(diskKeys, store: payload.pleRowStore, summary: summary)
             return (model, payload, summary)
         } catch {
             payload.close()
@@ -402,7 +403,7 @@ private extension Qwen4ExpModel {
         return CalePLEPlan(attachIndex: targetIdx, detachIndices: [])
     }
 
-    func applyCaleBackboneWeights(_ payload: CaleLoadedPayload) throws(BasaltError) {
+    func applyCaleBackboneWeights(_ payload: CaleLoadedPayload) throws(BasaltError) -> Set<String> {
         let rawWeights = payload.backboneWeights
         let schedule = payload.layout.schedule
         var filtered: [String: MLXArray] = [:]
@@ -414,14 +415,42 @@ private extension Qwen4ExpModel {
         }
         let sanitized = sanitize(weights: filtered)
         let replaced = payload.bucketedLayers.keys.map { "model.layers.\($0).mlp.switch_mlp." }
+        var diskKeys = Set<String>()
         for (key, _) in parameters().flattened() where sanitized[key] == nil {
             if replaced.contains(where: { key.hasPrefix($0) }) { continue }
             if schedule.isPLEStandaloneOff, key.contains(".ple.") { continue }
-            if payload.pleRowStore != nil, ModelFitAnalyzer.isSSDResidentPLEKey(key) { continue }
+            if payload.pleRowStore != nil, ModelFitAnalyzer.isSSDResidentPLEKey(key) {
+                diskKeys.insert(key)
+                continue
+            }
             throw .weightsCorrupted(path: configuration.base.modelType, reason: "missing Cale backbone parameter \(key)")
         }
         do { try update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch]) }
         catch { throw .weightsCorrupted(path: configuration.base.modelType, reason: "failed to apply Cale backbone weights: \(error.localizedDescription)") }
+        return diskKeys
+    }
+
+    func installCaleDiskPlaceholders(
+        _ keys: Set<String>, store: NGramRowStore?, summary: CaleAttachmentSummary
+    ) throws(BasaltError) {
+        guard !keys.isEmpty else { return }
+        guard let store, let index = summary.pleAttachedLayerIndices.first,
+              model.attachedRowStoreLayers.contains(index), let block = model.layers[index].ple else {
+            throw .weightsCorrupted(path: configuration.base.modelType, reason: "Missing Cale PLE row store")
+        }
+        var placeholders: [String: MLXArray] = [:]
+        NGramRowStore.collectPLEPlaceholders(
+            layerIdx: index, dtype: store.index.outputDType,
+            named: ["model.layers.\(index).ple": block], into: &placeholders
+        )
+        if let key = keys.first(where: { placeholders[$0] == nil }) {
+            throw .weightsCorrupted(path: configuration.base.modelType, reason: "No Cale PLE row store for \(key)")
+        }
+        for (key, weight) in parameters().flattened() where placeholders[key] != nil {
+            guard weight.shape == [1], weight.dtype == store.index.outputDType else {
+                throw .weightsCorrupted(path: configuration.base.modelType, reason: "Cale PLE table still resident at \(key)")
+            }
+        }
     }
 }
 
