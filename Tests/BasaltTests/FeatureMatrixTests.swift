@@ -122,10 +122,30 @@ struct FeatureMatrixTests {
     }
 
     @Test("A plain first turn, a cached first turn and a second turn reusing it decode the same greedy text with the feature on; the feature reports itself on exactly where it applies",
-          .timeLimit(.minutes(5)), arguments: families)
+          .timeLimit(.minutes(5)), arguments: families.filter { !groupedFamilies.contains($0) })
     func featureLeavesGreedyOutputUnchanged(family: TinyModel.Family) async throws {
+        try await checkGreedyOutput(family, features: Feature.allCases)
+    }
+
+    static let groupedFamilies = families.filter { $0 == .inkling2Loop || $0 == .dory2 }
+
+    static var featureGroups: [[Feature]] {
+        let features = Feature.allCases
+        let size = 3
+        return stride(from: 0, to: features.count, by: size).map {
+            Array(features.dropFirst($0).prefix(size))
+        }
+    }
+
+    @Test("Inkling2 Loop and Dory2 preserve greedy output and report feature applicability across all three turns",
+          .timeLimit(.minutes(5)), arguments: groupedFamilies, featureGroups)
+    func featureLeavesGreedyOutputUnchangedInGroups(family: TinyModel.Family, features: [Feature]) async throws {
+        try await checkGreedyOutput(family, features: features)
+    }
+
+    private func checkGreedyOutput(_ family: TinyModel.Family, features: [Feature]) async throws {
         let plain = try await Self.run(family, nil).replies
-        for feature in Feature.allCases {
+        for feature in features {
             let (engine, replies) = try await Self.run(family, feature)
             #expect(replies.map(\.generatedText) == plain.map(\.generatedText), "\(feature) on \(family)")
             let applies = feature.applies(to: family)
