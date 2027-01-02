@@ -95,11 +95,17 @@ private struct OverflowPartition {
     let missingExperts: [Int]
     let missingIdSet: Set<Int>
 
-    func preservesKernel(for input: StreamedForwardInput, layout: ExpertLayout, capacity: Int) -> Bool {
+    func preservesKernel(for input: StreamedForwardInput, store: ExpertStore, capacity: Int) -> Bool {
         guard !cachedPos.isEmpty, !missingPos.isEmpty else { return false }
-        guard input.quantized, layout.macaq == nil, layout.ggmlType == nil, input.x.dim(1) == 1,
+        let layout = store.layouts[input.module]
+        guard input.quantized, layout.ggmlType == nil, input.x.dim(1) == 1,
               input.sortedIndices, usesSortedQMM(input.indices.size, experts: layout.numExperts) else {
             return true
+        }
+        if let macaq = layout.macaq {
+            let shared = store.macaqShared[input.module]
+            guard macaq.levels == nil, macaq.codebook == nil,
+                  shared?.levels == nil, shared?.codebook == nil else { return true }
         }
         return usesSortedQMM(cachedPos.count, experts: capacity)
             && usesSortedQMM(missingPos.count, experts: missingIdSet.count)
@@ -297,7 +303,7 @@ private extension ExpertStore {
             return dispatchFullOverflowRead(batch: batch, projector: projector)
         }
         let split = partitionOverflow(module: input.module, routed: batch.routed)
-        guard split.preservesKernel(for: input, layout: layouts[input.module], capacity: cap) else {
+        guard split.preservesKernel(for: input, store: self, capacity: cap) else {
             return dispatchFullOverflowRead(batch: batch, projector: projector)
         }
         let spec = OverflowDispatchSpec(input: input, arrays: arrays, routed: batch.routed, ids: batch.ids)
