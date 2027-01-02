@@ -30,7 +30,8 @@ jobs:
     # edit this file); this condition is a second layer that keeps fork PRs off the runner even
     # once a run is approved.
     if: (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)) && (inputs.diff_base == '' || inputs.diff_base == 'FULL')
-    timeout-minutes: 120
+    # Reserve 150 minutes for the shared Mac, then the original 120 or 90 minutes for the job.
+    timeout-minutes: &full-timeout 270
     # MLX serializes every eval on one mutex, so tests past half the cores only park cooperative
     # threads on it and starve live-server tests into their time limits; the run is no slower (#427).
     env:
@@ -38,16 +39,22 @@ jobs:
     steps:
       - name: Claim GPU on agent bus
         id: claim-gpu
+        timeout-minutes: &gpu-wait 150
+        shell: bash
         env:
           AGENT_NAME: ci-${{ github.run_id }}
+          JOB_MINUTES: *full-timeout
+          CI_LABEL: CI
           BUS_REF: ${{ github.event_name == 'pull_request' && format('PR#{0}', github.event.pull_request.number) || github.ref_name }}
-        run: |
+        run: &claim-gpu |
+          SECONDS=0
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
           [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
           if [ -x "$BUS" ]; then
             while true; do
+              LEASE_MINUTES=$((JOB_MINUTES - SECONDS / 60 + 2))
               set +e
-              "$BUS" gpu claim "CI $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 120 --ref "$BUS_REF"
+              "$BUS" gpu claim "$CI_LABEL $BUS_REF (run ${GITHUB_RUN_ID})" --minutes "$LEASE_MINUTES" --ref "$BUS_REF"
               RC=$?
               set -e
               if [ "$RC" -eq 0 ]; then
@@ -135,10 +142,10 @@ jobs:
           swift "${ARGS[@]}"
 
       - name: Release GPU on agent bus
-        if: always() && steps.claim-gpu.outcome == 'success'
+        if: always() && steps.claim-gpu.outcome != 'skipped'
         env:
           AGENT_NAME: ci-${{ github.run_id }}
-        run: |
+        run: &release-gpu |
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
           [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
           if [ -x "$BUS" ]; then
@@ -149,35 +156,20 @@ jobs:
     name: Diff Tests
     runs-on: [self-hosted, macOS, ARM64]
     if: github.event_name == 'workflow_dispatch' && inputs.diff_base != '' && inputs.diff_base != 'FULL'
-    timeout-minutes: 90
+    timeout-minutes: &diff-timeout 240
     env:
       SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
     steps:
       - name: Claim GPU on agent bus
         id: claim-gpu
+        timeout-minutes: *gpu-wait
+        shell: bash
         env:
           AGENT_NAME: ci-diff-${{ github.run_id }}
+          JOB_MINUTES: *diff-timeout
+          CI_LABEL: CI diff
           BUS_REF: ${{ github.ref_name }}
-        run: |
-          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            while true; do
-              set +e
-              "$BUS" gpu claim "CI diff $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
-              RC=$?
-              set -e
-              if [ "$RC" -eq 0 ]; then
-                break
-              elif [ "$RC" -eq 2 ]; then
-                echo "GPU held by an agent — waiting 15s..."
-                sleep 15
-              else
-                echo "::error::Agent bus gpu claim failed with exit $RC"
-                exit "$RC"
-              fi
-            done
-          fi
+        run: *claim-gpu
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,12 +220,7 @@ jobs:
           swift scripts/ci_run_tests_with_rerun.swift "${ARGS[@]}"
 
       - name: Release GPU on agent bus
-        if: always() && steps.claim-gpu.outcome == 'success'
+        if: always() && steps.claim-gpu.outcome != 'skipped'
         env:
           AGENT_NAME: ci-diff-${{ github.run_id }}
-        run: |
-          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            "$BUS" gpu release || true
-          fi
+        run: *release-gpu
