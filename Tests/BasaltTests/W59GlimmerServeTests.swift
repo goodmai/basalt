@@ -95,7 +95,13 @@ struct W59GlimmerServeTests {
         var settings = EngineConfiguration.standard
         settings.dflashPackPath = command.experimental.dflashPack
         let draft = try GlimmerDraftSource.resolve(settings, in: checkpoint.directory, cacheRoot: root)
-        #expect(draft == .gguf(root.appending(component: "dflash-model.gguf"), root: url.deletingLastPathComponent()))
+        guard case .gguf(let sidecar, let directory)? = draft else {
+            Issue.record("Expected an adjacent GGUF draft")
+            return
+        }
+        let expectedSidecar = root.appending(component: "dflash-model.gguf")
+        #expect(directory == url.deletingLastPathComponent())
+        #expect(sidecar.standardizedFileURL == expectedSidecar.standardizedFileURL)
         let config = try Data(contentsOf: checkpoint.directory.appending(component: "config.json"))
         let staged = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
         #expect(staged["model_type"] as? String == "muse_glimmer_text")
