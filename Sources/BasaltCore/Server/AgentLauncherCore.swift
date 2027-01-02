@@ -59,7 +59,11 @@ public struct LauncherEndpointConfig: Sendable, Equatable {
     }
 
     public var scheme: String { useTLS ? "https" : "http" }
-    public var baseOrigin: String { "\(scheme)://\(host):\(port)" }
+    public var baseOrigin: String {
+        let urlHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(scheme)://\(urlHost):\(port)"
+    }
+
     public var openAIBaseURL: String { "\(baseOrigin)/v1" }
     public var healthURL: URL? { URL(string: "\(baseOrigin)/api/v1/health") }
 }
@@ -166,18 +170,20 @@ public enum ReadinessProbeResult: Sendable, Equatable {
 
 public enum ServerReadinessProbe {
     public static func tcpAccepts(host: String, port: Int, timeoutMs: Int = 500) -> Bool {
-        guard (1 ... 65_535).contains(port) else { return false }
+        guard (1 ... 65_535).contains(port), timeoutMs > 0, let timeout = Int32(exactly: timeoutMs) else { return false }
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var result: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, String(port), &hints, &result) == 0, let head = result else {
+        let bracketed = host.hasPrefix("[") && host.hasSuffix("]") && host.contains(":")
+        let address = bracketed ? String(host.dropFirst().dropLast()) : host
+        guard getaddrinfo(address, String(port), &hints, &result) == 0, let head = result else {
             return false
         }
         defer { freeaddrinfo(head) }
         var cursor: UnsafeMutablePointer<addrinfo>? = head
         while let info = cursor {
-            if connectWithTimeout(info: info.pointee, timeoutMs: max(1, timeoutMs)) {
+            if connectWithTimeout(info: info.pointee, timeoutMs: timeout) {
                 return true
             }
             cursor = info.pointee.ai_next
@@ -193,18 +199,19 @@ public enum ServerReadinessProbe {
         timeoutSeconds: Double = 2.0,
         session: URLSession = .shared
     ) async -> ReadinessProbeResult {
-        guard (1 ... 65_535).contains(port), !host.isEmpty else {
+        guard (1 ... 65_535).contains(port), !host.isEmpty, timeoutSeconds > 0,
+              let halfTimeout = Int32(exactly: (timeoutSeconds * 500).rounded()) else {
             return .invalidEndpoint("\(host):\(port)")
         }
         let started = ContinuousClock.now
-        let tcpTimeoutMs = max(50, Int((timeoutSeconds * 500).rounded()))
+        let tcpTimeoutMs = max(50, Int(halfTimeout))
         guard tcpAccepts(host: host, port: port, timeoutMs: tcpTimeoutMs) else {
             return .tcpRefused(reason: "TCP connect refused or timed out on \(host):\(port)")
         }
-        let scheme = useTLS ? "https" : "http"
+        let origin = LauncherEndpointConfig(host: host, port: port, useTLS: useTLS).baseOrigin
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
-        guard let url = URL(string: "\(scheme)://\(host):\(port)\(normalizedPath)") else {
-            return .invalidEndpoint("\(scheme)://\(host):\(port)\(normalizedPath)")
+        guard let url = URL(string: origin + normalizedPath) else {
+            return .invalidEndpoint(origin + normalizedPath)
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = max(0.2, timeoutSeconds)
@@ -222,7 +229,7 @@ public enum ServerReadinessProbe {
         }
     }
 
-    private static func connectWithTimeout(info: addrinfo, timeoutMs: Int) -> Bool {
+    private static func connectWithTimeout(info: addrinfo, timeoutMs: Int32) -> Bool {
         let fd = Darwin.socket(info.ai_family, info.ai_socktype, info.ai_protocol)
         guard fd >= 0 else { return false }
         defer { _ = Darwin.close(fd) }
@@ -232,7 +239,7 @@ public enum ServerReadinessProbe {
         if rc == 0 { return true }
         guard errno == EINPROGRESS else { return false }
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        guard Darwin.poll(&pfd, 1, Int32(timeoutMs)) > 0 else { return false }
+        guard Darwin.poll(&pfd, 1, timeoutMs) > 0 else { return false }
         var soError: Int32 = 0
         var len = socklen_t(MemoryLayout<Int32>.size)
         guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return false }

@@ -50,10 +50,10 @@ struct FeatureMatrixTests {
             case .mtp where applies(to: family):
                 await engine.useMTPDrafter(in: container) { _ in try? GreedyDraftingMTPDrafter(MTPPromptCacheTests.head()) }
             case .kvZones: await engine.probeKVZones()
-            case .headSplit: try await FeatureMatrixTests.probeHeads(engine, storingScores: applies(to: family))
+            case .headSplit: try await FeatureMatrixTests.probeHeads(engine, container, storingScores: applies(to: family))
             case .headSplitZoned:
                 await engine.probeKVZones()
-                try await FeatureMatrixTests.probeHeads(engine, storingScores: applies(to: family))
+                try await FeatureMatrixTests.probeHeads(engine, container, storingScores: applies(to: family))
             case .quest: await engine.probeQuest()
             case .kvSharedRow: await engine.probeKEqVRow(config: try JSONSerialization.jsonObject(with: Data(family.config.utf8)) as? [String: Any])
             case .lookup, .mtp, .cacheBlend: break
@@ -97,23 +97,55 @@ struct FeatureMatrixTests {
         return (engine, replies)
     }
 
-    static func probeHeads(_ engine: MLXInferenceEngine, storingScores: Bool) async throws {
+    static func probeHeads(_ engine: MLXInferenceEngine, _ container: ModelContainer, storingScores: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "feature-matrix-\(UUID().uuidString)")
         let stored = KVHeadClassifier.storedSelection(for: directory, ratio: 0.5)
         defer { try? FileManager.default.removeItem(at: stored) }
+        var fixture: Data?
         if storingScores {
+            let heads = try await container.performEvaluating(nonSendable: ()) { context, _ in
+                try KVHeadClassifier.attentionHeads(model: context.model)
+            }
+            try #require(heads.contains { $0 > 1 })
+            let mask = KVHeadMask(retrieval: heads.map { _ in [0] })
+            let selection = KVHeadSelection(mask: mask, meanKL: 0, answersKept: true)
+            try #require(selection.fits(heads))
+            let data = try JSONEncoder().encode(selection)
             try FileManager.default.createDirectory(at: stored.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let selection = KVHeadSelection(mask: KVHeadMask(retrieval: Array(repeating: [0], count: 4)), meanKL: 0, answersKept: true)
-            try JSONEncoder().encode(selection).write(to: stored)
+            try data.write(to: stored, options: .atomic)
+            fixture = data
         }
         await engine.probeKVHeads(directory: directory)
+        if let fixture {
+            #expect(try Data(contentsOf: stored) == fixture)
+        }
     }
 
     @Test("A plain first turn, a cached first turn and a second turn reusing it decode the same greedy text with the feature on; the feature reports itself on exactly where it applies",
-          .timeLimit(.minutes(5)), arguments: families)
+          .timeLimit(.minutes(5)), arguments: families.filter { !groupedFamilies.contains($0) })
     func featureLeavesGreedyOutputUnchanged(family: TinyModel.Family) async throws {
+        try await checkGreedyOutput(family, features: Feature.allCases)
+    }
+
+    static let groupedFamilies = families.filter { $0 == .inkling2Loop || $0 == .dory2 }
+
+    static var featureGroups: [[Feature]] {
+        let features = Feature.allCases
+        let size = 3
+        return stride(from: 0, to: features.count, by: size).map {
+            Array(features.dropFirst($0).prefix(size))
+        }
+    }
+
+    @Test("Inkling2 Loop and Dory2 preserve greedy output and report feature applicability across all three turns",
+          .timeLimit(.minutes(5)), arguments: groupedFamilies, featureGroups)
+    func featureLeavesGreedyOutputUnchangedInGroups(family: TinyModel.Family, features: [Feature]) async throws {
+        try await checkGreedyOutput(family, features: features)
+    }
+
+    private func checkGreedyOutput(_ family: TinyModel.Family, features: [Feature]) async throws {
         let plain = try await Self.run(family, nil).replies
-        for feature in Feature.allCases {
+        for feature in features {
             let (engine, replies) = try await Self.run(family, feature)
             #expect(replies.map(\.generatedText) == plain.map(\.generatedText), "\(feature) on \(family)")
             let applies = feature.applies(to: family)

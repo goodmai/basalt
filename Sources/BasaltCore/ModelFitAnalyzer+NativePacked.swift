@@ -136,7 +136,7 @@ extension ModelFitAnalyzer {
     ) -> NativePackedRateDescriptor? {
         let verdict = ModelInspector.validateNeutrino2Header(header, averageBPW: averageBPW)
         guard verdict != .invalid else { return nil }
-        let bpw = averageBPW ?? NeutrinoModelDetectionCore.defaultEffectiveBPW
+        let bpw = averageBPW ?? ModelInspector.defaultNeutrino2AverageBPW(for: header)
         return NativePackedRateDescriptor(
             format: header.kind == .fv51Mac1 ? "fv51" : "feag3m01",
             nominalBits: verdict.bits,
