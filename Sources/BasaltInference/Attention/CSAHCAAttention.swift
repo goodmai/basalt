@@ -11,6 +11,8 @@ package final class CSAHCAKVCache: KVCache {
     package private(set) var coarseLatent: MLXArray?
     package private(set) var coarseKPe: MLXArray?
     package private(set) var stateMachine: CSAHCACacheState
+    private var pendingRestore: CSAHCAPendingRestore?
+    private var pendingMeta: [String]?
 
     package init(config: CSAHCAConfiguration) {
         self.config = config
@@ -34,32 +36,62 @@ package final class CSAHCAKVCache: KVCache {
     package var state: [MLXArray] {
         get { innerState() }
         set {
-            localLatent = newValue.first
-            localKPe = newValue.count > 1 ? newValue[1] : nil
-            coarseLatent = newValue.count > 2 ? newValue[2] : nil
-            coarseKPe = newValue.count > 3 ? newValue[3] : nil
-            var next = CSAHCACacheState(
-                mode: config.mode, localWindow: config.localWindow, chunkSize: config.chunkSize)
-            if let localLatent {
-                next = CSAHCACacheState.reduce(next, event: .append(tokens: localLatent.dim(2)))
+            if let meta = pendingMeta {
+                (pendingRestore, pendingMeta) = (nil, nil)
+                if let parsed = CSAHCASnapshotParser.parseSnapshot(arrays: newValue, meta: meta, config: config) {
+                    apply(parsed)
+                }
+            } else {
+                let previous = pendingRestore?.previous ?? captureSnapshot()
+                pendingRestore = CSAHCAPendingRestore(previous: previous, arrays: newValue)
+                if let legacy = CSAHCASnapshotParser.parseLegacy(arrays: newValue, config: config) {
+                    apply(legacy)
+                } else {
+                    apply(previous)
+                }
             }
-            stateMachine = next
         }
     }
 
     package var metaState: [String] {
         get {
-            [
-                config.mode.rawValue,
-                String(stateMachine.totalTokens),
-                String(stateMachine.localTokens),
-                String(stateMachine.coarseChunks),
-            ]
+            [config.mode.rawValue, String(stateMachine.totalTokens), String(stateMachine.localTokens),
+             String(stateMachine.coarseChunks), localLatent != nil ? "1" : "0", localKPe != nil ? "1" : "0",
+             coarseLatent != nil ? "1" : "0", coarseKPe != nil ? "1" : "0"]
         }
-        set {}
+        set {
+            if let pending = pendingRestore {
+                (pendingRestore, pendingMeta) = (nil, nil)
+                if let parsed = CSAHCASnapshotParser.parseSnapshot(arrays: pending.arrays, meta: newValue, config: config) {
+                    apply(parsed)
+                } else {
+                    apply(pending.previous)
+                }
+            } else {
+                pendingMeta = newValue
+            }
+        }
+    }
+
+    private func captureSnapshot() -> CSAHCASnapshot {
+        CSAHCASnapshot(
+            localLatent: localLatent,
+            localKPe: localKPe,
+            coarseLatent: coarseLatent,
+            coarseKPe: coarseKPe,
+            stateMachine: stateMachine
+        )
+    }
+
+    private func apply(_ snapshot: CSAHCASnapshot) {
+        (localLatent, localKPe, coarseLatent, coarseKPe) = (
+            snapshot.localLatent, snapshot.localKPe, snapshot.coarseLatent, snapshot.coarseKPe
+        )
+        stateMachine = snapshot.stateMachine
     }
 
     package func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        (pendingRestore, pendingMeta) = (nil, nil)
         let pe: MLXArray? = values.dim(-1) > 0 ? values : nil
         let merged = appendLocal(latent: keys, kPe: pe)
         stateMachine = CSAHCACacheState.reduce(stateMachine, event: .append(tokens: keys.dim(2)))
@@ -67,10 +99,10 @@ package final class CSAHCAKVCache: KVCache {
     }
 
     package func updateCompressed(
-        latent: MLXArray,
-        kPe: MLXArray?,
+        latent: MLXArray, kPe: MLXArray?,
         compressCoarse: (MLXArray, MLXArray?, Int) -> (MLXArray, MLXArray?)
     ) {
+        (pendingRestore, pendingMeta) = (nil, nil)
         let added = latent.dim(2)
         let merged = appendLocal(latent: latent, kPe: kPe)
         let prevChunks = stateMachine.coarseChunks
@@ -78,14 +110,12 @@ package final class CSAHCAKVCache: KVCache {
         let newChunks = nextState.coarseChunks - prevChunks
         if newChunks > 0 {
             let migrateTokens = newChunks * config.chunkSize
-            let startPos = prevChunks * config.chunkSize
-            let oldLatent = merged.latent[0..., 0..., 0 ..< migrateTokens, 0...]
-            let oldPe = merged.kPe?[0..., 0..., 0 ..< migrateTokens, 0...]
-            let (cLatent, cPe) = compressCoarse(oldLatent, oldPe, startPos)
+            let (cLatent, cPe) = compressCoarse(
+                merged.latent[0..., 0..., 0 ..< migrateTokens, 0...],
+                merged.kPe?[0..., 0..., 0 ..< migrateTokens, 0...],
+                prevChunks * config.chunkSize)
             coarseLatent = coarseLatent.map { concatenated([$0, cLatent], axis: 2) } ?? cLatent
-            if let cPe {
-                coarseKPe = coarseKPe.map { concatenated([$0, cPe], axis: 2) } ?? cPe
-            }
+            if let cPe { coarseKPe = coarseKPe.map { concatenated([$0, cPe], axis: 2) } ?? cPe }
             let remaining = merged.latent.dim(2) - migrateTokens
             localLatent = remaining > 0 ? merged.latent[0..., 0..., migrateTokens..., 0...] : nil
             localKPe = remaining > 0 ? merged.kPe?[0..., 0..., migrateTokens..., 0...] : nil
@@ -95,6 +125,7 @@ package final class CSAHCAKVCache: KVCache {
 
     @discardableResult
     package func trim(_ n: Int) -> Int {
+        (pendingRestore, pendingMeta) = (nil, nil)
         guard n > 0, stateMachine.localTokens > 0 else { return 0 }
         let removable = min(n, stateMachine.localTokens)
         let remaining = stateMachine.localTokens - removable

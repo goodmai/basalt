@@ -30,7 +30,7 @@ struct XrayTokensController: Sendable {
             let report = try await orchestrator.research { model throws(BasaltError) in
                 try await ResearchCall.lab(model).attributeTokens(dto)
             }
-            let encoded = try JSONEncoder().encode(report)
+            let encoded = try Self.makeEncoder().encode(report)
             return Self.jsonDataResponse(encoded)
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/xray/tokens")
@@ -93,7 +93,7 @@ struct XrayTokensController: Sendable {
                 choices: [choice],
                 usage: usage
             )
-            return Self.jsonDataResponse(try JSONEncoder().encode(payload))
+            return Self.jsonDataResponse(try Self.makeEncoder().encode(payload))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/chat/completions")
         }
@@ -132,13 +132,21 @@ struct XrayTokensController: Sendable {
         )
         var buffer = ByteBuffer()
         buffer.writeStaticString("data: ")
-        if let json = try? JSONEncoder().encode(chunk) {
+        if let json = try? Self.makeEncoder().encode(chunk) {
             buffer.writeBytes(json)
         } else {
             buffer.writeStaticString("{}")
         }
         buffer.writeStaticString("\n\n")
         return buffer
+    }
+
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        return encoder
     }
 
     private static func jsonDataResponse(_ data: Data) -> Response {

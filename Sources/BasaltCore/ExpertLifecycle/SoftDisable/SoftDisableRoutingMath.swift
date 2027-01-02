@@ -134,19 +134,25 @@ public enum SoftDisableRoutingMath: Sendable {
         after: ExpertUtilizationHistogram,
         smoothing: Double = 1e-9
     ) throws(SoftDisableError) -> Double {
-        guard before.numExperts == after.numExperts, before.numExperts > 0 else {
+        guard before.numExperts > 0 else {
+            throw .dimensionMismatch(expected: 1, actual: before.numExperts, context: "histogram KL numExperts")
+        }
+        guard before.numExperts == after.numExperts else {
             throw .dimensionMismatch(expected: before.numExperts, actual: after.numExperts, context: "histogram KL")
         }
         guard smoothing.isFinite, smoothing > 0 else {
             throw .nonFiniteParameter("histogram KL smoothing")
         }
-        let beforeTotal = Double(before.selectionCounts.reduce(0, +))
-        let afterTotal = Double(after.selectionCounts.reduce(0, +))
-        guard beforeTotal > 0, afterTotal > 0 else {
+        let beforeIntTotal = try before.validatedSelectionTotal(context: "histogram KL before")
+        let afterIntTotal = try after.validatedSelectionTotal(context: "histogram KL after")
+        guard beforeIntTotal > 0, afterIntTotal > 0 else {
             throw .emptyCalibrationInput("histogram KL counts")
         }
-        let denomP = beforeTotal + smoothing * Double(before.numExperts)
-        let denomQ = afterTotal + smoothing * Double(after.numExperts)
+        let denomP = Double(beforeIntTotal) + smoothing * Double(before.numExperts)
+        let denomQ = Double(afterIntTotal) + smoothing * Double(after.numExperts)
+        guard denomP.isFinite, denomP > 0, denomQ.isFinite, denomQ > 0 else {
+            throw .nonFiniteParameter("histogram KL denominator")
+        }
         var kl = 0.0
         for index in 0 ..< before.numExperts {
             let p = (Double(before.selectionCounts[index]) + smoothing) / denomP
@@ -163,14 +169,25 @@ public enum SoftDisableRoutingMath: Sendable {
         policy: CollapseGuardPolicy,
         input: CollapseGuardInput
     ) -> CollapseGuardOutcome {
-        let pplRatio = input.baselinePerplexity > 0
+        let pplRatio = (input.baselinePerplexity.isFinite && input.baselinePerplexity > 0 && input.overlayPerplexity.isFinite && input.overlayPerplexity > 0)
             ? input.overlayPerplexity / input.baselinePerplexity
             : Double.infinity
         let minEntropy = computeMinEntropyRatio(before: input.beforeHistograms, after: input.afterHistograms)
-        if !input.retainedKL.isFinite || !pplRatio.isFinite || !minEntropy.isFinite {
+        do {
+            try policy.validate()
+        } catch {
             return CollapseGuardOutcome(
                 passed: !policy.failClosedOnError,
-                reason: "non-finite routing or perplexity metric",
+                reason: "invalid collapse guard policy: \(error)",
+                minObservedEntropyRatio: minEntropy,
+                observedKL: input.retainedKL,
+                observedPerplexityRatio: pplRatio
+            )
+        }
+        if !input.retainedKL.isFinite || input.retainedKL < 0 || !pplRatio.isFinite || !minEntropy.isFinite || minEntropy < 0 {
+            return CollapseGuardOutcome(
+                passed: !policy.failClosedOnError,
+                reason: "non-finite or negative routing or perplexity metric",
                 minObservedEntropyRatio: minEntropy,
                 observedKL: input.retainedKL,
                 observedPerplexityRatio: pplRatio
@@ -194,18 +211,32 @@ public enum SoftDisableRoutingMath: Sendable {
             observedPerplexityRatio: pplRatio
         )
     }
+}
 
+extension SoftDisableRoutingMath {
     private static func computeMinEntropyRatio(
         before: [Int: ExpertUtilizationHistogram],
         after: [Int: ExpertUtilizationHistogram]
     ) -> Double {
+        for (_, beforeHist) in before {
+            guard beforeHist.normalizedEntropy.isFinite else { return Double.nan }
+        }
         guard !after.isEmpty else { return 0 }
         var minRatio = 1.0
         for (layer, afterHist) in after {
-            let baseEntropy = before[layer]?.normalizedEntropy ?? 1.0
+            let afterEntropy = afterHist.normalizedEntropy
+            guard afterEntropy.isFinite else { return Double.nan }
+            let baseEntropy: Double
+            if let beforeHist = before[layer] {
+                guard beforeHist.numExperts == afterHist.numExperts else { return Double.nan }
+                baseEntropy = beforeHist.normalizedEntropy
+                guard baseEntropy.isFinite else { return Double.nan }
+            } else {
+                baseEntropy = 1.0
+            }
             let denom = max(baseEntropy, 1e-6)
-            let ratio = afterHist.normalizedEntropy / denom
-            if !ratio.isFinite { return Double.nan }
+            let ratio = afterEntropy / denom
+            guard ratio.isFinite else { return Double.nan }
             minRatio = min(minRatio, ratio)
         }
         return minRatio

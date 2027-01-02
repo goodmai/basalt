@@ -145,7 +145,7 @@ struct XrayController: Sendable {
         }
         do {
             let result = try await run(dto)
-            return Self.jsonResponse(try JSONEncoder().encode(result))
+            return Self.jsonResponse(try Self.makeFloatSafeEncoder().encode(result))
         } catch {
             return ProviderErrorResponse.response(for: error, path: path)
         }
@@ -157,6 +157,14 @@ struct XrayController: Sendable {
             message: "\(tool) is disabled; start the server with serve --research-tools (or --mcp-enable \(tool))",
             shape: .openAI
         )
+    }
+
+    static func makeFloatSafeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        return encoder
     }
 
     static func jsonResponse(_ data: Data) -> Response {

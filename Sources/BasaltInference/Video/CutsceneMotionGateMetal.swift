@@ -43,17 +43,12 @@ public struct MotionGateThresholds: Sendable, Equatable, Codable {
         guard minMAE.isFinite, maxMAE.isFinite, minMAE >= 0, minMAE <= maxMAE else {
             throw .invalidRequestStructure(details: "motion gate: require finite 0 <= minMAE <= maxMAE")
         }
-        guard roiX.isFinite, roiY.isFinite, roiWidth.isFinite, roiHeight.isFinite else {
-            throw .invalidRequestStructure(details: "motion gate: ROI bounds must be finite")
-        }
-        guard roiWidth > 0, roiHeight > 0 else {
-            throw .invalidRequestStructure(details: "motion gate: ROI width and height must be positive")
-        }
-        guard roiX >= 0, roiY >= 0, roiX + roiWidth <= 1, roiY + roiHeight <= 1 else {
-            throw .invalidRequestStructure(details: "motion gate: ROI must lie inside normalized [0, 1] bounds")
-        }
+        try roi.validated()
         guard maxRetries >= 0 else {
             throw .invalidRequestStructure(details: "motion gate: maxRetries must be non-negative")
+        }
+        guard seedStride > 0 else {
+            throw .invalidRequestStructure(details: "motion gate: seedStride must be positive")
         }
     }
 }
@@ -167,8 +162,8 @@ public enum CutsceneMotionGateMetal {
         guard frames.dim(0) >= 2, frames.dim(1) >= 1, frames.dim(2) >= 1, frames.dim(3) >= 1 else {
             throw .invalidRequestStructure(details: "motion gate: frames require T >= 2 and H, W, C >= 1")
         }
-        guard frames.dtype.isFloatingPoint else {
-            throw .invalidRequestStructure(details: "motion gate: frames must have a floating-point dtype")
+        guard CutsceneMasteringKernels.isRealFloat(frames.dtype) else {
+            throw .invalidRequestStructure(details: "motion gate: frames must have float16, bfloat16, or float32 dtype")
         }
         return frames.asType(.float32)
     }
@@ -179,8 +174,8 @@ public enum CutsceneMotionGateMetal {
         width: Int,
         channels: Int
     ) throws(BasaltError) -> MLXArray {
-        guard reference.dtype.isFloatingPoint else {
-            throw .invalidRequestStructure(details: "motion gate: referenceEndFrame must have a floating-point dtype")
+        guard CutsceneMasteringKernels.isRealFloat(reference.dtype) else {
+            throw .invalidRequestStructure(details: "motion gate: referenceEndFrame must have float16, bfloat16, or float32 dtype")
         }
         if reference.ndim == 3,
            reference.dim(0) == height,

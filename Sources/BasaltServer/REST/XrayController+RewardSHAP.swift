@@ -117,7 +117,7 @@ extension XrayController {
             let report = try await orchestrator.research { model throws(BasaltError) in
                 try await ResearchCall.lab(model).runRewardSHAP(finalRequest)
             }
-            return Self.jsonResponse(try JSONEncoder().encode(report))
+            return Self.jsonResponse(try Self.makeFloatSafeEncoder().encode(report))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/xray/reward-shap")
         }

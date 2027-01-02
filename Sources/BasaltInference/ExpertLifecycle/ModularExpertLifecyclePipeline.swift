@@ -332,33 +332,30 @@ extension ModularExpertLifecyclePipeline {
         }
         let plan = SoftDisablePlan(overlayID: config.overlayID, layers: specs)
         let session: SoftDisableOverlaySession
-        do {
-            session = try SoftDisableOverlayManager.install(plan, on: model)
-        } catch {
-            throw .softDisableFailed(error.description)
-        }
+        do { session = try SoftDisableOverlayManager.install(plan, on: model) }
+        catch { throw .softDisableFailed(error.description) }
         let snapshot = SoftDisableOverlayManager.activeSnapshot(of: session, on: model)
-        let maskedRetained = try evaluatePrompts(on: model, prompts: config.retainedPrompts, routers: routers)
-        let maskedTarget = try evaluatePrompts(on: model, prompts: config.targetPrompts, routers: routers)
+        let maskedRetained, maskedTarget: PromptEvaluationSnapshot
         do {
-            try SoftDisableOverlayManager.undo(session, on: model)
+            maskedRetained = try evaluatePrompts(on: model, prompts: config.retainedPrompts, routers: routers)
+            maskedTarget = try evaluatePrompts(on: model, prompts: config.targetPrompts, routers: routers)
         } catch {
-            throw .softDisableFailed(error.description)
+            try? SoftDisableOverlayManager.undo(session, on: model)
+            throw error
         }
+        do { try SoftDisableOverlayManager.undo(session, on: model) }
+        catch { throw .softDisableFailed(error.description) }
         let restoredRetained = try evaluatePrompts(on: model, prompts: config.retainedPrompts, routers: routers)
         let (maxDiff, top1Restored) = compareRestoration(baseline: baselineRetained, restored: restoredRetained)
-        if config.policy.requireRollbackParity, (maxDiff > config.policy.restoreTolerance || !top1Restored) {
+        if config.policy.requireRollbackParity, (!maxDiff.isFinite || maxDiff > config.policy.restoreTolerance || !top1Restored) {
             throw .restoreParityFailed(maxLogitDiff: maxDiff, top1Match: top1Restored)
         }
         let (retainedKL, _) = computeDrift(baseline: baselineRetained, candidate: maskedRetained)
         let targetMass = meanTargetMass(histograms: maskedTarget.histograms, targetExperts: targetExperts)
         return SoftDisableStageAudit(
-            disabledExperts: targetExperts,
-            retainedKL: retainedKL,
-            targetRoutingMass: targetMass,
+            disabledExperts: targetExperts, retainedKL: retainedKL, targetRoutingMass: targetMass,
             zeroWeightMutationVerified: snapshot.zeroWeightMutationVerified,
-            restoreMaxLogitDiff: maxDiff,
-            restoreTop1Parity: top1Restored
+            restoreMaxLogitDiff: maxDiff, restoreTop1Parity: top1Restored
         )
     }
 
@@ -544,15 +541,14 @@ extension ModularExpertLifecyclePipeline {
         for idx in baseline.rawLogits.indices {
             let diff = MLX.max(MLX.abs(restored.rawLogits[idx] - baseline.rawLogits[idx]))
             eval(diff)
-            maxDiff = max(maxDiff, Double(diff.item(Float.self)))
-            if baseline.top1Tokens[idx] != restored.top1Tokens[idx] {
-                allMatch = false
-            }
+            let value = Double(diff.item(Float.self))
+            if !value.isFinite || (!maxDiff.isNaN && value > maxDiff) { maxDiff = value }
+            if baseline.top1Tokens[idx] != restored.top1Tokens[idx] { allMatch = false }
         }
         return (maxDiff, allMatch)
     }
 
-    private static func finalizeReceipt(
+    static func finalizeReceipt(
         baseline: BaselineStageAudit,
         graftManifest: ExpertGraftManifest?,
         softDisable: SoftDisableStageAudit,
@@ -560,16 +556,16 @@ extension ModularExpertLifecyclePipeline {
         policy: ModularLifecyclePolicy
     ) throws(ModularLifecycleError) -> ModularLifecycleAuditReceipt {
         var violations: [String] = []
-        if softDisable.retainedKL > policy.maxRetainedKLDivergence {
+        if !softDisable.retainedKL.isFinite || softDisable.retainedKL < 0 || softDisable.retainedKL > policy.maxRetainedKLDivergence {
             violations.append("soft-disable retainedKL \(softDisable.retainedKL) > \(policy.maxRetainedKLDivergence)")
         }
         if !softDisable.zeroWeightMutationVerified {
             violations.append("soft-disable weight mutation check failed")
         }
-        if !softDisable.restoreTop1Parity || softDisable.restoreMaxLogitDiff > policy.restoreTolerance {
+        if !softDisable.restoreTop1Parity || !softDisable.restoreMaxLogitDiff.isFinite || softDisable.restoreMaxLogitDiff < 0 || softDisable.restoreMaxLogitDiff > policy.restoreTolerance {
             violations.append("soft-disable restore parity check failed")
         }
-        if excision.retainedKL > policy.maxRetainedKLDivergence {
+        if !excision.retainedKL.isFinite || excision.retainedKL < 0 || excision.retainedKL > policy.maxRetainedKLDivergence {
             violations.append("excision retainedKL \(excision.retainedKL) > \(policy.maxRetainedKLDivergence)")
         }
         if !excision.resurrectionVerdict.passed {

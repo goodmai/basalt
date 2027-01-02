@@ -3,12 +3,14 @@ import Foundation
 private func decodeOr<T: Decodable, K: CodingKey>(
     _ container: KeyedDecodingContainer<K>,
     _ key: K,
-    _ fallback: T
+    _ fallback: @autoclosure () -> T
 ) throws -> T {
-    try container.decodeIfPresent(T.self, forKey: key) ?? fallback
+    try container.decodeIfPresent(T.self, forKey: key) ?? fallback()
 }
 
 public struct QwenAudioJevAudioConfig: Codable, Sendable, Equatable {
+    public static let maxBlocks = 256
+    public static let maxAdaptorLayers = 64
     public var inputSize: Int = 128
     public var convDim: Int? = nil
     public var encoderDim: Int = 1536
@@ -32,10 +34,17 @@ public struct QwenAudioJevAudioConfig: Codable, Sendable, Equatable {
     public var resolvedConvDim: Int { convDim ?? encoderDim }
     public var resolvedKVHeads: Int { kvHeads ?? attentionHeads }
     public var resolvedHeadDim: Int { headDim ?? (encoderDim / max(1, attentionHeads)) }
-    public var resolvedIntermediateSize: Int { intermediateSize ?? (encoderDim * 4) }
+    public var resolvedIntermediateSize: Int {
+        if let intermediateSize { return intermediateSize }
+        let (prod, overflow) = encoderDim.multipliedReportingOverflow(by: 4)
+        return overflow ? 0 : prod
+    }
     public var resolvedAdaptorAttentionHeads: Int { adaptorAttentionHeads ?? 8 }
     public var convDownsampleRate: Int { 4 }
-    public var totalFrameStride: Int { 4 * adaptorDownsampleRate }
+    public var totalFrameStride: Int {
+        let (prod, overflow) = adaptorDownsampleRate.multipliedReportingOverflow(by: 4)
+        return overflow ? 0 : prod
+    }
 
     enum CodingKeys: String, CodingKey {
         case inputSize = "input_size"
@@ -91,33 +100,51 @@ public struct QwenAudioJevAudioConfig: Codable, Sendable, Equatable {
     }
 
     private func validateEncoderGeometry(path: String) throws(BasaltError) {
+        let int32Max = Int(Int32.max)
         let positives = [inputSize, resolvedConvDim, encoderDim, numBlocks, attentionHeads, resolvedIntermediateSize]
-        guard positives.allSatisfy({ $0 > 0 }) else {
-            throw .modelConfigurationInvalid(path: path, reason: "audio encoder dimensions must be positive")
+        guard positives.allSatisfy({ $0 > 0 && $0 <= int32Max }), numBlocks <= Self.maxBlocks else {
+            throw .modelConfigurationInvalid(path: path, reason: "audio encoder dimensions must be positive within Int32/layer bounds")
         }
-        guard resolvedKVHeads > 0, attentionHeads.isMultiple(of: resolvedKVHeads) else {
+        guard resolvedKVHeads > 0, resolvedKVHeads <= int32Max, attentionHeads.isMultiple(of: resolvedKVHeads) else {
             throw .modelConfigurationInvalid(path: path, reason: "attention_heads (\(attentionHeads)) must be divisible by kv_heads (\(resolvedKVHeads))")
         }
         if headDim == nil, !encoderDim.isMultiple(of: attentionHeads) {
             throw .modelConfigurationInvalid(path: path, reason: "encoder_dim (\(encoderDim)) must be divisible by attention_heads (\(attentionHeads)) when head_dim is omitted")
         }
-        guard resolvedHeadDim > 0, resolvedHeadDim.isMultiple(of: 2) else {
+        guard resolvedHeadDim > 0, resolvedHeadDim <= int32Max, resolvedHeadDim.isMultiple(of: 2) else {
             throw .modelConfigurationInvalid(path: path, reason: "audio encoder head_dim (\(resolvedHeadDim)) must be a positive even integer")
         }
-        guard kernelSize > 0, !kernelSize.isMultiple(of: 2), convKernelSize > 0, !convKernelSize.isMultiple(of: 2) else {
-            throw .modelConfigurationInvalid(path: path, reason: "audio encoder kernel sizes must be positive odd integers")
+        let (qDim, qOverflow) = attentionHeads.multipliedReportingOverflow(by: resolvedHeadDim)
+        let (kvDim, kvOverflow) = resolvedKVHeads.multipliedReportingOverflow(by: resolvedHeadDim)
+        guard !qOverflow, !kvOverflow, qDim <= int32Max, kvDim <= int32Max else {
+            throw .modelConfigurationInvalid(path: path, reason: "audio encoder attention projection dimensions exceed Int32.max")
+        }
+        guard kernelSize > 0, kernelSize <= int32Max, !kernelSize.isMultiple(of: 2),
+              convKernelSize > 0, convKernelSize <= int32Max, !convKernelSize.isMultiple(of: 2) else {
+            throw .modelConfigurationInvalid(path: path, reason: "audio encoder kernel sizes must be positive odd integers within Int32.max")
         }
     }
 
     private func validateAdaptorAndNorms(path: String) throws(BasaltError) {
-        if let blockCausalSize, blockCausalSize < 0 {
-            throw .modelConfigurationInvalid(path: path, reason: "block_causal_size must be non-negative")
+        let int32Max = Int(Int32.max)
+        if let blockCausalSize {
+            guard blockCausalSize >= 0, blockCausalSize <= int32Max else {
+                throw .modelConfigurationInvalid(path: path, reason: "block_causal_size must be in 0...\(int32Max)")
+            }
         }
-        guard adaptorDownsampleRate > 0, adaptorNumLayers >= 0, adaptorFfnDim > 0, windowSize > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "adaptor downsample_rate, ffn_dim, and window_size must be positive")
+        guard adaptorDownsampleRate > 0, adaptorDownsampleRate <= int32Max,
+              adaptorNumLayers >= 0, adaptorNumLayers <= Self.maxAdaptorLayers,
+              adaptorFfnDim > 0, adaptorFfnDim <= int32Max,
+              windowSize > 0, windowSize <= int32Max else {
+            throw .modelConfigurationInvalid(path: path, reason: "adaptor downsample_rate, layers, ffn_dim, and window_size out of bounds")
         }
-        if adaptorNumLayers > 0, resolvedAdaptorAttentionHeads <= 0 {
-            throw .modelConfigurationInvalid(path: path, reason: "adaptor_attention_heads must be positive when adaptor_num_layers > 0")
+        let (stride, strideOverflow) = adaptorDownsampleRate.multipliedReportingOverflow(by: 4)
+        let (adaptorIn, adaptorInOverflow) = encoderDim.multipliedReportingOverflow(by: adaptorDownsampleRate)
+        guard !strideOverflow, stride > 0, stride <= int32Max, !adaptorInOverflow, adaptorIn <= int32Max else {
+            throw .modelConfigurationInvalid(path: path, reason: "audio adaptor stride or input projection dimension exceeds Int32.max")
+        }
+        if adaptorNumLayers > 0, resolvedAdaptorAttentionHeads <= 0 || resolvedAdaptorAttentionHeads > int32Max {
+            throw .modelConfigurationInvalid(path: path, reason: "adaptor_attention_heads must be positive within Int32.max when adaptor_num_layers > 0")
         }
         guard rmsNormEps.isFinite, rmsNormEps > 0, ropeTheta.isFinite, ropeTheta > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "rms_norm_eps and rope_theta must be finite and positive")
@@ -130,6 +157,7 @@ public struct QwenAudioJevAudioConfig: Codable, Sendable, Equatable {
 }
 
 public struct QwenAudioJevTextConfig: Codable, Sendable, Equatable {
+    public static let maxHiddenLayers = 256
     private static let supportedTypes: Set<String> = ["qwen3_5_text", "qwen3_5", "qwen3_next"]
     private static let supportedLayerTypes: Set<String> = ["linear_attention", "full_attention"]
 
@@ -155,7 +183,12 @@ public struct QwenAudioJevTextConfig: Codable, Sendable, Equatable {
     public var attentionBias: Bool = false
     public var useCache: Bool = false
 
-    public var rotaryDim: Int { Int(Float(headDim) * partialRotaryFactor) }
+    public var rotaryDim: Int {
+        guard headDim > 0, partialRotaryFactor.isFinite, partialRotaryFactor > 0 else { return 0 }
+        let scaled = Double(headDim) * Double(partialRotaryFactor)
+        guard scaled.isFinite, scaled >= 0, scaled < Double(Int.max) else { return 0 }
+        return Int(scaled)
+    }
 
     public func isLinearLayer(at index: Int) -> Bool {
         if let layerTypes, index >= 0, index < layerTypes.count {
@@ -212,7 +245,8 @@ public struct QwenAudioJevTextConfig: Codable, Sendable, Equatable {
         vocabSize = try decodeOr(c, .vocabSize, 248_320)
         hiddenSize = try decodeOr(c, .hiddenSize, 1024)
         numHiddenLayers = try decodeOr(c, .numHiddenLayers, 24)
-        intermediateSize = try decodeOr(c, .intermediateSize, hiddenSize * 3)
+        let (defaultInter, interOverflow) = hiddenSize.multipliedReportingOverflow(by: 3)
+        intermediateSize = try decodeOr(c, .intermediateSize, interOverflow ? 0 : defaultInter)
         numAttentionHeads = try decodeOr(c, .numAttentionHeads, 8)
         numKeyValueHeads = try decodeOr(c, .numKeyValueHeads, 2)
         headDim = try decodeOr(c, .headDim, 256)
@@ -240,12 +274,13 @@ public struct QwenAudioJevTextConfig: Codable, Sendable, Equatable {
     }
 
     private func validateIdentityAndCoreDims(path: String) throws(BasaltError) {
+        let int32Max = Int(Int32.max)
         guard Self.supportedTypes.contains(modelType.lowercased()) else {
             throw .modelConfigurationInvalid(path: path, reason: "unsupported text_config model_type '\(modelType)'")
         }
         let positives = [vocabSize, hiddenSize, numHiddenLayers, intermediateSize, numAttentionHeads, numKeyValueHeads, headDim, maxPositionEmbeddings, fullAttentionInterval]
-        guard positives.allSatisfy({ $0 > 0 }) else {
-            throw .modelConfigurationInvalid(path: path, reason: "text_config dimensions must be positive")
+        guard positives.allSatisfy({ $0 > 0 && $0 <= int32Max }), numHiddenLayers <= Self.maxHiddenLayers else {
+            throw .modelConfigurationInvalid(path: path, reason: "text_config dimensions must be positive within Int32/layer bounds")
         }
         guard numAttentionHeads.isMultiple(of: numKeyValueHeads) else {
             throw .modelConfigurationInvalid(path: path, reason: "num_attention_heads must be divisible by num_key_value_heads")
@@ -262,9 +297,21 @@ public struct QwenAudioJevTextConfig: Codable, Sendable, Equatable {
     }
 
     private func validateLinearAndRoPE(path: String) throws(BasaltError) {
+        let int32Max = Int(Int32.max)
         let linearPositives = [linearNumKeyHeads, linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim, linearConvKernelDim]
-        guard linearPositives.allSatisfy({ $0 > 0 }), linearNumValueHeads.isMultiple(of: linearNumKeyHeads) else {
+        guard linearPositives.allSatisfy({ $0 > 0 && $0 <= int32Max }), linearNumValueHeads.isMultiple(of: linearNumKeyHeads) else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid linear_attention head or conv dimensions")
+        }
+        let (qDim, qOv) = numAttentionHeads.multipliedReportingOverflow(by: headDim)
+        let (q2Dim, q2Ov) = qDim.multipliedReportingOverflow(by: 2)
+        let (kvDim, kvOv) = numKeyValueHeads.multipliedReportingOverflow(by: headDim)
+        let (keyDim, keyOv) = linearNumKeyHeads.multipliedReportingOverflow(by: linearKeyHeadDim)
+        let (valDim, valOv) = linearNumValueHeads.multipliedReportingOverflow(by: linearValueHeadDim)
+        let (twoKey, twoKeyOv) = keyDim.multipliedReportingOverflow(by: 2)
+        let (qkvDim, qkvOv) = twoKey.addingReportingOverflow(valDim)
+        let derived = [qDim, q2Dim, kvDim, keyDim, valDim, twoKey, qkvDim]
+        guard !qOv, !q2Ov, !kvOv, !keyOv, !valOv, !twoKeyOv, !qkvOv, derived.allSatisfy({ $0 > 0 && $0 <= int32Max }) else {
+            throw .modelConfigurationInvalid(path: path, reason: "text_config projection dimensions exceed Int32.max")
         }
         guard rmsNormEps.isFinite, rmsNormEps > 0, ropeTheta.isFinite, ropeTheta > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "text_config rms_norm_eps and rope_theta must be finite and positive")

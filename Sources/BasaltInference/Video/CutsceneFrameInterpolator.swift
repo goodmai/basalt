@@ -131,11 +131,7 @@ private extension CutsceneFrameInterpolator {
                 details: "CutsceneFrameInterpolator requires T>=2, H>=4, W>=4, C==3, got [\(frameCount), \(height), \(width), \(channels)]"
             )
         }
-        guard MLX.all(MLX.isFinite(frames)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "CutsceneFrameInterpolator received non-finite frame values"
-            )
-        }
+        try CutsceneMasteringKernels.validateRealFinite(frames, caller: "CutsceneFrameInterpolator")
     }
 
     static func validateCrossfadeInput(
@@ -161,11 +157,7 @@ private extension CutsceneFrameInterpolator {
                 details: "crossfadeI2VLoop overlapFrames (\(overlapFrames)) must satisfy 1 <= overlapFrames <= T/2 (T=\(frameCount))"
             )
         }
-        guard MLX.all(MLX.isFinite(frames)).item(Bool.self) else {
-            throw .invalidRequestStructure(
-                details: "crossfadeI2VLoop received non-finite frame values"
-            )
-        }
+        try CutsceneMasteringKernels.validateRealFinite(frames, caller: "crossfadeI2VLoop")
     }
 }
 

@@ -212,7 +212,7 @@ public enum QATPromotionRunner {
         for (path, mod) in root.namedModules() {
             guard PVTuner.textBlockIndex(path) != nil,
                   let linear = mod as? Linear,
-                  !(mod is Quantized),
+                  !FullRankTrainer.isQuantizedModule(mod),
                   !(mod is QATLSQLinear),
                   linear.shape.1.isMultiple(of: config.groupSize) else {
                 continue

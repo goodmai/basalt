@@ -72,12 +72,17 @@ public final class Dory2ModelInner: Module {
         self._stateUpdate.wrappedValue = Dory2StateUpdate(config)
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?, plan: Dory2CachePlan) -> MLXArray {
+    func callAsFunction(
+        _ inputs: MLXArray,
+        cache: [any KVCache]?,
+        plan: Dory2CachePlan,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
         let loops = plan.recurrentLayerSlots.count
-        let steps = inputs.dim(1)
         var h = embedTokens(inputs)
         for index in 0 ..< config.nInputLayers {
             h = layers[index](h, cond: nil, cache: Self.slotCache(cache, plan.inputLayerSlots[index]))
+            if let probe { h = probe.residual(layer: index, h) }
         }
         let inputH = h
         var state = inputH
@@ -86,7 +91,7 @@ public final class Dory2ModelInner: Module {
             let cond = conds[loop ..< (loop + 1)]
             let entry = state + inputH
             var x = loop == 0 ? entry : loopSeam.entry(loopInput: entry, inputH: inputH, cond: cond)
-            x = runRecurrentLoop(x, loop: loop, steps: steps, cond: cond, cache: cache, plan: plan)
+            x = runRecurrentLoop(x, loop: loop, cond: cond, cache: cache, plan: plan, probe: probe)
             let updated = stateUpdate(state: state, newState: x, loopInput: entry)
             state = loopSeam.exit(state: state, newState: updated, cond: cond, loop: loop)
         }
@@ -94,8 +99,10 @@ public final class Dory2ModelInner: Module {
         let outputCond = conds[loops ..< (loops + 1)]
         let outStart = config.nInputLayers + config.nRecurrentLayers
         for local in 0 ..< config.nOutputLayers {
+            let layerIndex = outStart + local
             let layerCache = Self.slotCache(cache, plan.outputLayerSlots[local])
-            out = layers[outStart + local](out, cond: outputCond, cache: layerCache)
+            out = layers[layerIndex](out, cond: outputCond, cache: layerCache)
+            if let probe { out = probe.residual(layer: layerIndex, out) }
         }
         return normF(out)
     }
@@ -103,24 +110,24 @@ public final class Dory2ModelInner: Module {
     private func runRecurrentLoop(
         _ initial: MLXArray,
         loop: Int,
-        steps: Int,
         cond: MLXArray,
         cache: [any KVCache]?,
-        plan: Dory2CachePlan
+        plan: Dory2CachePlan,
+        probe: (any ForwardProbe)?
     ) -> MLXArray {
         var x = initial
+        let loops = plan.recurrentLayerSlots.count
         let slotRow = plan.recurrentLayerSlots[loop]
+        let stageCopy = config.recurrentKvCacheMode == .lastLoop && loop < loops - 1
         for local in 0 ..< config.nRecurrentLayers {
             let layerIndex = config.nInputLayers + local
             let layer = layers[layerIndex]
             let layerCache = Self.slotCache(cache, slotRow[local])
-            if config.recurrentKvCacheMode == .lastLoop,
-               loop > 0,
-               layer.layerKind == .fullAttention,
-               let layerCache {
-                _ = layerCache.trim(steps)
-            }
-            x = layer(x, cond: cond, cache: layerCache)
+            let activeCache: (any KVCache)? = (stageCopy && layer.layerKind == .fullAttention)
+                ? layerCache?.copy()
+                : layerCache
+            x = layer(x, cond: cond, cache: activeCache)
+            if let probe { x = probe.residual(layer: layerIndex, x) }
         }
         return x
     }
@@ -131,7 +138,7 @@ public final class Dory2ModelInner: Module {
     }
 }
 
-public final class Dory2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class Dory2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = Dory2Configuration.defaultModelType
     public static let modelTypes = Dory2Configuration.supportedModelTypes
     public static let supportedModelTypes = Dory2Configuration.supportedModelTypes
@@ -163,21 +170,69 @@ public final class Dory2Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
     public var loraLayers: [Module] { model.layers }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
-        forward(inputs, cache: cache, plan: cachePlan)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        forward(inputs, cache: cache, plan: cachePlan, probe: probe)
     }
 
     public func forward(_ inputs: MLXArray, cache: [any KVCache]?, numLoops: Int?) throws(BasaltError) -> MLXArray {
-        guard let numLoops, numLoops != configuration.nRecurrentLoops else {
-            return self(inputs, cache: cache)
+        guard inputs.ndim == 1 || inputs.ndim == 2 else {
+            throw .invalidRequestStructure(details: "dory2 forward expects 1D or 2D token ids, got ndim=\(inputs.ndim)")
         }
-        let plan = try configuration.cachePlan(numLoops: numLoops)
-        return forward(inputs, cache: cache, plan: plan)
+        let plan: Dory2CachePlan
+        if let numLoops, numLoops != configuration.nRecurrentLoops {
+            plan = try configuration.cachePlan(numLoops: numLoops)
+        } else {
+            plan = cachePlan
+        }
+        if let cache {
+            try Self.validateCache(cache, against: plan)
+        }
+        return forward(inputs, cache: cache, plan: plan, probe: currentBasaltForwardProbe)
     }
 
-    private func forward(_ inputs: MLXArray, cache: [any KVCache]?, plan: Dory2CachePlan) -> MLXArray {
+    private func forward(
+        _ inputs: MLXArray,
+        cache: [any KVCache]?,
+        plan: Dory2CachePlan,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
         let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
-        let hidden = model(ids, cache: cache, plan: plan)
+        let hidden = model(ids, cache: cache, plan: plan, probe: probe)
         return lmHead.map { $0(hidden) } ?? model.embedTokens.asLinear(hidden)
+    }
+
+    private static func validateCache(_ cache: [any KVCache], against plan: Dory2CachePlan) throws(BasaltError) {
+        guard cache.count == plan.slots.count else {
+            throw .invalidRequestStructure(
+                details: "dory2 cache slot count \(cache.count) does not match plan \(plan.slots.count)"
+            )
+        }
+        for (index, kind) in plan.slots.enumerated() {
+            let slotCache = cache[index]
+            switch kind {
+            case .linearAttention:
+                guard let mamba = slotCache as? MambaCache else {
+                    throw .invalidRequestStructure(
+                        details: "dory2 linear_attention cache slot \(index) requires fixed two-state MambaCache"
+                    )
+                }
+                let meta = mamba.metaState
+                guard meta.count >= 2, meta[0] == "2", meta[1] == "" || meta[1] == "0,1" else {
+                    throw .invalidRequestStructure(
+                        details: "dory2 linear_attention cache slot \(index) requires empty or complete two-state MambaCache"
+                    )
+                }
+            case .fullAttention:
+                if slotCache is ArraysCache || slotCache is CacheList || type(of: slotCache) == BaseKVCache.self {
+                    throw .invalidRequestStructure(
+                        details: "dory2 full_attention cache slot \(index) requires an attention-capable KVCache"
+                    )
+                }
+            }
+        }
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {

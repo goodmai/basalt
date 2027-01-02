@@ -1,4 +1,5 @@
 import BasaltCore
+import Darwin
 import Foundation
 
 extension LifecycleMCPServer {
@@ -57,7 +58,10 @@ extension LifecycleMCPServer {
     }
 
     private func scanTool(path: String) -> LifecycleMCPToolResult {
-        let url = URL(fileURLWithPath: path)
+        guard let containedPath = resolveContainedTarget(path, allowRootSelf: true) else {
+            return LifecycleMCPToolResult(payload: ["error": "path outside allowed roots", "path": path], isError: true)
+        }
+        let url = URL(fileURLWithPath: containedPath)
         let exists = FileManager.default.fileExists(atPath: url.path)
         guard exists else {
             return LifecycleMCPToolResult(payload: ["path": path, "role": "missing"], isError: true)
@@ -85,12 +89,15 @@ extension LifecycleMCPServer {
                 "requires": "confirm: true",
             ])
         }
-        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+        guard let containedPath = resolveContainedTarget(path, allowRootSelf: false) else {
+            return LifecycleMCPToolResult(payload: ["error": "path outside allowed roots", "path": path], isError: true)
+        }
+        guard FileManager.default.fileExists(atPath: containedPath) else {
             return LifecycleMCPToolResult(payload: ["error": "path not found", "path": path], isError: true)
         }
         do {
-            try FileManager.default.removeItem(atPath: path)
-            return LifecycleMCPToolResult(payload: ["removed": path])
+            try FileManager.default.removeItem(atPath: containedPath)
+            return LifecycleMCPToolResult(payload: ["removed": containedPath])
         } catch {
             return LifecycleMCPToolResult(payload: ["error": error.localizedDescription], isError: true)
         }
@@ -132,12 +139,97 @@ extension LifecycleMCPServer {
         ], isError: !sent)
     }
 
+    private enum BoundedLogRead {
+        case content(Data)
+        case oversized
+        case unavailable
+    }
+
+    private static let maxLogReadBytes = 1 * 1024 * 1024
+
     private func logsTool(lines: Int) -> LifecycleMCPToolResult {
-        guard let content = try? String(contentsOf: logFileURL, encoding: .utf8) else {
+        let clampedLines = min(max(1, lines), 2_000)
+        switch Self.readBoundedRegularLog(at: logFileURL, maxBytes: Self.maxLogReadBytes) {
+        case .unavailable:
             return LifecycleMCPToolResult(payload: ["lines": "", "path": logFileURL.path])
+        case .oversized:
+            return LifecycleMCPToolResult(
+                payload: [
+                    "error": "log file exceeds \(Self.maxLogReadBytes) byte redaction limit",
+                    "lines": "",
+                    "path": logFileURL.path,
+                ],
+                isError: true
+            )
+        case .content(let data):
+            let redacted = SecretRedactor.redact(String(decoding: data, as: UTF8.self))
+            let tail = Self.tailLines(redacted, limit: clampedLines)
+            return LifecycleMCPToolResult(payload: ["lines": tail, "path": logFileURL.path])
         }
-        let tail = content.split(separator: "\n", omittingEmptySubsequences: false).suffix(max(1, lines))
-        return LifecycleMCPToolResult(payload: ["lines": tail.joined(separator: "\n"), "path": logFileURL.path])
+    }
+
+    private static func tailLines(_ text: String, limit: Int) -> String {
+        guard !text.isEmpty else { return "" }
+        var parts = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if parts.last == "" {
+            parts.removeLast()
+        }
+        return parts.suffix(limit).joined(separator: "\n")
+    }
+
+    private func resolveContainedTarget(_ rawPath: String, allowRootSelf: Bool) -> String? {
+        guard !allowedRoots.isEmpty else { return nil }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0"), !trimmed.contains("\\") else { return nil }
+        guard !trimmed.split(separator: "/", omittingEmptySubsequences: false).contains("..") else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard !expanded.isEmpty, !expanded.contains("\0") else { return nil }
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        var st = stat()
+        if Darwin.lstat(standardized, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            return nil
+        }
+        let resolved = URL(fileURLWithPath: standardized).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalRoots = allowedRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        guard VerifyPathPolicy.isContained(resolved, under: canonicalRoots) else { return nil }
+        if !allowRootSelf, canonicalRoots.contains(resolved) { return nil }
+        return resolved
+    }
+
+    private static func readBoundedRegularLog(at url: URL, maxBytes: Int) -> BoundedLogRead {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return .unavailable }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return .unavailable }
+        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .oversized }
+        var out = Data()
+        out.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let want = min(buf.count, (maxBytes + 1) - out.count)
+            let n = Darwin.read(fd, &buf, want)
+            if n > 0 {
+                out.append(contentsOf: buf[0 ..< n])
+                if out.count > maxBytes {
+                    return .oversized
+                }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return .unavailable
+            }
+        }
+        var endStat = stat()
+        guard Darwin.fstat(fd, &endStat) == 0,
+              (endStat.st_mode & S_IFMT) == S_IFREG,
+              endStat.st_size <= Int64(maxBytes),
+              out.count <= maxBytes else {
+            return .oversized
+        }
+        return .content(out)
     }
 
     private func connectInfoTool(client: String) -> LifecycleMCPToolResult {

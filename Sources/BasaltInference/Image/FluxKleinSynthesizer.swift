@@ -389,7 +389,8 @@ extension FluxKleinSynthesizer {
             return try lookupOrBuildCachedReference(module: module, request: request)
         }
         let (refs, decodedMask) = try ImageRunnerCore.decodeReferencesAndMask(request: request)
-        let refLatents = refs.map { module.vae.encode($0) }
+        let (hLat, wLat) = ReferenceKVProjector.alignedLatentGrid(height: request.height, width: request.width, patchSize: config.patchSize)
+        let refLatents = ReferenceKVProjector.encodeAlignedRefLatents(refs, vae: module.vae, targetHeight: hLat, targetWidth: wLat)
         let refTok = ReferenceKVProjector.encodeRefPatchTokens(
             refLatents: refLatents, refPatchIn: module.refPatchIn, hiddenSize: config.hiddenSize
         )

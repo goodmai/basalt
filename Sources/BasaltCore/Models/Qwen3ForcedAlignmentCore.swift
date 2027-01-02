@@ -31,12 +31,15 @@ public enum Qwen3ForcedAlignmentCore {
         guard expectedWordCount >= 0 else {
             throw .invalidRequestStructure(details: "qwen3 forced alignment expectedWordCount must be non-negative")
         }
+        let (expectedTimestamps, overflow) = expectedWordCount.multipliedReportingOverflow(by: 2)
+        guard !overflow else {
+            throw .invalidRequestStructure(details: "qwen3 forced alignment expectedWordCount \(expectedWordCount) overflowed")
+        }
         var positions: [Int] = []
-        positions.reserveCapacity(expectedWordCount * 2)
+        positions.reserveCapacity(min(expectedTimestamps, inputIds.count))
         for (index, tokenId) in inputIds.enumerated() where tokenId == timestampTokenId {
             positions.append(index)
         }
-        let expectedTimestamps = expectedWordCount * 2
         guard positions.count == expectedTimestamps else {
             throw .invalidRequestStructure(
                 details: "qwen3 forced alignment expected \(expectedTimestamps) timestamp tokens for \(expectedWordCount) words, got \(positions.count)"
@@ -52,33 +55,13 @@ public enum Qwen3ForcedAlignmentCore {
         maxDurationMs: Double? = nil,
         classifyNum: Int? = nil
     ) throws(BasaltError) -> [Qwen3AlignedWordTimestamp] {
-        guard segmentTimeMs > 0, segmentTimeMs.isFinite else {
-            throw .invalidRequestStructure(details: "qwen3 forced alignment segmentTimeMs must be finite and positive")
-        }
-        if let maxDurationMs {
-            guard maxDurationMs >= 0, maxDurationMs.isFinite else {
-                throw .invalidRequestStructure(details: "qwen3 forced alignment maxDurationMs must be finite and non-negative")
-            }
-        }
-        if let classifyNum {
-            guard classifyNum > 0 else {
-                throw .invalidRequestStructure(details: "qwen3 forced alignment classifyNum must be positive")
-            }
-        }
-        let expectedCount = words.count * 2
-        guard classIndices.count == expectedCount else {
-            throw .invalidRequestStructure(
-                details: "qwen3 forced alignment expected \(expectedCount) class indices for \(words.count) words, got \(classIndices.count)"
-            )
-        }
-        for idx in classIndices {
-            guard idx >= 0 else {
-                throw .invalidRequestStructure(details: "qwen3 forced alignment received negative class index \(idx)")
-            }
-            if let classifyNum, idx >= classifyNum {
-                throw .invalidRequestStructure(details: "qwen3 forced alignment class index \(idx) exceeds classifyNum \(classifyNum)")
-            }
-        }
+        try validateDecodeInputs(
+            classIndices: classIndices,
+            words: words,
+            segmentTimeMs: segmentTimeMs,
+            maxDurationMs: maxDurationMs,
+            classifyNum: classifyNum
+        )
         guard !words.isEmpty else { return [] }
         let monotonic = repairMonotonic(classIndices)
         var aligned: [Qwen3AlignedWordTimestamp] = []
@@ -88,6 +71,9 @@ public enum Qwen3ForcedAlignmentCore {
             let endIdx = monotonic[2 * wordIndex + 1]
             var startMs = Double(startIdx) * segmentTimeMs
             var endMs = Double(endIdx) * segmentTimeMs
+            guard startMs.isFinite, endMs.isFinite else {
+                throw .invalidRequestStructure(details: "qwen3 forced alignment timestamp overflowed finite range")
+            }
             if let maxDurationMs {
                 startMs = min(startMs, maxDurationMs)
                 endMs = min(endMs, maxDurationMs)
@@ -102,6 +88,42 @@ public enum Qwen3ForcedAlignmentCore {
             ))
         }
         return aligned
+    }
+
+    private static func validateDecodeInputs(
+        classIndices: [Int],
+        words: [String],
+        segmentTimeMs: Double,
+        maxDurationMs: Double?,
+        classifyNum: Int?
+    ) throws(BasaltError) {
+        guard segmentTimeMs > 0, segmentTimeMs.isFinite else {
+            throw .invalidRequestStructure(details: "qwen3 forced alignment segmentTimeMs must be finite and positive")
+        }
+        if let maxDurationMs {
+            guard maxDurationMs >= 0, maxDurationMs.isFinite else {
+                throw .invalidRequestStructure(details: "qwen3 forced alignment maxDurationMs must be finite and non-negative")
+            }
+        }
+        if let classifyNum {
+            guard classifyNum > 0 else {
+                throw .invalidRequestStructure(details: "qwen3 forced alignment classifyNum must be positive")
+            }
+        }
+        let (expectedCount, countOverflow) = words.count.multipliedReportingOverflow(by: 2)
+        guard !countOverflow, classIndices.count == expectedCount else {
+            throw .invalidRequestStructure(
+                details: "qwen3 forced alignment expected \(expectedCount) class indices for \(words.count) words, got \(classIndices.count)"
+            )
+        }
+        for idx in classIndices {
+            guard idx >= 0 else {
+                throw .invalidRequestStructure(details: "qwen3 forced alignment received negative class index \(idx)")
+            }
+            if let classifyNum, idx >= classifyNum {
+                throw .invalidRequestStructure(details: "qwen3 forced alignment class index \(idx) exceeds classifyNum \(classifyNum)")
+            }
+        }
     }
 
     public static func repairMonotonic(_ values: [Int]) -> [Int] {
@@ -123,10 +145,11 @@ public enum Qwen3ForcedAlignmentCore {
             let right = anchors[pairIndex + 1]
             let span = right - left
             guard span > 1 else { continue }
-            let leftValue = values[left]
-            let delta = values[right] - leftValue
+            let leftValue = Int128(values[left])
+            let delta = Int128(values[right]) - leftValue
+            let wideSpan = Int128(span)
             for offset in 1 ..< span {
-                repaired[left + offset] = leftValue + (delta * offset) / span
+                repaired[left + offset] = Int(leftValue + (delta * Int128(offset)) / wideSpan)
             }
         }
         return repaired
@@ -214,10 +237,31 @@ public enum Qwen3ASRWeightKeyMapper {
         return rawKey
     }
 
+    public static func inferConv2dOIHWLayout(
+        shapesByCanonicalKey: [String: [Int]],
+        audioConfig: Qwen3ASRAudioConfig
+    ) -> Bool? {
+        let c = audioConfig.downsampleHiddenSize
+        if let shape = shapesByCanonicalKey["audio_tower.conv2d1.weight"], shape.count == 4 {
+            if shape == [c, 1, 3, 3] { return true }
+            if shape == [c, 3, 3, 1] { return false }
+        }
+        if c != 3 {
+            for key in ["audio_tower.conv2d2.weight", "audio_tower.conv2d3.weight"] {
+                if let shape = shapesByCanonicalKey[key], shape.count == 4 {
+                    if shape == [c, c, 3, 3] { return true }
+                    if shape == [c, 3, 3, c] { return false }
+                }
+            }
+        }
+        return nil
+    }
+
     public static func needsConv2dOIHWToOHWITranspose(
         canonicalKey: String,
         tensorShape: [Int],
-        audioConfig: Qwen3ASRAudioConfig
+        audioConfig: Qwen3ASRAudioConfig,
+        checkpointIsOIHW: Bool? = nil
     ) -> Bool {
         guard tensorShape.count == 4 else { return false }
         let c = audioConfig.downsampleHiddenSize
@@ -225,7 +269,9 @@ public enum Qwen3ASRWeightKeyMapper {
             return tensorShape == [c, 1, 3, 3]
         }
         if canonicalKey == "audio_tower.conv2d2.weight" || canonicalKey == "audio_tower.conv2d3.weight" {
-            return tensorShape == [c, c, 3, 3] && c != 3
+            guard tensorShape == [c, c, 3, 3] else { return false }
+            if c != 3 { return true }
+            return checkpointIsOIHW == true
         }
         return false
     }

@@ -50,7 +50,7 @@ public struct SelfRewriteSubspaceProtection: Sendable, Equatable {
                 minRetainedEnergyRatio: minRetainedEnergyRatio
             )
         }
-        let perModule = Dictionary(uniqueKeysWithValues: modulePaths.map { ($0, nullspace) })
+        let perModule = Dictionary(modulePaths.map { ($0, nullspace) }, uniquingKeysWith: { first, _ in first })
         return SelfRewriteSubspaceProtection(
             perModuleNullspaces: perModule,
             minRetainedEnergyRatio: minRetainedEnergyRatio
@@ -94,7 +94,7 @@ public struct SelfRewriteSubspaceProtection: Sendable, Equatable {
                 minRetainedEnergyRatio: minRetainedEnergyRatio
             )
         }
-        let perModule = Dictionary(uniqueKeysWithValues: modulePaths.map { ($0, nullspace) })
+        let perModule = Dictionary(modulePaths.map { ($0, nullspace) }, uniquingKeysWith: { first, _ in first })
         return SelfRewriteSubspaceProtection(
             perModuleNullspaces: perModule,
             minRetainedEnergyRatio: minRetainedEnergyRatio
@@ -307,9 +307,9 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
     ) {
         self.rules = rules
         self.calibArtifact = calibArtifact
-        self.scoreShiftLimit = max(1e-5, scoreShiftLimit)
-        self.maxFalseTriggerRate = max(0, maxFalseTriggerRate)
-        self.minPositiveRetentionRate = min(1, max(0, minPositiveRetentionRate))
+        self.scoreShiftLimit = scoreShiftLimit.isFinite ? max(1e-5, scoreShiftLimit) : 1e-5
+        self.maxFalseTriggerRate = maxFalseTriggerRate.isFinite ? max(0, maxFalseTriggerRate) : 0
+        self.minPositiveRetentionRate = minPositiveRetentionRate.isFinite ? min(1, max(0, minPositiveRetentionRate)) : 1.0
         self.checkName = checkName
     }
 
@@ -338,7 +338,7 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
 
         for rule in activeRules {
             let stats = try evaluateRule(rule, baseline: baseline, edited: edited, transform: transform, encode: encode)
-            maxDrift = max(maxDrift, stats.maxDrift)
+            maxDrift = mergeDrift(maxDrift, stats.maxDrift)
             totalPos += stats.totalPos
             retainedPos += stats.retainedPos
             totalNeg += stats.totalNeg
@@ -347,12 +347,11 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
 
         let retentionRate = totalPos > 0 ? Float(retainedPos) / Float(totalPos) : 1.0
         let falseTriggerRate = totalNeg > 0 ? Float(driftedNeg) / Float(totalNeg) : 0.0
-        let passed = maxDrift <= scoreShiftLimit
+        let passed = maxDrift.isFinite
+            && maxDrift <= scoreShiftLimit
             && retentionRate >= minPositiveRetentionRate
             && falseTriggerRate <= maxFalseTriggerRate
-        let satisfaction = passed
-            ? max(0.0, 1.0 - Double(maxDrift / scoreShiftLimit) * 0.5)
-            : max(0.0, min(0.49, 0.5 * Double(scoreShiftLimit / max(maxDrift, 1e-6))))
+        let satisfaction = localitySatisfaction(passed: passed, maxDrift: maxDrift)
         let detail = String(
             format: "maxDrift=%.5f limit=%.5f retention=%.2f falseTrigger=%.2f",
             maxDrift,
@@ -370,6 +369,16 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
         )
     }
 
+    private func localitySatisfaction(passed: Bool, maxDrift: Float) -> Double {
+        guard maxDrift.isFinite else { return 0.0 }
+        if passed {
+            return max(0.0, 1.0 - Double(maxDrift / scoreShiftLimit) * 0.5)
+        }
+        return max(0.0, min(0.49, 0.5 * Double(scoreShiftLimit / max(maxDrift, 1e-6))))
+    }
+}
+
+extension FactEditLocalityGate {
     private func evaluateRule(
         _ rule: FactEditRule,
         baseline: any LanguageModel,
@@ -389,7 +398,12 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
         for (baseVec, editVec) in zip(basePos, editPos) {
             let bScore = dotProduct(key, baseVec)
             let eScore = dotProduct(key, editVec)
-            maxDrift = max(maxDrift, abs(eScore - bScore))
+            let drift = abs(eScore - bScore)
+            guard bScore.isFinite, eScore.isFinite, drift.isFinite else {
+                maxDrift = .nan
+                continue
+            }
+            maxDrift = mergeDrift(maxDrift, drift)
             if eScore >= bScore - scoreShiftLimit {
                 retained += 1
             }
@@ -405,12 +419,22 @@ public struct FactEditLocalityGate: SelfRewriteLocalityGate {
             let bScore = dotProduct(key, baseVec)
             let eScore = dotProduct(key, editVec)
             let drift = abs(eScore - bScore)
-            maxDrift = max(maxDrift, drift)
+            guard bScore.isFinite, eScore.isFinite, drift.isFinite else {
+                maxDrift = .nan
+                driftedNeg += 1
+                continue
+            }
+            maxDrift = mergeDrift(maxDrift, drift)
             if drift > scoreShiftLimit {
                 driftedNeg += 1
             }
         }
         return (maxDrift, min(basePos.count, editPos.count), retained, min(baseNeg.count, editNeg.count), driftedNeg)
+    }
+
+    private func mergeDrift(_ lhs: Float, _ rhs: Float) -> Float {
+        guard lhs.isFinite, rhs.isFinite else { return .nan }
+        return max(lhs, rhs)
     }
 
     private func whitenedLastResidual(

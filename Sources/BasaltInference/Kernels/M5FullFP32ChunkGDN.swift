@@ -38,9 +38,12 @@ public enum M5FullFP32Guard {
         let m = lhs.dim(-2)
         let k = lhs.dim(-1)
         let n = rhs.dim(-1)
+        let totalBatch = batchShape.reduce(1, *)
+        guard totalBatch > 0, m > 0, k > 0, n > 0 else {
+            return MLXArray.zeros(batchShape + [m, n], dtype: lhs.dtype)
+        }
         let aFull = aBatch == batchShape ? lhs : broadcast(lhs, to: batchShape + [m, k])
         let bFull = bBatch == batchShape ? rhs : broadcast(rhs, to: batchShape + [k, n])
-        let totalBatch = max(1, batchShape.reduce(1, *))
         let aFlat = contiguous(aFull.reshaped(totalBatch, m, k))
         let bFlat = contiguous(bFull.reshaped(totalBatch, k, n))
         let idx = MLXArray((0 ..< totalBatch).map(UInt32.init), [totalBatch])
@@ -58,8 +61,8 @@ public enum M5FullFP32ChunkGDN {
             uint batch_id = threadgroup_position_in_grid.x;
             uint tid = thread_index_in_threadgroup;
             threadgroup float L_smem[C][C + 1];
-            const device float* a_ptr = a_in + batch_id * (C * C);
-            device float* t_ptr = t_out + batch_id * (C * C);
+            const device float* a_ptr = a_in + ulong(batch_id) * ulong(C * C);
+            device float* t_ptr = t_out + ulong(batch_id) * ulong(C * C);
 
             for (int r = 0; r < C; ++r) {
                 L_smem[r][tid] = (r > int(tid)) ? a_ptr[r * C + tid] : 0.0f;
@@ -96,9 +99,10 @@ public enum M5FullFP32ChunkGDN {
 
     public static func invertUnitLowerTriangularFP32(_ a: MLXArray) -> MLXArray {
         let f = a.dtype == .float32 ? a : a.asType(.float32)
+        guard f.size > 0 else { return MLXArray.zeros(f.shape, dtype: .float32) }
         let c = f.dim(-1)
         let batchDims = Array(f.shape.dropLast(2))
-        let total = max(1, batchDims.reduce(1, *))
+        let total = batchDims.reduce(1, *)
         if Device.defaultDevice() == .gpu && c == defaultChunkSize && total > 0 {
             let flat = contiguous(f.reshaped(total, c, c))
             let outputs = trilInvertKernel(
@@ -189,6 +193,12 @@ extension M5FullFP32ChunkGDN {
         _ inputs: ChunkedGDNInputs,
         forceFullFP32: Bool = false
     ) -> (MLXArray, MLXArray) {
+        let (batch, steps, dk) = (inputs.q.dim(0), inputs.q.dim(1), inputs.q.dim(3))
+        let (hv, dv) = (inputs.v.dim(2), inputs.v.dim(3))
+        guard batch > 0, steps > 0, hv > 0, dk > 0, dv > 0 else {
+            let state = inputs.state?.asType(.float32) ?? MLXArray.zeros([batch, hv, dv, dk], dtype: .float32)
+            return (MLXArray.zeros([batch, steps, hv, dv], dtype: inputs.q.dtype), state)
+        }
         let prep = prepare(inputs)
         let factors = computeWY(prep, forceFullFP32: forceFullFP32)
         return scanChunks(prep: prep, factors: factors, forceFullFP32: forceFullFP32)
@@ -200,8 +210,10 @@ extension M5FullFP32ChunkGDN {
         let c = defaultChunkSize
         let numChunks = max(1, (steps + c - 1) / c)
         let paddedT = numChunks * c
-        var gLog = (-exp(inputs.gates.aLog.asType(.float32))
+        let clampedALog = minimum(inputs.gates.aLog.asType(.float32), MLXArray(Float(80), dtype: .float32))
+        let rawGLog = (-exp(clampedALog)
             * softplus(inputs.gates.a.asType(.float32) + inputs.gates.dtBias.asType(.float32)))
+        var gLog = maximum(rawGLog, MLXArray(Float(-80), dtype: .float32))
         var beta = sigmoid(inputs.gates.b.asType(.float32))
         var qf = inputs.q.asType(.float32)
         var kf = inputs.k.asType(.float32)
@@ -243,12 +255,13 @@ extension M5FullFP32ChunkGDN {
 
     private static func computeWY(_ p: ChunkedGDNPrepared, forceFullFP32: Bool) -> ChunkedWYFactors {
         let c = defaultChunkSize
-        let eye = MLXArray.identity(c, dtype: .float32)
-        let causalMask = tril(MLXArray.ones([c, c], dtype: .float32), k: 0)
-        let strictMask = causalMask - eye
+        let causalBool = tril(MLXArray.ones([c, c], dtype: .float32), k: 0) .> Float(0)
+        let strictBool = tril(MLXArray.ones([c, c], dtype: .float32), k: -1) .> Float(0)
+        let zero = MLXArray(Float(0), dtype: .float32)
         let gDiff = p.gCum.expandedDimensions(axis: -1) - p.gCum.expandedDimensions(axis: -2)
-        let safeDecay = exp(minimum(gDiff * causalMask, MLXArray(Float(0), dtype: .float32))) * causalMask
-        let strictDecay = exp(minimum(gDiff * strictMask, MLXArray(Float(0), dtype: .float32))) * strictMask
+        let expClamped = exp(minimum(gDiff, zero))
+        let safeDecay = MLX.where(causalBool, expClamped, zero)
+        let strictDecay = MLX.where(strictBool, expClamped, zero)
 
         let kKT = M5FullFP32Guard.matmul(p.kChunks, p.kChunks.transposed(0, 1, 2, 4, 3), forceFullFP32: forceFullFP32)
         let aStrict = p.betaChunks.expandedDimensions(axis: -1) * kKT * strictDecay

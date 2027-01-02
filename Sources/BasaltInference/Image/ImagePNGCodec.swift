@@ -84,12 +84,17 @@ public enum ImagePNGCodec {
         guard dimensions.width > 0, dimensions.height > 0, channels == 3 || channels == 4 else {
             throw .invalidRequestStructure(details: "image codec: expected positive dimensions and 3 or 4 channels")
         }
-        let expectedCount = dimensions.width * dimensions.height * channels
+        let (pixelCount, pxOverflow) = dimensions.width.multipliedReportingOverflow(by: dimensions.height)
+        let (expectedCount, chOverflow) = pixelCount.multipliedReportingOverflow(by: channels)
+        let (bytesPerRow, rowOverflow) = dimensions.width.multipliedReportingOverflow(by: 4)
+        guard !pxOverflow, !chOverflow, !rowOverflow, pixelCount <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "image codec: dimensions \(dimensions.width)x\(dimensions.height) exceed capacity")
+        }
         guard pixels.count == expectedCount else {
             throw .invalidRequestStructure(details: "image codec: pixel count \(pixels.count) != \(expectedCount)")
         }
         let emitAlpha = channels == 4 && !forceOpaque && format != .jpeg
-        let packed = packRGBABytes(pixels, pixelCount: dimensions.width * dimensions.height, channels: channels, emitAlpha: emitAlpha)
+        let packed = packRGBABytes(pixels, pixelCount: pixelCount, channels: channels, emitAlpha: emitAlpha)
         let bitmapInfo = emitAlpha ? premultipliedRGBAInfo : opaqueRGBXInfo
         guard let provider = CGDataProvider(data: Data(packed) as CFData),
               let cgImage = CGImage(
@@ -97,7 +102,7 @@ public enum ImagePNGCodec {
                   height: dimensions.height,
                   bitsPerComponent: 8,
                   bitsPerPixel: 32,
-                  bytesPerRow: dimensions.width * 4,
+                  bytesPerRow: bytesPerRow,
                   space: srgbSpace,
                   bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
                   provider: provider,
@@ -129,21 +134,16 @@ public enum ImagePNGCodec {
         guard !data.isEmpty else {
             throw .invalidRequestStructure(details: "image codec: input bytes are not a valid decodable image")
         }
+        try validateRequestedTarget(targetWidth: targetWidth, targetHeight: targetHeight)
         try ImageInput.checkPixels(data)
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw .invalidRequestStructure(details: "image codec: input bytes are not a valid decodable image")
         }
+        try validateDecodedDimensions(width: image.width, height: image.height)
         let outW = targetWidth ?? image.width
         let outH = targetHeight ?? image.height
-        let pixelProduct = outW.multipliedReportingOverflow(by: outH)
-        guard outW > 0, outH > 0,
-              outW <= ImageInput.maxPixels,
-              outH <= ImageInput.maxPixels,
-              !pixelProduct.overflow,
-              pixelProduct.partialValue <= ImageInput.maxPixels else {
-            throw .invalidRequestStructure(details: "image codec: decoded target dimensions out of bounds")
-        }
+        try validateDecodedDimensions(width: outW, height: outH)
         return try renderBilinearRGBA(image, width: outW, height: outH)
     }
 }
@@ -291,5 +291,33 @@ extension ImagePNGCodec {
             pixels: floats,
             hasTransparency: sawTransparency
         )
+    }
+}
+
+private extension ImagePNGCodec {
+    static func validateRequestedTarget(targetWidth: Int?, targetHeight: Int?) throws(BasaltError) {
+        if let targetWidth {
+            guard targetWidth > 0, targetWidth <= ImageInput.maxPixels else {
+                throw .invalidRequestStructure(details: "image codec: decoded target dimensions out of bounds")
+            }
+        }
+        if let targetHeight {
+            guard targetHeight > 0, targetHeight <= ImageInput.maxPixels else {
+                throw .invalidRequestStructure(details: "image codec: decoded target dimensions out of bounds")
+            }
+        }
+        if let targetWidth, let targetHeight {
+            try validateDecodedDimensions(width: targetWidth, height: targetHeight)
+        }
+    }
+
+    static func validateDecodedDimensions(width: Int, height: Int) throws(BasaltError) {
+        let (pixels, pxOverflow) = width.multipliedReportingOverflow(by: height)
+        let (_, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard width > 0, height > 0,
+              !pxOverflow, !rowOverflow,
+              pixels <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "image codec: decoded target dimensions out of bounds")
+        }
     }
 }

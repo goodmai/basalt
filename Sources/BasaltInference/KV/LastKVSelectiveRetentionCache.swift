@@ -248,6 +248,7 @@ public final class LastKVSelectiveRetentionCache: KVCacheAttentionProtocol {
     private var pendingImportance: MLXArray?
     private var pendingScale: Float?
     private var pendingRestoredMeta: (seen: Int, evicted: Int, compactions: Int, positions: [Int])?
+    private var justSetStateCount: Int?
 
     public init(config: LastKVSelectiveRetentionConfig) {
         self.config = config
@@ -332,6 +333,7 @@ public final class LastKVSelectiveRetentionCache: KVCacheAttentionProtocol {
         totalSeenTokens -= removed
         keptPositions.removeLast(removed)
         if keptPositions.isEmpty { exact = KVCacheSimple() }
+        clearRestoreStaging()
         clearPendingImportanceSignals()
         return removed
     }
@@ -356,6 +358,7 @@ public final class LastKVSelectiveRetentionCache: KVCacheAttentionProtocol {
         cloned.pendingImportance = pendingImportance.map { stopGradient(MLX.contiguous($0)) }
         cloned.pendingScale = pendingScale
         cloned.pendingRestoredMeta = pendingRestoredMeta
+        cloned.justSetStateCount = justSetStateCount
         return cloned
     }
 }
@@ -393,7 +396,14 @@ extension LastKVSelectiveRetentionCache {
             return snap
         }
         set {
-            if newValue.isEmpty { resetToEmpty(); return }
+            if newValue.isEmpty {
+                let emptyMeta = pendingRestoredMeta.flatMap { $0.positions.isEmpty ? $0 : nil }
+                resetToEmpty()
+                if let emptyMeta {
+                    (totalSeenTokens, evictedTokens, compactions) = (emptyMeta.seen, emptyMeta.evicted, emptyMeta.compactions)
+                }
+                return
+            }
             guard newValue.count == 2, newValue[0].ndim == 4, newValue[1].ndim == 4,
                   newValue[0].shape[0 ..< 3] == newValue[1].shape[0 ..< 3],
                   newValue[0].dim(0) > 0, newValue[0].dim(1) > 0,
@@ -410,11 +420,11 @@ extension LastKVSelectiveRetentionCache {
             clearPendingImportanceSignals()
             latestPlan = nil
             if let pending = pendingRestoredMeta, pending.positions.count == count {
-                (keptPositions, totalSeenTokens, evictedTokens, compactions) = (pending.positions, pending.seen, pending.evicted, pending.compactions)
+                applyMeta(pending)
             } else {
                 (keptPositions, totalSeenTokens, evictedTokens, compactions) = (Array(0 ..< count), count, 0, 0)
+                (pendingRestoredMeta, justSetStateCount) = (nil, count)
             }
-            pendingRestoredMeta = nil
         }
     }
 
@@ -427,26 +437,31 @@ extension LastKVSelectiveRetentionCache {
             ]
         }
         set {
-            guard let parsed = parseMetaState(newValue) else { return }
-            let loadedCount = exact.offset
-            if loadedCount > 0 {
-                guard parsed.positions.count == loadedCount else { return }
-                (keptPositions, totalSeenTokens, evictedTokens, compactions) = (parsed.positions, parsed.seen, parsed.evicted, parsed.compactions)
-                pendingRestoredMeta = nil
-            } else if parsed.positions.isEmpty {
-                (keptPositions, totalSeenTokens, evictedTokens, compactions) = ([], parsed.seen, parsed.evicted, parsed.compactions)
-                pendingRestoredMeta = nil
+            guard let parsed = parseMetaState(newValue) else { clearRestoreStaging(); return }
+            if let awaitingCount = justSetStateCount, parsed.positions.count == awaitingCount {
+                applyMeta(parsed)
+            } else if exact.offset == 0, parsed.positions.isEmpty {
+                applyMeta(parsed)
             } else {
-                pendingRestoredMeta = parsed
+                (pendingRestoredMeta, justSetStateCount) = (parsed, nil)
             }
         }
+    }
+
+    private func applyMeta(_ meta: (seen: Int, evicted: Int, compactions: Int, positions: [Int])) {
+        (keptPositions, totalSeenTokens, evictedTokens, compactions) = (meta.positions, meta.seen, meta.evicted, meta.compactions)
+        clearRestoreStaging()
+    }
+
+    private func clearRestoreStaging() {
+        (pendingRestoredMeta, justSetStateCount) = (nil, nil)
     }
 
     private func resetToEmpty() {
         exact = KVCacheSimple()
         (keptPositions, totalSeenTokens, evictedTokens, compactions) = ([], 0, 0, 0)
         latestPlan = nil
-        pendingRestoredMeta = nil
+        clearRestoreStaging()
         clearPendingImportanceSignals()
     }
 
@@ -489,11 +504,9 @@ private extension LastKVSelectiveRetentionCache {
         importance: MLXArray?
     ) -> (MLXArray, MLXArray) {
         let (queuedQ, queuedImp, queuedScale) = (pendingQuery, pendingImportance, pendingScale)
-        pendingRestoredMeta = nil
+        clearRestoreStaging()
         clearPendingImportanceSignals()
-        guard keys.ndim == 4, values.ndim == 4,
-              keys.dim(2) > 0, keys.shape[0 ..< 3] == values.shape[0 ..< 3],
-              keys.dim(2) <= Int.max - totalSeenTokens else {
+        guard Self.hasValidUpdateShape(keys: keys, values: values, currentOffset: totalSeenTokens) else {
             let snap = state
             return snap.count == 2 ? (snap[0], snap[1]) : (keys, values)
         }
@@ -574,5 +587,13 @@ private extension LastKVSelectiveRetentionCache {
         return LastKVSelectiveRetentionScorer.scoreMiddleFromTailKeys(
             keys: handedKeys, middleRange: middleRange, recentWindow: config.recentWindow, observationWindow: config.observationWindow
         )
+    }
+
+    static func hasValidUpdateShape(keys: MLXArray, values: MLXArray, currentOffset: Int) -> Bool {
+        keys.ndim == 4 && values.ndim == 4
+            && keys.dim(0) > 0 && keys.dim(1) > 0 && keys.dim(2) > 0
+            && keys.dim(3) > 0 && values.dim(3) > 0
+            && keys.shape[0 ..< 3] == values.shape[0 ..< 3]
+            && keys.dim(2) <= Int.max - currentOffset
     }
 }

@@ -11,7 +11,7 @@ public struct DuplexAudioFrameChunker: Sendable, Equatable {
             max(AudioChunk.validSampleRateRange.lowerBound, sampleRate),
             AudioChunk.validSampleRateRange.upperBound
         )
-        self.frameSamples = max(1, frameSamples)
+        self.frameSamples = min(AudioChunk.validSampleRateRange.upperBound, max(1, frameSamples))
     }
 
     public mutating func push(_ samples: [Float], sourceRate: Int) -> [DuplexFrameInput] {
@@ -70,6 +70,11 @@ public struct DuplexAudioFrameChunker: Sendable, Equatable {
 }
 
 public actor SpeechPipelineDuplexSession: DuplexSpeechSession {
+    private enum WaiterSlot {
+        case pendingRegistration
+        case waiting(CheckedContinuation<Bool, any Error>)
+    }
+
     public let sampleRate: Int
     public let frameSamples: Int
     private let synthesizer: (any SpeechSynthesizer)?
@@ -79,7 +84,8 @@ public actor SpeechPipelineDuplexSession: DuplexSpeechSession {
     private var epoch: UInt64 = 0
     private var busy = false
     private var streaming = false
-    private var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
+    private var waiterOrder: [UInt64] = []
+    private var waiters: [UInt64: WaiterSlot] = [:]
     private var nextWaiterID: UInt64 = 1
 
     public init(
@@ -92,7 +98,7 @@ public actor SpeechPipelineDuplexSession: DuplexSpeechSession {
             max(AudioChunk.validSampleRateRange.lowerBound, sampleRate),
             AudioChunk.validSampleRateRange.upperBound
         )
-        self.frameSamples = max(1, frameSamples)
+        self.frameSamples = min(AudioChunk.validSampleRateRange.upperBound, max(1, frameSamples))
         self.synthesizer = synthesizer
         self.turnCore = VoiceTurnCore(config: turnConfig)
     }
@@ -175,10 +181,14 @@ public actor SpeechPipelineDuplexSession: DuplexSpeechSession {
         streaming = false
         epoch &+= 1
         turnCore.resetSession()
+        let order = waiterOrder
         let pending = waiters
+        waiterOrder.removeAll()
         waiters.removeAll()
-        for (_, cont) in pending {
-            cont.resume(throwing: BasaltError.modelNotLoaded)
+        for id in order {
+            if case .waiting(let cont) = pending[id] {
+                cont.resume(throwing: BasaltError.modelNotLoaded)
+            }
         }
     }
 }
@@ -193,6 +203,15 @@ extension SpeechPipelineDuplexSession {
         do {
             for try await chunk in stream {
                 guard !closed, callEpoch == epoch else { throw BasaltError.modelNotLoaded }
+                guard AudioChunk.validSampleRateRange.contains(chunk.sampleRate),
+                      let projected = AudioChunk.projectedSampleCount(
+                          inputSamples: chunk.samples.count,
+                          sourceRate: chunk.sampleRate,
+                          targetRate: sampleRate
+                      ),
+                      projected <= AudioChunk.maxResampledSamples - outputSamples.count else {
+                    throw BasaltError.inferenceError("duplex synthesizer chunk sample rate or buffer size out of bounds")
+                }
                 let aligned = chunk.sampleRate == sampleRate ? chunk.samples : chunk.resampled(to: sampleRate).samples
                 outputSamples.append(contentsOf: aligned)
             }
@@ -211,22 +230,33 @@ extension SpeechPipelineDuplexSession {
     }
 
     private func acquireTurn() async throws(BasaltError) {
+        guard !Task.isCancelled else { throw .cancelled }
         if !busy {
             busy = true
             return
         }
         let id = nextWaiterID
         nextWaiterID &+= 1
+        waiters[id] = .pendingRegistration
+        let acquired: Bool
         do {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            acquired = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Bool, any Error>) in
                     if closed {
+                        waiters.removeValue(forKey: id)
                         cont.resume(throwing: BasaltError.modelNotLoaded)
-                    } else if !busy {
-                        busy = true
-                        cont.resume()
+                    } else if case .pendingRegistration = waiters[id], !Task.isCancelled {
+                        if !busy {
+                            waiters.removeValue(forKey: id)
+                            busy = true
+                            cont.resume(returning: true)
+                        } else {
+                            waiterOrder.append(id)
+                            waiters[id] = .waiting(cont)
+                        }
                     } else {
-                        waiters.append((id, cont))
+                        waiters.removeValue(forKey: id)
+                        cont.resume(returning: false)
                     }
                 }
             } onCancel: {
@@ -234,25 +264,34 @@ extension SpeechPipelineDuplexSession {
             }
         } catch let err as BasaltError {
             throw err
+        } catch is CancellationError {
+            throw .cancelled
         } catch {
             throw .inferenceError(error.localizedDescription)
+        }
+        guard acquired else { throw .cancelled }
+        if Task.isCancelled {
+            releaseTurn()
+            throw .cancelled
         }
     }
 
     private func cancelWaiter(id: UInt64) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let (_, cont) = waiters.remove(at: idx)
-            cont.resume(throwing: CancellationError())
+        guard let slot = waiters.removeValue(forKey: id) else { return }
+        waiterOrder.removeAll { $0 == id }
+        if case .waiting(let cont) = slot {
+            cont.resume(returning: false)
         }
     }
 
     private func releaseTurn() {
-        while !waiters.isEmpty {
-            let (_, cont) = waiters.removeFirst()
+        while !waiterOrder.isEmpty {
+            let id = waiterOrder.removeFirst()
+            guard let slot = waiters.removeValue(forKey: id), case .waiting(let cont) = slot else { continue }
             if closed {
                 cont.resume(throwing: BasaltError.modelNotLoaded)
             } else {
-                cont.resume()
+                cont.resume(returning: true)
                 return
             }
         }

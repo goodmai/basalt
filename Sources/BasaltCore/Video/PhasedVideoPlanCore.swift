@@ -184,8 +184,14 @@ extension VideoGenerationRequest {
         guard (1 ... 2).contains(config.audioChannels) else {
             throw .invalidRequestStructure(details: "video: audio_channels must be 1 or 2")
         }
+        guard config.guidanceScale.isFinite, config.guidanceScale >= 0 else {
+            throw .invalidRequestStructure(details: "video: guidance_scale must be finite and non-negative")
+        }
         guard config.teacacheThreshold.isFinite, config.teacacheThreshold >= 0 else {
             throw .invalidRequestStructure(details: "video: teacache_threshold must be 0 or positive")
+        }
+        guard config.previewEverySteps >= 0 else {
+            throw .invalidRequestStructure(details: "video: preview_every_steps must be non-negative")
         }
         if let sta = config.staWindow, sta <= 0 {
             throw .invalidRequestStructure(details: "video: sta_window must be positive")

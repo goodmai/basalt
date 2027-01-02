@@ -60,6 +60,12 @@ extension HFExternalQuantImporter {
     }
 
     private static func validateMarlinScales(_ scales: MLXArray, geometry: MarlinGeometry, path: String) throws(BasaltError) {
+        guard scales.dtype == .float16 || scales.dtype == .bfloat16 || scales.dtype == .float32 else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "marlin scales must be float16, bfloat16, or float32, got \(scales.dtype)"
+            )
+        }
         let isValid2D = scales.ndim == 2 && scales.shape == geometry.scalesShape
         let isValid1D = scales.ndim == 1 && geometry.numGroups == 1 && scales.dim(0) == geometry.outFeatures
         guard isValid2D || isValid1D else {
@@ -80,9 +86,10 @@ extension HFExternalQuantImporter {
     }
 
     private static func readUInt32Words(_ array: MLXArray, label: String) throws(BasaltError) -> [UInt32] {
-        switch array.dtype {
-        case .uint32: return array.asArray(UInt32.self)
-        case .int32: return array.view(dtype: .uint32).asArray(UInt32.self)
+        let flat = contiguous(array)
+        switch flat.dtype {
+        case .uint32: return flat.asArray(UInt32.self)
+        case .int32: return flat.view(dtype: .uint32).asArray(UInt32.self)
         default:
             throw .modelConfigurationInvalid(path: label, reason: "expected int32/uint32 packed tensor, got \(array.dtype)")
         }
@@ -92,9 +99,32 @@ extension HFExternalQuantImporter {
         guard array.ndim == 1 else {
             throw .modelConfigurationInvalid(path: label, reason: "expected 1D index tensor, got \(array.shape)")
         }
-        switch array.dtype {
-        case .int32: return array.asArray(Int32.self)
-        case .int64, .uint32: return array.asType(.int32).asArray(Int32.self)
+        let flat = contiguous(array)
+        switch flat.dtype {
+        case .int32:
+            return flat.asArray(Int32.self)
+        case .int64:
+            let raw = flat.asArray(Int64.self)
+            var out: [Int32] = []
+            out.reserveCapacity(raw.count)
+            for value in raw {
+                guard let exact = Int32(exactly: value) else {
+                    throw .modelConfigurationInvalid(path: label, reason: "int64 index \(value) overflows Int32")
+                }
+                out.append(exact)
+            }
+            return out
+        case .uint32:
+            let raw = flat.asArray(UInt32.self)
+            var out: [Int32] = []
+            out.reserveCapacity(raw.count)
+            for value in raw {
+                guard let exact = Int32(exactly: value) else {
+                    throw .modelConfigurationInvalid(path: label, reason: "uint32 index \(value) overflows Int32")
+                }
+                out.append(exact)
+            }
+            return out
         default:
             throw .modelConfigurationInvalid(path: label, reason: "expected integer index tensor, got \(array.dtype)")
         }

@@ -141,7 +141,7 @@ extension MLXInferenceEngine {
         let autoPLE = !configuration.pleOnDisk && ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
             directory: directory, workingSetBudget: budget, kvBytes: kvBytes
         )
-        if let cale = try await CaleNativeLoader.loadCheckpointContainer(from: directory) { return cale }
+        if let cale = try await CaleNativeLoader.loadCheckpointContainer(from: directory, initialAlias: configuration.initialCaleCartridge) { return cale }
         if let special = try await loadNativeQuantizedContainer(
             from: directory, autoPLEOnDisk: autoPLE, workingSetBudget: budget, kvBytes: kvBytes,
             coResidentBytes: coResident

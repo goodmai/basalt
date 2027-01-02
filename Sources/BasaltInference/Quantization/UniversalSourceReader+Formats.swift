@@ -95,7 +95,7 @@ extension UniversalSourceReader {
         blockSize: (Int, Int) = (1, 32),
         dtype: DType = .bfloat16
     ) throws(BasaltError) -> MLXArray {
-        let vals = weight.dtype == .uint8 ? fromFP8(weight, dtype: .float32) : weight.asType(.float32)
+        let vals = weight.dtype == .uint8 ? fromFP8(weight, dtype: .float32) : weight.asType(.float32, stream: weight.dtype == .float64 ? .cpu : .default)
         let factor: MLXArray
         if scaleInv.dtype == .uint8 {
             let rawExp = scaleInv.asType(.float32)
@@ -105,9 +105,9 @@ extension UniversalSourceReader {
                 pow(Float(2.0), rawExp - Float(127.0))
             )
         } else {
-            factor = scaleInv.asType(.float32)
+            factor = scaleInv.asType(.float32, stream: scaleInv.dtype == .float64 ? .cpu : .default)
         }
-        return try blockwiseMultiply(vals, factor: factor, blockSize: blockSize).asType(dtype)
+        return try blockwiseMultiply(vals, factor: factor, blockSize: blockSize).asType(dtype, stream: dtype == .float64 ? .cpu : .default)
     }
 
     private static func blockwiseMultiply(

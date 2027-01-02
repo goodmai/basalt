@@ -1,5 +1,6 @@
 import AVFoundation
 import BasaltCore
+import CoreMedia
 import Foundation
 import VideoToolbox
 
@@ -66,8 +67,12 @@ public struct CutsceneVideoEncodingProfile: Sendable, Equatable, Codable {
         guard width > 0, height > 0 else {
             throw .invalidRequestStructure(details: "cutscene video profile: width and height must be positive")
         }
-        guard fps > 0 else {
-            throw .invalidRequestStructure(details: "cutscene video profile: fps must be positive")
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixels <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "cutscene video profile: dimensions \(width)x\(height) exceed capacity")
+        }
+        guard fps > 0, CMTimeScale(exactly: fps) != nil else {
+            throw .invalidRequestStructure(details: "cutscene video profile: fps must be positive and fit CMTimeScale")
         }
         guard bitRate > 0 else {
             throw .invalidRequestStructure(details: "cutscene video profile: bitRate must be positive")

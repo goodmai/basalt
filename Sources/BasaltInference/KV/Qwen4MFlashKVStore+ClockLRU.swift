@@ -44,6 +44,7 @@ extension Qwen4MFlashKVStore {
                 let cell = Int(qids[rowBase + c])
                 if cell < 0 { continue }
                 let b = cell / config.blockCells
+                guard b >= 0, b < layers[layer].blkToSlot.count else { continue }
                 if b == prevB { continue }
                 prevB = b
                 let s = Int(layers[layer].blkToSlot[b])
@@ -61,6 +62,7 @@ extension Qwen4MFlashKVStore {
     }
 
     func fetchMissingBlocks(layer: Int, missBlocks: [Int]) throws(BasaltError) {
+        defer { clearPendingMissSentinels(layer: layer, missBlocks: missBlocks) }
         guard missBlocks.count <= config.hotBlockCount else {
             throw .inferenceHardwareFailure(reason: "mflashkv: miss blocks (\(missBlocks.count)) exceed hot pool (\(config.hotBlockCount))")
         }
@@ -72,6 +74,7 @@ extension Qwen4MFlashKVStore {
     }
 
     func fetchMissingBlocksParallel(layer: Int, missBlocks: [Int]) async throws(BasaltError) {
+        defer { clearPendingMissSentinels(layer: layer, missBlocks: missBlocks) }
         guard missBlocks.count <= config.hotBlockCount else {
             throw .inferenceHardwareFailure(reason: "mflashkv: miss blocks (\(missBlocks.count)) exceed hot pool (\(config.hotBlockCount))")
         }
@@ -80,6 +83,12 @@ extension Qwen4MFlashKVStore {
         for s in plan.zeroSlots { pools[layer].zeroSlot(s, config: config) }
         if !plan.readJobs.isEmpty { try await executeJobsParallel(plan.readJobs) }
         stats.misses += UInt64(plan.readJobs.count)
+    }
+
+    private func clearPendingMissSentinels(layer: Int, missBlocks: [Int]) {
+        for b in missBlocks where b >= 0 && b < layers[layer].blkToSlot.count && layers[layer].blkToSlot[b] == -2 {
+            layers[layer].blkToSlot[b] = -1
+        }
     }
 
     private func prepareMissJobs(
@@ -115,7 +124,12 @@ extension Qwen4MFlashKVStore {
             for c in 0 ..< width {
                 let cell = Int(qids[rowBase + c])
                 if cell < 0 { continue }
-                let s = Int(layers[layer].blkToSlot[cell / config.blockCells])
+                let b = cell / config.blockCells
+                guard b >= 0, b < layers[layer].blkToSlot.count else {
+                    qids[rowBase + c] = -1
+                    continue
+                }
+                let s = Int(layers[layer].blkToSlot[b])
                 guard s >= 0 else {
                     qids[rowBase + c] = -1
                     continue

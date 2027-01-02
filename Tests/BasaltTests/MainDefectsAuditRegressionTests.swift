@@ -306,7 +306,7 @@ extension MainDefectsAuditRegressionTests {
         let dq = BasaltMetalSubstrate.cpuMXFP4QuantDequantBlock32(block)
         #expect(dq[0] == 6.0)
         #expect(dq[1] == 2.0)
-        #expect(dq[2] == 0.5)
+        #expect(dq[2] == 0.0)
 
         let out = SpecTrAndResidualRaceMetal.verifyCPU(
             targetLogits: [[10, 0], [0, 10]],

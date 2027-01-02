@@ -97,29 +97,48 @@ public enum MoEExpertGrafter {
         var backups: [MoEExpertGraftBackup] = []
         var layerManifests: [ExpertGraftLayerManifest] = []
         var baseExpertCount = 0
-        for site in sites {
-            let result = try graftLayer(site: site, experts: experts, mode: mode, in: model)
-            baseExpertCount = result.baseExpertCount
-            backups.append(result.backup)
-            layerManifests.append(result.manifest)
-        }
-        MLXInferenceEngine.settle(model)
-        eval(model)
-        let manifest: ExpertGraftManifest
         do {
+            for site in sites {
+                let result = try graftLayer(site: site, experts: experts, mode: mode, in: model)
+                baseExpertCount = result.baseExpertCount
+                backups.append(result.backup)
+                layerManifests.append(result.manifest)
+            }
+            MLXInferenceEngine.settle(model)
+            eval(model)
             let baseNames = (0 ..< baseExpertCount).map { "expert_\($0)" }
             let scope = try ExpertGraftScope(
                 baseExpertCount: baseExpertCount,
                 graftedExpertCount: experts.count,
                 baseBucketNames: baseNames,
                 graftedBucketNames: experts.map(\.domainName))
-            manifest = try ExpertGraftManifest(
+            let manifest = try ExpertGraftManifest(
                 scope: scope, trainedScaleRule: trainedScaleRule,
                 layers: layerManifests, reversible: true)
+            return MoEExpertGraftHandle(manifest: manifest, backups: backups)
+        } catch let error as BasaltError {
+            rollbackBestEffort(backups, in: model)
+            throw error
         } catch {
+            rollbackBestEffort(backups, in: model)
             throw .invalidRequestStructure(details: "manifest build failed: \(error)")
         }
-        return MoEExpertGraftHandle(manifest: manifest, backups: backups)
+    }
+
+    private static func rollbackBestEffort(_ backups: [MoEExpertGraftBackup], in model: Module) {
+        guard !backups.isEmpty else { return }
+        for backup in backups.reversed() {
+            restoreLayerBackup(backup, in: model)
+        }
+        MLXInferenceEngine.settle(model)
+        eval(model)
+    }
+
+    private static func restoreLayerBackup(_ backup: MoEExpertGraftBackup, in model: Module) {
+        _ = try? MLXInferenceEngine.replace(backup.routerPath, with: backup.routerModule, in: model)
+        _ = try? MLXInferenceEngine.replace(backup.gateProjPath, with: backup.gateProjModule, in: model)
+        _ = try? MLXInferenceEngine.replace(backup.upProjPath, with: backup.upProjModule, in: model)
+        _ = try? MLXInferenceEngine.replace(backup.downProjPath, with: backup.downProjModule, in: model)
     }
 
     public static func expandTSLAJEPARouter(
@@ -135,16 +154,8 @@ public enum MoEExpertGrafter {
                 details: "TS-LAJEPA router has \(dec.weight.dim(0)) rows, expected \(expansion.baseCount)")
         }
         let expanded = try buildExpandedRouter(decoded: dec, graftCount: expansion.graftedCount, mode: mode)
-        let router: Linear
-        if let ql = baseRouter as? QuantizedLinear,
-           let direct = try QuantizedProjectionCodec.appendQuantizedLinearRows(
-            base: ql, newRows: expanded.newRows, mergedBias: expanded.bias, scale: scale) {
-            router = direct
-        } else {
-            router = try QuantizedProjectionCodec.encodeLinear(
-                weight: expanded.weight, bias: expanded.bias, scale: scale,
-                quantSpec: dec.quantSpec, targetDType: dec.originalDType)
-        }
+        let router = try encodeExpandedRouter(
+            baseRouter: baseRouter, expanded: expanded, decoded: dec, scale: scale)
         let layerManifest = ExpertGraftLayerManifest(
             layerIndex: 0,
             routerPath: "ts_lajepa.router",
@@ -196,13 +207,8 @@ public enum MoEExpertGrafter {
 }
 
 extension MoEExpertGrafter {
-    private static func graftLayer(
-        site: MoELayerSite,
-        experts: [SwiGLUExpertBundle],
-        mode: RouterGraftMode,
-        in model: Module
-    ) throws(BasaltError) -> (baseExpertCount: Int, backup: MoEExpertGraftBackup, manifest: ExpertGraftLayerManifest) {
-        let backup = MoEExpertGraftBackup(
+    private static func captureLayerBackup(for site: MoELayerSite) throws(BasaltError) -> MoEExpertGraftBackup {
+        MoEExpertGraftBackup(
             routerPath: site.routerPath,
             routerModule: QuantizedProjectionCodec.cloneLinearSnapshot(site.router),
             gateProjPath: "\(site.switchPrefix).gate_proj",
@@ -211,6 +217,15 @@ extension MoEExpertGrafter {
             upProjModule: try QuantizedProjectionCodec.cloneSwitchSnapshot(site.upProj),
             downProjPath: "\(site.switchPrefix).down_proj",
             downProjModule: try QuantizedProjectionCodec.cloneSwitchSnapshot(site.downProj))
+    }
+
+    private static func graftLayer(
+        site: MoELayerSite,
+        experts: [SwiGLUExpertBundle],
+        mode: RouterGraftMode,
+        in model: Module
+    ) throws(BasaltError) -> (baseExpertCount: Int, backup: MoEExpertGraftBackup, manifest: ExpertGraftLayerManifest) {
+        let backup = try captureLayerBackup(for: site)
 
         let decRouter = try QuantizedProjectionCodec.decodeLinear(site.router)
         let decGate = try QuantizedProjectionCodec.decodeSwitch(site.gateProj)
@@ -222,27 +237,28 @@ extension MoEExpertGrafter {
         }
 
         let newGate = try appendExpertsToSwitch(
-            original: site.gateProj, decoded: decGate, weights: experts.map(\.gateWeight), biases: experts.map(\.gateBias))
+            original: site.gateProj, decoded: decGate, weights: experts.map(\.gateWeight),
+            biases: experts.map(\.gateBias), projectionName: "gate_proj")
         let newUp = try appendExpertsToSwitch(
-            original: site.upProj, decoded: decUp, weights: experts.map(\.upWeight), biases: experts.map(\.upBias))
+            original: site.upProj, decoded: decUp, weights: experts.map(\.upWeight),
+            biases: experts.map(\.upBias), projectionName: "up_proj")
         let newDown = try appendExpertsToSwitch(
-            original: site.downProj, decoded: decDown, weights: experts.map(\.downWeight), biases: experts.map(\.downBias))
+            original: site.downProj, decoded: decDown, weights: experts.map(\.downWeight),
+            biases: experts.map(\.downBias), projectionName: "down_proj")
         let expandedRouter = try buildExpandedRouter(decoded: decRouter, graftCount: experts.count, mode: mode)
-        let newRouter: Linear
-        if let ql = site.router as? QuantizedLinear,
-           let direct = try QuantizedProjectionCodec.appendQuantizedLinearRows(
-            base: ql, newRows: expandedRouter.newRows, mergedBias: expandedRouter.bias, scale: 1.0) {
-            newRouter = direct
-        } else {
-            newRouter = try QuantizedProjectionCodec.encodeLinear(
-                weight: expandedRouter.weight, bias: expandedRouter.bias,
-                scale: 1.0, quantSpec: decRouter.quantSpec, targetDType: decRouter.originalDType)
-        }
+        let newRouter = try encodeExpandedRouter(
+            baseRouter: site.router, expanded: expandedRouter, decoded: decRouter, scale: 1.0)
 
-        try MLXInferenceEngine.replace(site.routerPath, with: newRouter, in: model)
-        try MLXInferenceEngine.replace("\(site.switchPrefix).gate_proj", with: newGate, in: model)
-        try MLXInferenceEngine.replace("\(site.switchPrefix).up_proj", with: newUp, in: model)
-        try MLXInferenceEngine.replace("\(site.switchPrefix).down_proj", with: newDown, in: model)
+        do {
+            try MLXInferenceEngine.replace(site.routerPath, with: newRouter, in: model)
+            try MLXInferenceEngine.replace("\(site.switchPrefix).gate_proj", with: newGate, in: model)
+            try MLXInferenceEngine.replace("\(site.switchPrefix).up_proj", with: newUp, in: model)
+            try MLXInferenceEngine.replace("\(site.switchPrefix).down_proj", with: newDown, in: model)
+        } catch {
+            restoreLayerBackup(backup, in: model)
+            MLXInferenceEngine.settle(model)
+            throw error
+        }
 
         let manifest = ExpertGraftLayerManifest(
             layerIndex: site.layerIndex,
@@ -261,30 +277,30 @@ extension MoEExpertGrafter {
         original: SwitchLinear,
         decoded: DecodedSwitchProjection,
         weights: [MLXArray],
-        biases: [MLXArray?]
+        biases: [MLXArray?],
+        projectionName: String
     ) throws(BasaltError) -> SwitchLinear {
+        guard biases.count == weights.count else {
+            throw .invalidRequestStructure(
+                details: "\(projectionName) bias count \(biases.count) != weight count \(weights.count)")
+        }
         let outDims = decoded.weight.dim(1)
         let inDims = decoded.weight.dim(2)
         var stackedWeights: [MLXArray] = []
         stackedWeights.reserveCapacity(weights.count)
-        for w in weights {
-            guard w.shape == [outDims, inDims] else {
-                throw .invalidRequestStructure(details: "grafted expert weight shape \(w.shape) != [\(outDims), \(inDims)]")
-            }
-            stackedWeights.append(w.asType(.float32))
+        for (index, weight) in weights.enumerated() {
+            stackedWeights.append(try convertDonorTensorToFloat32(
+                weight,
+                expectedShape: [outDims, inDims],
+                label: "\(projectionName) expert[\(index)] weight"))
         }
+        let mergedB = try buildMergedSwitchBias(
+            decodedBias: decoded.bias,
+            baseExpertCount: decoded.weight.dim(0),
+            outDims: outDims,
+            biases: biases,
+            projectionName: projectionName)
         let appendedW = MLX.stacked(stackedWeights, axis: 0)
-        let hasAnyBias = decoded.bias != nil || biases.contains { $0 != nil }
-        let mergedB: MLXArray?
-        if hasAnyBias {
-            let baseB = decoded.bias ?? MLXArray.zeros([decoded.weight.dim(0), outDims], dtype: .float32)
-            let extraB = biases.map { b -> MLXArray in
-                b?.asType(.float32) ?? MLXArray.zeros([outDims], dtype: .float32)
-            }
-            mergedB = concatenated([baseB, MLX.stacked(extraB, axis: 0)], axis: 0)
-        } else {
-            mergedB = nil
-        }
         if let qsw = original as? QuantizedSwitchLinear,
            let direct = try QuantizedProjectionCodec.appendQuantizedSwitchExperts(
             base: qsw, appendedWeights: appendedW, mergedBias: mergedB, scale: decoded.scale) {
@@ -295,10 +311,36 @@ extension MoEExpertGrafter {
             weight: mergedW, bias: mergedB, scale: decoded.scale,
             quantSpec: decoded.quantSpec, targetDType: decoded.originalDType)
     }
+
+    private static func buildMergedSwitchBias(
+        decodedBias: MLXArray?,
+        baseExpertCount: Int,
+        outDims: Int,
+        biases: [MLXArray?],
+        projectionName: String
+    ) throws(BasaltError) -> MLXArray? {
+        guard decodedBias != nil || biases.contains(where: { $0 != nil }) else {
+            return nil
+        }
+        var extraB: [MLXArray] = []
+        extraB.reserveCapacity(biases.count)
+        for (index, bias) in biases.enumerated() {
+            if let bias {
+                extraB.append(try convertDonorTensorToFloat32(
+                    bias,
+                    expectedShape: [outDims],
+                    label: "\(projectionName) expert[\(index)] bias"))
+            } else {
+                extraB.append(MLXArray.zeros([outDims], dtype: .float32))
+            }
+        }
+        let baseB = decodedBias ?? MLXArray.zeros([baseExpertCount, outDims], dtype: .float32)
+        return concatenated([baseB, MLX.stacked(extraB, axis: 0)], axis: 0)
+    }
 }
 
 extension MoEExpertGrafter {
-    private struct ExpandedRouterWeights {
+    fileprivate struct ExpandedRouterWeights {
         let weight: MLXArray
         let newRows: MLXArray
         let bias: MLXArray?
@@ -350,10 +392,19 @@ extension MoEExpertGrafter {
             let bias = MLXArray.full([graftCount], values: MLXArray(suppressionBias, dtype: .float32))
             return (rows, bias, Double(suppressionBias))
         case .scaleMatched(let donorRows, let donorBias, let suppressionBias):
+            guard suppressionBias.isFinite else {
+                throw .invalidRequestStructure(details: "scaleMatched suppressionBias must be finite")
+            }
             guard donorRows.shape == [graftCount, hidden] else {
                 throw .invalidRequestStructure(details: "donorRows shape \(donorRows.shape) != [\(graftCount), \(hidden)]")
             }
+            guard isSupportedRealFloatDType(donorRows.dtype) else {
+                throw .invalidRequestStructure(details: "donorRows has unsupported dtype \(donorRows.dtype)")
+            }
             let donorDoubles = QuantizedProjectionCodec.toDoubles(donorRows)
+            guard donorDoubles.allSatisfy(\.isFinite) else {
+                throw .invalidRequestStructure(details: "scaleMatched donorRows must be finite")
+            }
             let scaledDoubles: [Double]
             do {
                 scaledDoubles = try HARCRouterCalibrator.scaleMatchRouterRows(
@@ -362,19 +413,93 @@ extension MoEExpertGrafter {
             } catch {
                 throw .invalidRequestStructure(details: "router scale match failed: \(error)")
             }
-            let rows = QuantizedProjectionCodec.fromDoubles(scaledDoubles, shape: [graftCount, hidden])
-            let extraBias: MLXArray?
-            if let donorBias {
-                guard donorBias.shape == [graftCount] else {
-                    throw .invalidRequestStructure(details: "donorBias shape \(donorBias.shape) != [\(graftCount)]")
-                }
-                extraBias = donorBias.asType(.float32) + MLXArray(suppressionBias, dtype: .float32)
-            } else if suppressionBias != 0 {
-                extraBias = MLXArray.full([graftCount], values: MLXArray(suppressionBias, dtype: .float32))
-            } else {
-                extraBias = nil
+            guard scaledDoubles.allSatisfy({ $0.isFinite && Float($0).isFinite }) else {
+                throw .invalidRequestStructure(details: "scaleMatched router rows produced non-finite values")
             }
+            let rows = QuantizedProjectionCodec.fromDoubles(scaledDoubles, shape: [graftCount, hidden])
+            let extraBias = try buildScaleMatchedBias(
+                donorBias: donorBias, graftCount: graftCount, suppressionBias: suppressionBias)
             return (rows, extraBias, Double(suppressionBias))
         }
+    }
+
+    private static func buildScaleMatchedBias(
+        donorBias: MLXArray?,
+        graftCount: Int,
+        suppressionBias: Float
+    ) throws(BasaltError) -> MLXArray? {
+        if let donorBias {
+            let donorBias32 = try convertDonorTensorToFloat32(
+                donorBias,
+                expectedShape: [graftCount],
+                label: "donorBias")
+            let combined = donorBias32 + MLXArray(suppressionBias, dtype: .float32)
+            let hasBad = (isNaN(combined) .|| isInf(combined)).any()
+            eval(hasBad)
+            guard !hasBad.item(Bool.self) else {
+                throw .invalidRequestStructure(details: "scaleMatched combined bias contains non-finite values")
+            }
+            return combined
+        }
+        if suppressionBias != 0 {
+            return MLXArray.full([graftCount], values: MLXArray(suppressionBias, dtype: .float32))
+        }
+        return nil
+    }
+}
+
+private extension MoEExpertGrafter {
+    static func isSupportedRealFloatDType(_ dtype: DType) -> Bool {
+        switch dtype {
+        case .float16, .bfloat16, .float32, .float64:
+            true
+        default:
+            false
+        }
+    }
+
+    static func encodeExpandedRouter(
+        baseRouter: Linear,
+        expanded: ExpandedRouterWeights,
+        decoded: DecodedLinearProjection,
+        scale: Float
+    ) throws(BasaltError) -> Linear {
+        if let ql = baseRouter as? QuantizedLinear,
+           let direct = try QuantizedProjectionCodec.appendQuantizedLinearRows(
+            base: ql, newRows: expanded.newRows, mergedBias: expanded.bias, scale: scale) {
+            return direct
+        }
+        return try QuantizedProjectionCodec.encodeLinear(
+            weight: expanded.weight, bias: expanded.bias, scale: scale,
+            quantSpec: decoded.quantSpec, targetDType: decoded.originalDType)
+    }
+
+    static func convertDonorTensorToFloat32(
+        _ tensor: MLXArray,
+        expectedShape: [Int],
+        label: String
+    ) throws(BasaltError) -> MLXArray {
+        guard tensor.shape == expectedShape else {
+            throw .invalidRequestStructure(details: "\(label) shape \(tensor.shape) != \(expectedShape)")
+        }
+        let cast: MLXArray
+        switch tensor.dtype {
+        case .float16, .bfloat16, .float32:
+            cast = tensor.asType(.float32)
+        case .float64:
+            cast = Device.withDefaultDevice(.cpu) {
+                let f32 = tensor.asType(.float32)
+                eval(f32)
+                return f32
+            }
+        default:
+            throw .invalidRequestStructure(details: "\(label) has unsupported dtype \(tensor.dtype)")
+        }
+        let hasBad = (isNaN(cast) .|| isInf(cast)).any()
+        eval(hasBad)
+        guard !hasBad.item(Bool.self) else {
+            throw .invalidRequestStructure(details: "\(label) contains non-finite values")
+        }
+        return cast
     }
 }

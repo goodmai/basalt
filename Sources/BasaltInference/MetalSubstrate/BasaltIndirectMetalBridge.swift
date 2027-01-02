@@ -174,10 +174,9 @@ public actor BasaltIndirectMetalBridge {
         guard let buf = device.makeBuffer(length: safeLen, options: opts) else {
             throw .deviceUnavailable
         }
+        memset(buf.contents(), 0, safeLen)
         if let initialData, !initialData.isEmpty {
             _ = initialData.withUnsafeBytes { memcpy(buf.contents(), $0.baseAddress!, min(safeLen, initialData.count)) }
-        } else {
-            memset(buf.contents(), 0, safeLen)
         }
         if let rs = residencySet {
             rs.addAllocation(buf)
@@ -250,6 +249,8 @@ public actor BasaltIndirectMetalBridge {
         guard let cb = queue.makeCommandBufferWithUnretainedReferences(),
               let enc = cb.makeComputeCommandEncoder(dispatchType: .concurrent)
         else { throw BasaltMetalDispatchError.deviceUnavailable }
+        var ended = false
+        defer { if !ended { enc.endEncoding() } }
         var curPSO: MTLComputePipelineState?
         for (idx, d) in dispatches.enumerated() {
             if idx > 0, barrierBetween {
@@ -258,6 +259,7 @@ public actor BasaltIndirectMetalBridge {
             try encodeIndirectDispatch(d, enc: enc, curPSO: &curPSO)
         }
         enc.endEncoding()
+        ended = true
         cb.commit()
         return try BasaltMetalSafety.spinThenWait(commandBuffer: cb)
     }
@@ -266,7 +268,14 @@ public actor BasaltIndirectMetalBridge {
 extension BasaltIndirectMetalBridge {
     public func buildICB(commands: [ICBCommandSpec]) throws -> ICBHandle {
         var maxBinds = 1
-        for cmd in commands { maxBinds = max(maxBinds, cmd.buffers.count) }
+        for cmd in commands {
+            for binding in cmd.buffers {
+                guard binding.index >= 0 else {
+                    throw BasaltMetalDispatchError.commandBufferFailed(reason: "negative ICB buffer index \(binding.index)")
+                }
+                maxBinds = max(maxBinds, binding.index + 1)
+            }
+        }
         let desc = MTLIndirectCommandBufferDescriptor()
         desc.commandTypes = .concurrentDispatch
         desc.inheritBuffers = false

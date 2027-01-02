@@ -96,7 +96,7 @@ public final class AliceAIKDACache: KVCache {
 
     public func copy() -> any KVCache {
         let copied = AliceAIKDACache()
-        copied.slots = slots
+        copied.slots = slots.map { $0.map { stopGradient(contiguous($0)) } }
         copied.offset = offset
         return copied
     }

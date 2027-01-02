@@ -97,7 +97,8 @@ public final class PagedExpertArena {
     }
 
     public func writeExpertBytes(expert: Int, chunk: Int, page16k: Int, bytes: [UInt8]) {
-        guard chunk >= 0, chunk < chunkBuffers.count,
+        guard expert >= 0, expert < table.expertCount,
+              chunk >= 0, chunk < chunkBuffers.count,
               page16k >= 0, page16k < table.pagesPerChunk
         else { return }
         let dstOffset = page16k * PagedExpertArenaTable.pageSizeBytes

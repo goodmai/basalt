@@ -245,10 +245,16 @@ public struct CaleCartridgesController: Sendable {
 
     public let control: CaleCartridgesControl?
     public let allowedOrigins: Set<String>
+    let listener: RESTListenerPort?
 
     public init(control: CaleCartridgesControl?, allowedOrigins: [String] = []) {
+        self.init(control: control, allowedOrigins: allowedOrigins, listener: nil)
+    }
+
+    init(control: CaleCartridgesControl?, allowedOrigins: [String] = [], listener: RESTListenerPort?) {
         self.control = control
         self.allowedOrigins = Set(allowedOrigins.compactMap { RequestGuardMiddleware.parseOrigin($0)?.origin })
+        self.listener = listener
     }
 
     package func add(to group: RouterGroup<BasicRequestContext>) {
@@ -305,11 +311,26 @@ private extension CaleCartridgesController {
     }
 
     func validateOrigin(_ request: Request, path: String) -> Response? {
+        if let fetchField = HTTPField.Name("Sec-Fetch-Site"),
+           request.headers[values: fetchField].contains(where: {
+               $0.trimmingCharacters(in: .whitespaces).lowercased() == "cross-site"
+           }) {
+            return ProviderErrorResponse.response(
+                for: BasaltError.authenticationFailed(details: "cale: cross-site request rejected for cartridge mutation"),
+                path: path
+            )
+        }
         let origins = request.headers[values: .origin]
         guard !origins.isEmpty else { return nil }
-        guard origins.count == 1,
-              let parsed = RequestGuardMiddleware.parseOrigin(origins[0]),
-              RequestGuardMiddleware.loopbackHosts.contains(parsed.host) || allowedOrigins.contains(parsed.origin) else {
+        guard origins.count == 1, let parsed = RequestGuardMiddleware.parseOrigin(origins[0]) else {
+            return ProviderErrorResponse.response(
+                for: BasaltError.authenticationFailed(details: "cale: request origin rejected for cartridge mutation"),
+                path: path
+            )
+        }
+        let loopbackAllowed = RequestGuardMiddleware.loopbackHosts.contains(parsed.host)
+            && (listener?.matches(parsed.port) ?? true)
+        guard loopbackAllowed || allowedOrigins.contains(parsed.origin) else {
             return ProviderErrorResponse.response(
                 for: BasaltError.authenticationFailed(details: "cale: request origin rejected for cartridge mutation"),
                 path: path

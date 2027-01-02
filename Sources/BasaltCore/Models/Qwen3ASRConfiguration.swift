@@ -13,6 +13,9 @@ public struct Qwen3ASRAudioConfig: Sendable, Equatable {
         "qwen3_omni_audio_encoder",
     ]).union(QwenAudio4Variant.audioTowerCompatibleModelTypes)
 
+    public static let maxEncoderLayers = 256
+    public static let maxAudioTensorElements = 64_000_000
+
     public var modelType: String = "qwen3_asr_encoder"
     public var numMelBins: Int = 128
     public var downsampleHiddenSize: Int = 480
@@ -57,7 +60,7 @@ public struct Qwen3ASRAudioConfig: Sendable, Equatable {
 
     public static func convOutputLength(_ inputLength: Int) -> Int {
         guard inputLength > 0 else { return 0 }
-        return (inputLength + 1) / 2
+        return (inputLength - 1) / 2 + 1
     }
 
     public static func convOutputLength3(_ inputLength: Int) -> Int {
@@ -82,20 +85,43 @@ public struct Qwen3ASRAudioConfig: Sendable, Equatable {
         return self
     }
 
+    private static func checkedBoundedProduct(
+        _ lhs: Int,
+        _ rhs: Int,
+        label: String,
+        path: String
+    ) throws(BasaltError) -> Int {
+        let (prod, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard !overflow, prod > 0, prod <= maxAudioTensorElements, prod <= Int(Int32.max) else {
+            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio \(label) exceeds per-tensor element budget")
+        }
+        return prod
+    }
+
     private func validateGeometry(path: String) throws(BasaltError) {
-        guard numMelBins >= 8, downsampleHiddenSize > 0, dModel > 0, outputDim > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio requires num_mel_bins >= 8 and positive conv/model/output dimensions")
+        let int32Max = Int(Int32.max)
+        guard numMelBins >= 8, numMelBins <= int32Max,
+              downsampleHiddenSize > 0, downsampleHiddenSize <= int32Max,
+              dModel > 0, dModel <= int32Max,
+              outputDim > 0, outputDim <= int32Max,
+              encoderFfnDim > 0, encoderFfnDim <= int32Max else {
+            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio requires num_mel_bins >= 8 and positive Int32-bounded conv/model/ffn/output dimensions")
         }
         guard dModel.isMultiple(of: 2) else {
             throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio d_model (\(dModel)) must be even for sinusoidal positional embeddings")
         }
-        guard encoderLayers > 0, encoderAttentionHeads > 0, dModel.isMultiple(of: encoderAttentionHeads), encoderFfnDim > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio requires positive encoder_layers, encoder_ffn_dim, and d_model divisible by encoder_attention_heads")
+        guard encoderLayers > 0, encoderLayers <= Self.maxEncoderLayers,
+              encoderAttentionHeads > 0, encoderAttentionHeads <= int32Max,
+              dModel.isMultiple(of: encoderAttentionHeads) else {
+            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio requires encoder_layers in 1...\(Self.maxEncoderLayers) and d_model divisible by encoder_attention_heads")
         }
-        let (convOutDim, overflow) = downsampleHiddenSize.multipliedReportingOverflow(by: downsampledMelBins)
-        guard !overflow, convOutDim > 0 else {
-            throw .modelConfigurationInvalid(path: path, reason: "qwen3_asr audio conv_out dimension overflowed")
-        }
+        let convOutDim = try Self.checkedBoundedProduct(downsampleHiddenSize, downsampledMelBins, label: "conv_out_input_dim", path: path)
+        let convSquare = try Self.checkedBoundedProduct(downsampleHiddenSize, downsampleHiddenSize, label: "conv2d channels", path: path)
+        _ = try Self.checkedBoundedProduct(convSquare, 9, label: "conv2d kernel", path: path)
+        _ = try Self.checkedBoundedProduct(dModel, convOutDim, label: "conv_out", path: path)
+        _ = try Self.checkedBoundedProduct(dModel, dModel, label: "self_attn", path: path)
+        _ = try Self.checkedBoundedProduct(dModel, encoderFfnDim, label: "ffn", path: path)
+        _ = try Self.checkedBoundedProduct(outputDim, dModel, label: "projector", path: path)
     }
 
     private func validateWindowsAndActivation(path: String) throws(BasaltError) {

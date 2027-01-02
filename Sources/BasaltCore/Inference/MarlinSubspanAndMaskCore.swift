@@ -339,8 +339,8 @@ public struct MarlinLoopCacheState: Sendable, Equatable {
         guard validSlots.contains(virtualSlots) else {
             throw .invalidRequestStructure(details: "marlin loop cache virtualSlots must be in \(validSlots), got \(virtualSlots)")
         }
-        guard !bosCount.addingReportingOverflow(virtualSlots).overflow else {
-            throw .invalidRequestStructure(details: "marlin loop cache bosCount + virtualSlots overflow")
+        guard bosCount <= Int(Int32.max) - virtualSlots else {
+            throw .invalidRequestStructure(details: "marlin loop cache bosCount + virtualSlots exceeds Int32.max")
         }
         (self.numLayers, self.bosCount, self.virtualSlots) = (numLayers, bosCount, virtualSlots)
         self.layerSequenceLengths = Array(repeating: 0, count: numLayers)
@@ -381,8 +381,10 @@ public struct MarlinLoopCacheState: Sendable, Equatable {
         if let ratio = rmsScalingRatio, !ratio.isFinite || ratio < 0 {
             throw .invalidRequestStructure(details: "marlin loop cache rmsScalingRatio must be finite and >= 0")
         }
-        if let latency = prefillLatencyMs, !latency.isFinite || latency < 0 {
-            throw .invalidRequestStructure(details: "marlin loop cache prefillLatencyMs must be finite and >= 0")
+        if let latency = prefillLatencyMs {
+            guard latency.isFinite, latency >= 0, (self.prefillLatencyMs + latency).isFinite else {
+                throw .invalidRequestStructure(details: "marlin loop cache prefillLatencyMs must be finite and >= 0")
+            }
         }
     }
 

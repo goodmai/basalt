@@ -32,8 +32,13 @@ extension QKClipController {
         return cloned
     }
 
+    private static func isQuantizedProjection(_ module: any UnaryLayer) -> Bool {
+        if module is any Quantized { return true }
+        return FullRankTrainer.isQuantizedModule(module)
+    }
+
     static func isPlainDenseProjection(_ module: any UnaryLayer) -> Bool {
-        !(module is any Quantized)
+        !isQuantizedProjection(module)
             && !(module is LoRALayer)
             && !(module is ParameterEfficientLayer)
             && !(module is OFTAdapterLayer)
@@ -48,7 +53,7 @@ extension QKClipController {
         let layers = attentionLayers(of: model)
         let denseNoNorm = layers.filter { $0.components.qNorm == nil && $0.components.kNorm == nil }
         guard !denseNoNorm.isEmpty,
-              denseNoNorm.allSatisfy({ !($0.components.qProj is any Quantized) && !($0.components.kProj is any Quantized) }) else {
+              denseNoNorm.allSatisfy({ !isQuantizedProjection($0.components.qProj) && !isQuantizedProjection($0.components.kProj) }) else {
             return defaultKeys
         }
         let filtered = defaultKeys.filter { key in
@@ -129,7 +134,7 @@ extension QKClipController {
         if c.qNorm != nil || c.kNorm != nil {
             return hasWeightParameter(c.qNorm) || hasWeightParameter(c.kNorm)
         }
-        return !(c.qProj is any Quantized) && !(c.kProj is any Quantized)
+        return !isQuantizedProjection(c.qProj) && !isQuantizedProjection(c.kProj)
     }
 
     private static func trainableTargetModules(for layer: QKAttentionLayer) -> [Module]? {

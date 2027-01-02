@@ -156,6 +156,10 @@ enum MoEWeightedSumMSL {
         inline int mws_load_i(P ptr, ulong idx) {
             return int(ptr[idx]);
         }
+
+        inline bool mws_is_finite(float x) {
+            return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+        }
         """
 
     static let denseSource = """
@@ -181,7 +185,7 @@ enum MoEWeightedSumMSL {
                 ev_buf[j] = mws_load_f(experts, e_batch_base + ku * d_u + d);
             }
             for (int j = 0; j < chunk; ++j) {
-                if (isfinite(wk_buf[j]) && isfinite(ev_buf[j])) {
+                if (mws_is_finite(wk_buf[j]) && mws_is_finite(ev_buf[j])) {
                     acc = fma(wk_buf[j], ev_buf[j], acc);
                 }
             }
@@ -217,7 +221,7 @@ enum MoEWeightedSumMSL {
                 ev_buf[j] = (e_idx >= 0 && e_idx < E) ? mws_load_f(expert_table, ulong(e_idx) * d_u + d) : 0.0f;
             }
             for (int j = 0; j < chunk; ++j) {
-                if (idx_buf[j] >= 0 && idx_buf[j] < E && isfinite(wk_buf[j]) && isfinite(ev_buf[j])) {
+                if (idx_buf[j] >= 0 && idx_buf[j] < E && mws_is_finite(wk_buf[j]) && mws_is_finite(ev_buf[j])) {
                     acc = fma(wk_buf[j], ev_buf[j], acc);
                 }
             }

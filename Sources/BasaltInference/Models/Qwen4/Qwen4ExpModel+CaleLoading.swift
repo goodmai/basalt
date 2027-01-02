@@ -10,20 +10,25 @@ enum CaleLoadScope: Sendable {
 }
 
 extension CaleNativeLoader {
-    static func cartridgeLayout(for verifiedFile: URL, under root: URL) throws(BasaltError) -> CaleLoadedLayout? {
+    static func cartridgeLayout(for verifiedFile: URL, under root: URL, entry: CaleCartridgeEntry? = nil) throws(BasaltError) -> CaleLoadedLayout? {
         let canonicalFile = verifiedFile.resolvingSymlinksInPath().standardizedFileURL
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let parent = canonicalFile.deletingLastPathComponent()
         for directory in parent.path == canonicalRoot.path ? [parent] : [parent, canonicalRoot] {
             guard isCaleCheckpointDirectory(directory) else { continue }
-            let layout = try inspectLayout(at: directory)
+            let layout = try inspectSingleLayout(at: directory)
             guard layout.weightFileURLs.contains(where: {
                 $0.resolvingSymlinksInPath().standardizedFileURL.path == canonicalFile.path
             }) else { continue }
-            guard layout.weightFileURLs.count == 1, !layout.manifest.layers.isEmpty else {
+            if let entry, entry.packedShards != nil {
+                try layout.verifyReadout(for: entry)
+            } else if layout.weightFileURLs.count != 1 {
+                throw invalid(verifiedFile.path, "cale: expert swaps require one file or a verified pack")
+            }
+            guard !layout.manifest.layers.isEmpty else {
                 throw .modelConfigurationInvalid(
                     path: verifiedFile.path,
-                    reason: "cale: a live expert swap requires a single verified cartridge file with expert layers"
+                    reason: "cale: a live expert swap requires expert layers"
                 )
             }
             return layout
@@ -241,6 +246,12 @@ public extension Qwen4ExpModel {
         configuration: Qwen4ExpConfiguration? = nil
     ) throws(BasaltError) -> (model: Qwen4ExpModel, payload: CaleLoadedPayload, summary: CaleAttachmentSummary) {
         let layout = try CaleNativeLoader.inspectLayout(at: directory)
+        return try loadCale(from: directory, configuration: configuration, verified: layout)
+    }
+
+    internal static func loadCale(
+        from directory: URL, configuration: Qwen4ExpConfiguration?, verified layout: CaleLoadedLayout
+    ) throws(BasaltError) -> (model: Qwen4ExpModel, payload: CaleLoadedPayload, summary: CaleAttachmentSummary) {
         let resolvedConfig = try resolveCaleConfiguration(explicit: configuration, directory: directory, layout: layout)
         let raw = layout.format == .coldStandaloneRCMBF16v2 && layout.manifest.layers.isEmpty
         let payload = raw
@@ -259,8 +270,9 @@ public extension Qwen4ExpModel {
                 let summary = try model.installRawCore(payload, from: directory)
                 return (model, payload, summary)
             }
-            try model.applyCaleBackboneWeights(payload)
+            let diskKeys = try model.applyCaleBackboneWeights(payload)
             let summary = try model.applyCalePayload(payload)
+            try model.installCaleDiskPlaceholders(diskKeys, store: payload.pleRowStore, summary: summary)
             return (model, payload, summary)
         } catch {
             payload.close()
@@ -391,7 +403,7 @@ private extension Qwen4ExpModel {
         return CalePLEPlan(attachIndex: targetIdx, detachIndices: [])
     }
 
-    func applyCaleBackboneWeights(_ payload: CaleLoadedPayload) throws(BasaltError) {
+    func applyCaleBackboneWeights(_ payload: CaleLoadedPayload) throws(BasaltError) -> Set<String> {
         let rawWeights = payload.backboneWeights
         let schedule = payload.layout.schedule
         var filtered: [String: MLXArray] = [:]
@@ -403,14 +415,42 @@ private extension Qwen4ExpModel {
         }
         let sanitized = sanitize(weights: filtered)
         let replaced = payload.bucketedLayers.keys.map { "model.layers.\($0).mlp.switch_mlp." }
+        var diskKeys = Set<String>()
         for (key, _) in parameters().flattened() where sanitized[key] == nil {
             if replaced.contains(where: { key.hasPrefix($0) }) { continue }
             if schedule.isPLEStandaloneOff, key.contains(".ple.") { continue }
-            if payload.pleRowStore != nil, ModelFitAnalyzer.isSSDResidentPLEKey(key) { continue }
+            if payload.pleRowStore != nil, ModelFitAnalyzer.isSSDResidentPLEKey(key) {
+                diskKeys.insert(key)
+                continue
+            }
             throw .weightsCorrupted(path: configuration.base.modelType, reason: "missing Cale backbone parameter \(key)")
         }
         do { try update(parameters: ModuleParameters.unflattened(sanitized), verify: [.shapeMismatch]) }
         catch { throw .weightsCorrupted(path: configuration.base.modelType, reason: "failed to apply Cale backbone weights: \(error.localizedDescription)") }
+        return diskKeys
+    }
+
+    func installCaleDiskPlaceholders(
+        _ keys: Set<String>, store: NGramRowStore?, summary: CaleAttachmentSummary
+    ) throws(BasaltError) {
+        guard !keys.isEmpty else { return }
+        guard let store, let index = summary.pleAttachedLayerIndices.first,
+              model.attachedRowStoreLayers.contains(index), let block = model.layers[index].ple else {
+            throw .weightsCorrupted(path: configuration.base.modelType, reason: "Missing Cale PLE row store")
+        }
+        var placeholders: [String: MLXArray] = [:]
+        NGramRowStore.collectPLEPlaceholders(
+            layerIdx: index, dtype: store.index.outputDType,
+            named: ["model.layers.\(index).ple": block], into: &placeholders
+        )
+        if let key = keys.first(where: { placeholders[$0] == nil }) {
+            throw .weightsCorrupted(path: configuration.base.modelType, reason: "No Cale PLE row store for \(key)")
+        }
+        for (key, weight) in parameters().flattened() where placeholders[key] != nil {
+            guard weight.shape == [1], weight.dtype == store.index.outputDType else {
+                throw .weightsCorrupted(path: configuration.base.modelType, reason: "Cale PLE table still resident at \(key)")
+            }
+        }
     }
 }
 

@@ -102,7 +102,7 @@ package enum InjectedBiasLoader {
                 globalScale: ql.globalScale
             )
         }
-        guard !(leaf is Quantized), let linear = leaf as? Linear, linear.bias == nil else { return nil }
+        guard !FullRankTrainer.isQuantizedModule(leaf), let linear = leaf as? Linear, linear.bias == nil else { return nil }
         return Linear(weight: linear.weight, bias: MLXArray.zeros([linear.shape.0], dtype: linear.weight.dtype))
     }
 

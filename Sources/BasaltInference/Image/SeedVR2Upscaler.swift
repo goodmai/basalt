@@ -227,6 +227,7 @@ public actor SeedVR2OneStepUpscaler: ImageSynthesizer {
         tileSize: Int? = nil,
         overlap: Int? = nil
     ) throws(BasaltError) -> (pixels: [Float], shape: [Int]) {
+        try Self.validatePixelShape(shape, count: pixels.count)
         let out = try upscaleTensor(
             MLXArray(pixels, shape),
             scaleFactor: scaleFactor,
@@ -245,14 +246,9 @@ public actor SeedVR2OneStepUpscaler: ImageSynthesizer {
         overlap: Int? = nil
     ) throws(BasaltError) -> MLXArray {
         guard let module else { throw .modelNotLoaded }
-        guard [1, 2, 4].contains(scaleFactor) else {
-            throw .invalidRequestStructure(details: "seedvr2: scaleFactor must be 1, 2 or 4")
-        }
         let squeezeOut = image.ndim == 3
         let nhwc = squeezeOut ? image[.newAxis] : image
-        guard nhwc.ndim == 4, nhwc.dim(0) == 1, nhwc.dim(3) == 3 || nhwc.dim(3) == 4 else {
-            throw .invalidRequestStructure(details: "seedvr2: expected [H,W,C] or [1,H,W,C] with C in {3,4}")
-        }
+        try Self.validateUpscaleTensor(nhwc, scaleFactor: scaleFactor)
         if scaleFactor == 1 {
             return squeezeOut ? nhwc[0] : nhwc
         }
@@ -327,6 +323,45 @@ public actor SeedVR2OneStepUpscaler: ImageSynthesizer {
 }
 
 extension SeedVR2OneStepUpscaler {
+    static func validatePixelShape(_ shape: [Int], count: Int) throws(BasaltError) {
+        guard shape.count == 3 || shape.count == 4 else {
+            throw .invalidRequestStructure(details: "seedvr2: expected 3D [H,W,C] or 4D [1,H,W,C] shape")
+        }
+        var total = 1
+        for dim in shape {
+            guard dim >= 1 else {
+                throw .invalidRequestStructure(details: "seedvr2: shape dimensions must be positive, got \(shape)")
+            }
+            let (next, overflow) = total.multipliedReportingOverflow(by: dim)
+            guard !overflow else {
+                throw .invalidRequestStructure(details: "seedvr2: shape \(shape) overflows element count")
+            }
+            total = next
+        }
+        guard total == count else {
+            throw .invalidRequestStructure(details: "seedvr2: pixel count \(count) does not match shape \(shape)")
+        }
+    }
+
+    static func validateUpscaleTensor(_ nhwc: MLXArray, scaleFactor: Int) throws(BasaltError) {
+        guard [1, 2, 4].contains(scaleFactor) else {
+            throw .invalidRequestStructure(details: "seedvr2: scaleFactor must be 1, 2 or 4")
+        }
+        guard nhwc.ndim == 4, nhwc.dim(0) == 1, nhwc.dim(1) >= 1, nhwc.dim(2) >= 1,
+              nhwc.dim(3) == 3 || nhwc.dim(3) == 4 else {
+            throw .invalidRequestStructure(details: "seedvr2: expected positive [H,W,C] or [1,H,W,C] with C in {3,4}")
+        }
+        guard CutsceneMasteringKernels.isRealFloat(nhwc.dtype) else {
+            throw .invalidRequestStructure(details: "seedvr2: expected float16, bfloat16, or float32 tensor, got \(nhwc.dtype)")
+        }
+        let (outH, hOverflow) = nhwc.dim(1).multipliedReportingOverflow(by: scaleFactor)
+        let (outW, wOverflow) = nhwc.dim(2).multipliedReportingOverflow(by: scaleFactor)
+        let (outPixels, pOverflow) = outH.multipliedReportingOverflow(by: outW)
+        guard !hOverflow, !wOverflow, !pOverflow, outPixels <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "seedvr2: upscaled dimensions exceed \(ImageInput.maxPixels) pixel cap")
+        }
+    }
+
     static func runTiledUpscale(
         module: SeedVR2Module,
         nhwc: MLXArray,

@@ -90,9 +90,15 @@ package final class GigaChat4LinearCache: KVCache {
 
     package func copy() -> any KVCache {
         let copied = GigaChat4LinearCache()
-        copied.slots = slots
+        copied.slots = slots.map { $0.map { stopGradient(contiguous($0)) } }
         copied.offset = offset
-        copied.checkpoints = checkpoints
+        copied.checkpoints = checkpoints.map {
+            Checkpoint(
+                convState: $0.convState.map { stopGradient(contiguous($0)) },
+                recurrentState: $0.recurrentState.map { stopGradient(contiguous($0)) },
+                offset: $0.offset
+            )
+        }
         return copied
     }
 }

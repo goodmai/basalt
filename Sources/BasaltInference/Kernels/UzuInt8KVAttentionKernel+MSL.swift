@@ -99,7 +99,7 @@ enum UzuInt8KVAttentionMSL {
                 ? int(metal::clamp(metal::rint(basalt_safe_div(q_vals[step], q_scale)), -127.0f, 127.0f))
                 : 0;
         }
-        const float score_scale = q_scale * attn_scale * BASALT_LOG2E;
+        const float score_scale = q_scale * attn_scale;
 
         float acc[8];
         for (uint step = 0u; step < 8u; ++step) { acc[step] = 0.0f; }
@@ -125,8 +125,8 @@ enum UzuInt8KVAttentionMSL {
             }
             const float score = simd_sum(dot_acc) * score_scale * k_sc;
             const float next_max = metal::max(maximum, score);
-            const float correction = (maximum == -INFINITY) ? 0.0f : metal::exp2(maximum - next_max);
-            const float prob = metal::exp2(score - next_max);
+            const float correction = (maximum == -INFINITY || next_max == -INFINITY) ? 0.0f : metal::exp2((maximum - next_max) * BASALT_LOG2E);
+            const float prob = (score == -INFINITY || next_max == -INFINITY) ? 0.0f : metal::exp2((score - next_max) * BASALT_LOG2E);
             denominator = fma(denominator, correction, prob);
             for (uint step = 0u; step < 8u; ++step) {
                 acc[step] = fma(acc[step], correction, prob * v_vals[step]);
@@ -156,8 +156,8 @@ enum UzuInt8KVAttentionMSL {
                 }
                 const float score = simd_sum(dot_acc) * score_scale * k_sc;
                 const float next_max = metal::max(maximum, score);
-                const float correction = (maximum == -INFINITY) ? 0.0f : metal::exp2(maximum - next_max);
-                const float prob = metal::exp2(score - next_max);
+                const float correction = (maximum == -INFINITY || next_max == -INFINITY) ? 0.0f : metal::exp2((maximum - next_max) * BASALT_LOG2E);
+                const float prob = (score == -INFINITY || next_max == -INFINITY) ? 0.0f : metal::exp2((score - next_max) * BASALT_LOG2E);
                 denominator = fma(denominator, correction, prob);
                 for (uint step = 0u; step < 8u; ++step) {
                     acc[step] = fma(acc[step], correction, prob * v_vals[step]);
@@ -194,7 +194,7 @@ enum UzuInt8KVAttentionMSL {
                 float total = 0.0f;
                 for (uint s = 0u; s < NSG; ++s) {
                     if (split_maxs[s] != -INFINITY) {
-                        const float corr = metal::exp2(split_maxs[s] - peak);
+                        const float corr = metal::exp2((split_maxs[s] - peak) * BASALT_LOG2E);
                         total += corr * split_sums[s];
                         merged += corr * split_results[s * MAX_DIM + ch];
                     }

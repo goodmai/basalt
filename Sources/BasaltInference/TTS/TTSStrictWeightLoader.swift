@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MLX
 import MLXNN
@@ -13,21 +14,14 @@ package enum TTSStrictWeightLoader {
     }
 
     package static func isRegularFile(_ url: URL) -> Bool {
-        let resolved = url.resolvingSymlinksInPath()
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) && !isDir.boolValue
+        PosixIO.isRegularFile(path: url.path)
     }
 
     package static func loadSafetensors(
         at fileURL: URL,
         family: String
     ) throws(BasaltError) -> [String: MLXArray] {
-        guard isRegularFile(fileURL) else {
-            throw .weightsCorrupted(
-                path: fileURL.path,
-                reason: "\(family): missing safetensors file '\(fileURL.lastPathComponent)'"
-            )
-        }
+        _ = try validateReadableRegularFile(at: fileURL, under: nil, family: family)
         do {
             return try MLX.loadArrays(url: fileURL)
         } catch {
@@ -43,16 +37,11 @@ package enum TTSStrictWeightLoader {
         in directory: URL,
         family: String
     ) throws(BasaltError) -> [String: MLXArray] {
-        guard isRegularFile(indexURL) else {
-            throw .weightsCorrupted(
-                path: indexURL.path,
-                reason: "\(family): missing safetensors index '\(indexURL.lastPathComponent)'"
-            )
-        }
+        let openIndexPath = try validateReadableRegularFile(at: indexURL, under: directory, family: family)
         let indexData: Data
         let decoded: SafetensorsIndex
         do {
-            indexData = try Data(contentsOf: indexURL)
+            indexData = try PosixIO.readRegularFile(path: openIndexPath, maxBytes: 64 * 1024 * 1024)
             decoded = try JSONDecoder().decode(SafetensorsIndex.self, from: indexData)
         } catch {
             throw .weightsCorrupted(
@@ -70,7 +59,77 @@ package enum TTSStrictWeightLoader {
             }
         }
         let shardURLs = shardNames.map { directory.appending(component: $0) }
+        for shardURL in shardURLs {
+            _ = try validateReadableRegularFile(at: shardURL, under: directory, family: family)
+        }
         return try mergeSafetensors(files: shardURLs, family: family, sourcePath: indexURL.path)
+    }
+
+    private static func validateReadableRegularFile(
+        at url: URL,
+        under directory: URL?,
+        family: String
+    ) throws(BasaltError) -> String {
+        let path = url.path
+        guard !path.isEmpty,
+              !path.contains("\0"),
+              !path.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+            throw .weightsCorrupted(path: path, reason: "\(family): invalid safetensors path")
+        }
+        var linfo = stat()
+        guard Darwin.lstat(path, &linfo) == 0 else {
+            throw .weightsCorrupted(path: path, reason: "\(family): missing safetensors file '\(url.lastPathComponent)'")
+        }
+        let mode = linfo.st_mode & S_IFMT
+        let openPath: String
+        if mode == S_IFLNK {
+            let root = directory ?? url.deletingLastPathComponent()
+            guard let resolved = resolveAllowedSymlinkTarget(url, under: root) else {
+                throw .weightsCorrupted(path: path, reason: "\(family): safetensors symlink escapes checkpoint root")
+            }
+            openPath = resolved
+        } else if mode == S_IFREG {
+            openPath = path
+        } else {
+            throw .weightsCorrupted(path: path, reason: "\(family): safetensors path is not a regular file")
+        }
+        let fd = Darwin.open(openPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw .weightsCorrupted(path: path, reason: "\(family): cannot open safetensors file '\(url.lastPathComponent)'")
+        }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .weightsCorrupted(path: path, reason: "\(family): safetensors path is not a regular file")
+        }
+        return openPath
+    }
+
+    private static func resolveAllowedSymlinkTarget(_ fileURL: URL, under root: URL) -> String? {
+        if let contained = HubPathContainment.containedPath(fileURL, under: root) {
+            return contained
+        }
+        guard HubPathContainment.hasRealIntermediateDirectories(fileURL, under: root),
+              let resolved = HubPathContainment.canonicalPath(fileURL.path) else {
+            return nil
+        }
+        var cursor = root.standardizedFileURL
+        for _ in 0 ..< 2 {
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            let blobs = parent.appending(component: "blobs")
+            var st = stat()
+            if Darwin.lstat(blobs.path, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFDIR,
+               let canonicalBlobs = HubPathContainment.canonicalPath(blobs.path) {
+                let prefix = canonicalBlobs.hasSuffix("/") ? canonicalBlobs : canonicalBlobs + "/"
+                if resolved.hasPrefix(prefix) {
+                    return resolved
+                }
+            }
+            cursor = parent
+        }
+        return nil
     }
 
     package static func loadDirectoryTensors(

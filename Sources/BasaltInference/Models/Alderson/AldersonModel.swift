@@ -118,6 +118,11 @@ public final class AldersonModel: Module, LLMModel, KVCacheDimensionProvider {
                     path: path,
                     reason: "alderson tensor '\(key)' shape \(value.shape) does not match expected \(target.shape)")
             }
+            guard Self.isCompatibleDType(value.dtype, expected: target.dtype) else {
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "alderson tensor '\(key)' dtype \(value.dtype) is incompatible with expected \(target.dtype)")
+            }
             out[key] = value
         }
         let missing = expected.keys.filter { out[$0] == nil }.sorted()
@@ -128,6 +133,15 @@ public final class AldersonModel: Module, LLMModel, KVCacheDimensionProvider {
                 reason: "missing \(missing.count) required alderson tensor(s): \(preview)")
         }
         return out
+    }
+
+    private static func isCompatibleDType(_ actual: DType, expected: DType) -> Bool {
+        if expected == .uint32 { return actual == .uint32 }
+        if expected == .uint8 { return actual == .uint8 }
+        if expected.isFloatingPoint {
+            return actual == .float16 || actual == .bfloat16 || actual == .float32
+        }
+        return actual == expected
     }
 
     private static let upstreamKeyPrefixes: [(String, String)] = [

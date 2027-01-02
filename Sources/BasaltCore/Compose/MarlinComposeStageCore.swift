@@ -257,8 +257,9 @@ public enum MarlinComposeStageCore: Sendable {
         if stage.boundedThinkingBudget < 0 || stage.boundedThinkingBudget > maxThinkingBudget {
             out.append(ComposeSpec.Issue("marlin.bounded_thinking_budget", "must be in 0...\(maxThinkingBudget)"))
         }
-        if stage.bosCount < 0 {
-            out.append(ComposeSpec.Issue("marlin.bos_count", "must be >= 0"))
+        let clampedSlots = min(max(stage.virtualSlots, 0), Int(Int32.max))
+        if stage.bosCount < 0 || stage.bosCount > Int(Int32.max) - clampedSlots {
+            out.append(ComposeSpec.Issue("marlin.bos_count", "must be in 0...\(Int(Int32.max) - clampedSlots)"))
         }
         return out
     }

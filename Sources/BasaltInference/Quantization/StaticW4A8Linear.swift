@@ -3,57 +3,6 @@ import Foundation
 import MLX
 import MLXNN
 
-package final class StaticW4A8Linear: QuantizedLinear {
-    @ParameterInfo(key: "act_scales") package var actScales: MLXArray?
-
-    package init(replacing layer: QuantizedLinear, actScales: MLXArray? = nil) {
-        self._actScales.wrappedValue = actScales
-        super.init(
-            weight: layer.weight, bias: layer.bias, scales: layer.scales,
-            biases: layer.biases, groupSize: layer.groupSize, bits: layer.bits)
-        freeze()
-        train(false)
-    }
-
-    package static func placeholder(
-        replacing linear: Linear,
-        actScales: MLXArray?,
-        groupSize: Int,
-        bits: Int
-    ) -> StaticW4A8Linear {
-        let (outputs, inputs) = linear.shape
-        let groups = inputs / groupSize
-        let base = QuantizedLinear(
-            weight: MLXArray.zeros([outputs, (inputs * bits) / 32], dtype: .uint32),
-            bias: linear.bias,
-            scales: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
-            biases: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
-            groupSize: groupSize,
-            bits: bits,
-            mode: .affine
-        )
-        return StaticW4A8Linear(replacing: base, actScales: actScales)
-    }
-
-    package func validateActScales() throws(BasaltError) {
-        let (_, inputs) = shape
-        guard let actScales else {
-            throw .invalidRequestStructure(details: "static W4A8: missing act_scales for layer with inputs \(inputs)")
-        }
-        guard actScales.dtype.isFloatingPoint else {
-            throw .invalidRequestStructure(details: "static W4A8: act_scales must be floating-point, got \(actScales.dtype)")
-        }
-        _ = try QATStaticActivationSpec.inferredGranularity(shape: actScales.shape, inputs: inputs)
-        let values = actScales.asType(.float32).asArray(Float.self)
-        try QATStaticActivationSpec.validateScaleValues(values)
-    }
-
-    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        guard !training, let actScales else { return super.callAsFunction(x) }
-        return StaticW4A8Matmul.linear(x, layer: self, actScales: actScales)
-    }
-}
-
 package enum StaticW4A8Matmul {
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
     package static let supportedBits: Set<Int> = [4, 8]
@@ -66,7 +15,7 @@ package enum StaticW4A8Matmul {
 
     package static func linear(_ x: MLXArray, layer: QuantizedLinear, actScales: MLXArray) -> MLXArray {
         if Device.defaultDevice() == .gpu,
-           [x, layer.weight, layer.scales, layer.biases, layer.bias, actScales].contains(where: { $0?.dtype == .float64 }) {
+           [x, layer.weight, layer.scales, layer.biases, layer.bias, layer.globalScale, actScales].contains(where: { $0?.dtype == .float64 }) {
             return Device.withDefaultDevice(.cpu) { linear(x, layer: layer, actScales: actScales) }
         }
         let origType = x.dtype
@@ -116,7 +65,7 @@ package enum StaticW4A8Matmul {
               layer.weight.dim(0) == nOut, layer.weight.dim(1) == (k * layer.bits) / 32,
               layer.scales.shape == [nOut, k / layer.groupSize],
               layer.biases?.shape == [nOut, k / layer.groupSize],
-              actScales.dtype.isFloatingPoint,
+              actScales.dtype.isFloatingPoint, !actScales.dtype.isComplex,
               layer.bias.map({ $0.ndim == 1 && $0.dim(0) == nOut }) ?? true,
               let spec = try? QATStaticActivationSpec.inferredGranularity(shape: actScales.shape, inputs: k) else {
             return nil
@@ -151,11 +100,18 @@ package enum StaticW4A8Matmul {
 
     private static func quantizedFallback(_ x: MLXArray, layer: QuantizedLinear, origType: DType) -> MLXArray {
         let xIn = supportedDTypes.contains(x.dtype) ? x : x.asType(.float32)
-        let sIn = supportedDTypes.contains(layer.scales.dtype) ? layer.scales : layer.scales.asType(.float32)
-        let bIn = layer.biases.map { supportedDTypes.contains($0.dtype) ? $0 : $0.asType(.float32) }
+        let sIn = layer.mode == .affine
+            ? (supportedDTypes.contains(layer.scales.dtype) ? layer.scales : layer.scales.asType(.float32))
+            : layer.scales
+        let bIn = layer.mode == .affine
+            ? layer.biases.map { supportedDTypes.contains($0.dtype) ? $0 : $0.asType(.float32) }
+            : nil
         var out = MLX.quantizedMM(
             xIn, layer.weight, scales: sIn, biases: bIn,
             transpose: true, groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode)
+        if let gs = layer.globalScale {
+            out = (out.asType(.float32) * (gs.asType(.float32) / Float(448 * 6))).asType(out.dtype)
+        }
         if let bias = layer.bias {
             out = out + bias.asType(out.dtype)
         }
@@ -185,3 +141,55 @@ private let staticFP8ActQuantKernel = MLXFast.metalKernel(
     source: StaticW4A8MSL.source,
     header: BasaltMetalSubstrate.combinedHeader
 )
+
+package final class StaticW4A8Linear: QuantizedLinear {
+    @ParameterInfo(key: "act_scales") package var actScales: MLXArray?
+
+    package static func placeholder(
+        replacing linear: Linear,
+        actScales: MLXArray?,
+        groupSize: Int,
+        bits: Int
+    ) -> StaticW4A8Linear {
+        let (outputs, inputs) = linear.shape
+        let groups = inputs / groupSize
+        let base = QuantizedLinear(
+            weight: MLXArray.zeros([outputs, (inputs * bits) / 32], dtype: .uint32),
+            bias: linear.bias,
+            scales: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
+            biases: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
+            groupSize: groupSize,
+            bits: bits,
+            mode: .affine
+        )
+        return StaticW4A8Linear(replacing: base, actScales: actScales)
+    }
+
+    package func validateActScales() throws(BasaltError) {
+        let (_, inputs) = shape
+        guard let actScales else {
+            throw .invalidRequestStructure(details: "static W4A8: missing act_scales for layer with inputs \(inputs)")
+        }
+        guard actScales.dtype.isFloatingPoint, !actScales.dtype.isComplex else {
+            throw .invalidRequestStructure(details: "static W4A8: act_scales must be floating-point, got \(actScales.dtype)")
+        }
+        _ = try QATStaticActivationSpec.inferredGranularity(shape: actScales.shape, inputs: inputs)
+        let values = actScales.asType(.float32, stream: actScales.dtype == .float64 ? .cpu : .default).asArray(Float.self)
+        try QATStaticActivationSpec.validateScaleValues(values)
+    }
+
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        guard !training, let actScales else { return super.callAsFunction(x) }
+        return StaticW4A8Matmul.linear(x, layer: self, actScales: actScales)
+    }
+
+    package init(replacing layer: QuantizedLinear, actScales: MLXArray? = nil) {
+        self._actScales.wrappedValue = actScales
+        super.init(
+            weight: layer.weight, bias: layer.bias, scales: layer.scales,
+            biases: layer.biases, groupSize: layer.groupSize, bits: layer.bits,
+            mode: layer.mode, globalScale: layer.globalScale)
+        freeze()
+        train(false)
+    }
+}

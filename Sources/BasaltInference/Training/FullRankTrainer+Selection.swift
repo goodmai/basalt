@@ -11,6 +11,10 @@ extension FullRankTrainer {
             || module is NF4SwitchLinear
             || module is GGUFLinear
             || module is GGUFEmbedding
+            || module is HiFloat4Linear
+            || module is HiFloat4Embedding
+            || module is D4S4Linear
+            || module is D4S4Embedding
     }
 
     public static func validateDenseModelSupport(_ model: Module, prefix: String = "train") throws(BasaltError) {

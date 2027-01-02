@@ -98,6 +98,8 @@ public enum CompiledStatefulDecodeRejection: Sendable, Codable, Equatable, Hasha
     case dynamicAttentionCapacityExceeded(layer: Int, offset: Int, capacity: Int)
     case invalidAttentionOffset(layer: Int, offset: Int)
     case unsupportedDevice
+    case externalModelStateActive
+    case unsupportedCacheState
 }
 
 public enum CompiledStatefulDecodeDecision: Sendable, Equatable {
@@ -168,6 +170,8 @@ public struct CompiledStatefulDecodeRuntimeGuards: Sendable, Equatable {
     public var isGPUDevice: Bool
     public var currentEpoch: UInt64
     public var expectedEpoch: UInt64?
+    public var hasExternalModelState: Bool
+    public var hasUnsupportedCacheState: Bool
 
     public init(
         activeUntracedOverlayCount: Int = 0,
@@ -183,6 +187,8 @@ public struct CompiledStatefulDecodeRuntimeGuards: Sendable, Equatable {
         self.isGPUDevice = isGPUDevice
         self.currentEpoch = currentEpoch
         self.expectedEpoch = expectedEpoch
+        self.hasExternalModelState = false
+        self.hasUnsupportedCacheState = false
     }
 }
 
@@ -255,6 +261,12 @@ public enum CompiledStatefulDecodeEligibility: Sendable {
         }
         if guards.hasExternalProbe {
             return .externalProbeActive
+        }
+        if guards.hasExternalModelState {
+            return .externalModelStateActive
+        }
+        if guards.hasUnsupportedCacheState {
+            return .unsupportedCacheState
         }
         if guards.activeUntracedOverlayCount != 0 {
             return .untracedOverlayActive(count: guards.activeUntracedOverlayCount)

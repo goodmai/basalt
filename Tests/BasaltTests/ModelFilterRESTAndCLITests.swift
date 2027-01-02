@@ -199,6 +199,48 @@ struct ModelFilterRESTAndCLITests {
     }
 }
 
+extension ModelFilterRESTAndCLITests {
+    @Test("Current model reports only the loaded local storage and ignores unrelated files", arguments: [false, true])
+    func currentLocalStorage(singleFile: Bool) async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = root.appendingPathComponent("converted")
+        try fm.createDirectory(at: model, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let weights = model.appendingPathComponent(singleFile ? "demo.gguf" : "model.safetensors")
+        let outside = root.appendingPathComponent("other.safetensors")
+        try Data(repeating: 1, count: 4096).write(to: weights)
+        try Data(repeating: 2, count: 1024).write(to: outside)
+        try fm.createSymbolicLink(at: model.appendingPathComponent("alias"), withDestinationURL: weights)
+        try fm.createSymbolicLink(at: model.appendingPathComponent("external"), withDestinationURL: outside)
+
+        let loaded = singleFile ? weights.path : model.path
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine(), telemetry: TelemetryTracker())
+        try await orchestrator.loadModel(path: loaded)
+        await orchestrator.setModelId(loaded)
+        let controller = ModelsController(orchestrator: orchestrator, defaultModelId: loaded, cacheRoot: root)
+        let router = Router(context: BasicRequestContext.self)
+        router.get("/v1/models/current") { try await controller.currentModel(request: $0, context: $1) }
+        let app = Application(router: router)
+
+        try await app.test(.router) { client in
+            try await client.execute(uri: "/v1/models/current", method: .get) { res in
+                #expect(res.status == .ok)
+                let body = try jsonObject(res.body)
+                #expect(body["display_name"] as? String == loaded)
+                #expect(body["size_bytes"] as? Int == 4096)
+                #expect(body["size_human"] as? String == formatRAMBytes(4096))
+            }
+            await orchestrator.setModelId(outside.path)
+            try await client.execute(uri: "/v1/models/current", method: .get) { res in
+                let body = try jsonObject(res.body)
+                #expect(body["size_bytes"] as? Int == 0)
+                #expect(body["size_human"] as? String == "unknown")
+            }
+        }
+    }
+}
+
 @Suite("CLI ModelFilterOptions parsing, validation and serve local model selection (#1775)")
 struct ModelFilterCLITests {
     @Test("CLI subcommands parse unified filter flags while keeping existing invocations intact")

@@ -247,9 +247,9 @@ private extension CutsceneGraphValidator {
                 details: "cutscene: edge '\(edge.id)' interpolationFactor must be 1, 2, or 4, got \(edge.interpolationFactor)"
             )
         }
-        guard edge.timebase > 0, edge.timebase == expectedTimebase else {
+        guard (1 ... CutsceneMasteringSpec.maxTargetFPS).contains(edge.timebase), edge.timebase == expectedTimebase else {
             throw .invalidRequestStructure(
-                details: "cutscene: edge '\(edge.id)' timebase \(edge.timebase) must be positive and uniform across graph"
+                details: "cutscene: edge '\(edge.id)' timebase \(edge.timebase) must be in 1...\(CutsceneMasteringSpec.maxTargetFPS) and uniform across graph"
             )
         }
         _ = try checkedEmittedFrameCount(for: edge)

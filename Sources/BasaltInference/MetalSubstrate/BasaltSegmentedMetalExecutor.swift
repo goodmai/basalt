@@ -185,13 +185,12 @@ public actor BasaltSegmentedMetalExecutor {
         guard let buf = device.makeBuffer(length: safeLen, options: .storageModeShared) else {
             throw .deviceUnavailable
         }
+        memset(buf.contents(), 0, safeLen)
         if let initialData, !initialData.isEmpty {
             let copyLen = min(safeLen, initialData.count)
             _ = initialData.withUnsafeBytes { raw in
                 memcpy(buf.contents(), raw.baseAddress!, copyLen)
             }
-        } else {
-            memset(buf.contents(), 0, safeLen)
         }
         let id = nextHandleID
         nextHandleID &+= 1
@@ -329,11 +328,11 @@ extension BasaltSegmentedMetalExecutor {
         guard let enc = cb.makeComputeCommandEncoder(dispatchType: .concurrent) else {
             throw BasaltMetalDispatchError.deviceUnavailable
         }
+        defer { enc.endEncoding() }
         var currentPSO: MTLComputePipelineState?
         for i in start ..< end {
             try encodeOneDispatch(dispatches[i], insertBarrier: i > start, enc: enc, currentPSO: &currentPSO)
         }
-        enc.endEncoding()
     }
 
     private func encodeOneDispatch(

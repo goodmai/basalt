@@ -31,6 +31,7 @@ extension PromptCache {
             copy.finalize()
             (copy as? ArraysCache)?.offset = count
             (copy as? NemotronMambaCache)?.offset = count
+            (copy as? GigaChat4LinearCache)?.offset = count
             (copy as? AliceAIKDACache)?.offset = count
             (copy as? Qwen4GDNCache)?.offset = count
             (copy as? Qwen4QSACache)?.offset = count

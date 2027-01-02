@@ -230,7 +230,7 @@ extension ChunkedVarlenTrainingSupport {
                 if let d = child.value as? Double, d.isFinite, d > 0 { return Float(d) }
             }
         }
-        return modules.contains(where: { $0.name == "pre_feedforward_layernorm" }) ? Float(embedding.weight.dim(-1)).squareRoot() : nil
+        return modules.contains(where: { $0.name == "pre_feedforward_layernorm" }) ? Float(embedding.shape.1).squareRoot() : nil
     }
 
     static func extractPackedLogProbs(

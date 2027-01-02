@@ -8,8 +8,8 @@ enum BasaltDeviceFenceFusionMSL {
         template <typename P> inline float dff_load_f(P ptr, ulong idx) { return float(ptr[idx]); }
         template <typename P> inline int dff_load_i(P ptr, ulong idx) { return int(ptr[idx]); }
         template <typename P> inline uint dff_load_u(P ptr, ulong idx) { return uint(ptr[idx]); }
+        inline bool dff_is_nan(float x) { return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u; } inline bool dff_is_finite(float x) { return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u; }
         """
-
     static let routerGemvRoutePlanSource = """
         constexpr int MAX_IDX = 2147483647;
         const uint tid = thread_position_in_threadgroup.x;
@@ -54,7 +54,7 @@ enum BasaltDeviceFenceFusionMSL {
                 const uint col = lane + 32u * uint(slot);
                 if (col < E) {
                     const float raw = atomic_load_explicit(&logits[l_base + ulong(col)], memory_order_relaxed);
-                    const float clean = isnan(raw) ? -INFINITY : raw;
+                    const float clean = dff_is_nan(raw) ? -INFINITY : raw;
                     vals[slot] = clean;
                     active_mask |= (1u << uint(slot));
                     lane_max = max(lane_max, clean);
@@ -256,7 +256,7 @@ enum BasaltDeviceFenceFusionMSL {
             for (uint k = 0u; k < K; ++k) {
                 const float wk = dff_load_f(weights, t_gid * ulong(K) + ulong(k));
                 const float ev = dff_load_f(experts, (t_gid * ulong(K) + ulong(k)) * ulong(D) + d_gid);
-                if (isfinite(wk) && isfinite(ev)) { acc = fma(wk, ev, acc); }
+                if (dff_is_finite(wk) && dff_is_finite(ev)) { acc = fma(wk, ev, acc); }
             }
             const float r_prev = dff_load_f(residual, gid);
             atomic_store_explicit(&r_out[gid], acc + r_prev, memory_order_relaxed);

@@ -170,8 +170,8 @@ public struct MimiStrictCodec: Sendable {
 
 extension MimiStrictCodec {
     public func encode(_ samples: [Float]) throws(BasaltError) -> MimiRVQEncodeResult {
-        guard !samples.isEmpty else {
-            throw .invalidRequestStructure(details: "mimi: cannot encode empty waveform")
+        guard !samples.isEmpty, samples.count <= AudioChunk.maxResampledSamples else {
+            throw .invalidRequestStructure(details: "mimi: waveform must be non-empty and within sample bounds")
         }
         let frames = splitFrames(samples)
         var latents: [[Float]] = []
@@ -206,6 +206,10 @@ extension MimiStrictCodec {
         expectedSamples: Int? = nil
     ) throws(BasaltError) -> [Float] {
         guard !frameCodes.isEmpty else { return [] }
+        let (totalSamples, overflow) = frameCodes.count.multipliedReportingOverflow(by: spec.frameSamples)
+        guard !overflow, totalSamples <= AudioChunk.maxResampledSamples else {
+            throw .invalidRequestStructure(details: "mimi: decoded waveform length exceeds sample cap")
+        }
         var latents: [[Float]] = []
         latents.reserveCapacity(frameCodes.count)
         for row in frameCodes {
@@ -222,7 +226,7 @@ extension MimiStrictCodec {
         }
         latents = try runTransformer(latents, prefix: "decoder_transformer")
         var waveform: [Float] = []
-        waveform.reserveCapacity(latents.count * spec.frameSamples)
+        waveform.reserveCapacity(totalSamples)
         for latent in latents {
             let decoded = try runDecoderSEANet(latent)
             waveform.append(contentsOf: decoded)
@@ -346,9 +350,15 @@ private extension MimiStrictCodec {
         consumed.insert(usageKey)
         let rows = sum.shape[0]
         let cols = sum.shape[1]
-        var values = Array(repeating: Float(0), count: sum.values.count)
+        let (expectedValues, overflow) = rows.multipliedReportingOverflow(by: cols)
+        guard rows > 0, cols > 0, !overflow,
+              sum.values.count == expectedValues, usage.values.count == rows,
+              sum.values.allSatisfy(\.isFinite), usage.values.allSatisfy(\.isFinite) else {
+            throw .weightsCorrupted(path: path, reason: "mimi: invalid EMA codebook dimensions or non-finite values for '\(sumKey)'")
+        }
+        var values = Array(repeating: Float(0), count: expectedValues)
         for r in 0 ..< rows {
-            let denom = max(Double(usage.values[min(r, usage.values.count - 1)]), 1e-5)
+            let denom = max(Double(usage.values[r]), 1e-5)
             let base = r * cols
             for c in 0 ..< cols {
                 values[base + c] = Float(Double(sum.values[base + c]) / denom)

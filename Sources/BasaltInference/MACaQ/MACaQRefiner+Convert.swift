@@ -242,8 +242,8 @@ extension MACaQRefiner {
         var (quantCount, totalFlips, ratioAccum) = (0, 0, Float(0))
         for (gIdx, group) in blockGroups.enumerated() {
             try Task.checkCancellation()
-            let alignBlock = max(config.hadamardBlock, config.groupSize ?? targetMode.groupSize)
-            let targets = collectQuantizableTargets(root, blocks: Set(group), mode: targetMode, blockSize: alignBlock)
+            let alignBlock = max(config.hadamardBlock, effectiveGroupSize(targetMode, config: config))
+            let targets = collectQuantizableTargets(root, blocks: Set(group), blockSize: alignBlock)
             guard !targets.linears.isEmpty || !targets.switches.isEmpty else { continue }
             let captured = try captureBlockHessians(
                 model: model, root: root,
@@ -288,11 +288,16 @@ extension MACaQRefiner {
 }
 
 extension MACaQRefiner {
+    private static func effectiveGroupSize(_ mode: MACaQTargetMode, config: MACaQConfig) -> Int {
+        if case .vectorCodebookV2 = mode { return config.groupSize ?? mode.groupSize }
+        return mode.groupSize
+    }
+
     private static func collectQuantizableTargets(
-        _ root: Module, blocks: Set<String>, mode: MACaQTargetMode, blockSize: Int
+        _ root: Module, blocks: Set<String>, blockSize: Int
     ) -> (linears: [LinearEntry], switches: [SwitchEntry]) {
         var (linears, switches) = ([LinearEntry](), [SwitchEntry]())
-        let align = max(blockSize, mode.groupSize)
+        let align = blockSize
         for (path, mod) in root.namedModules() {
             guard let bKey = blockKey(path), blocks.contains(bKey), !isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
@@ -566,7 +571,7 @@ private enum MACaQSwitchBuilder {
             return (vq.packed.weight, vq.packed.scales, nil, nil, vq.res)
         case .vectorCodebookV2(let layout):
             let vq = try VectorCodebookMetal.quantizeV2WithHessianRefine(
-                frame: frame, groupSize: mode.groupSize, layout: layout, pvPolishSteps: config.pvPolishSteps)
+                frame: frame, groupSize: config.groupSize ?? mode.groupSize, layout: layout, pvPolishSteps: config.pvPolishSteps)
             return (vq.packed.weight, vq.packed.scales, nil, nil, vq.res)
         }
     }

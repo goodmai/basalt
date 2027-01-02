@@ -58,8 +58,13 @@ extension RESTServer {
         let defaultId = config.modelId ?? config.modelPath.split(separator: "/").last.map { String($0) } ?? "basalt"
         let router = Router(context: BasicRequestContext.self)
         router.add(middleware: RequestGuardMiddleware(bindHost: config.host, listener: listener, allowedOrigins: config.allowedOrigins))
-        if !(config.apiKey ?? "").isEmpty || !config.virtualKeys.isEmpty {
-            router.add(middleware: APIKeyAuthenticator(apiKey: config.apiKey ?? "", virtualKeys: config.virtualKeys))
+        if !(config.apiKey ?? "").isEmpty || !config.virtualKeys.isEmpty || !(config.telemetryKey ?? "").isEmpty {
+            router.add(middleware: APIKeyAuthenticator(
+                apiKey: config.apiKey ?? "",
+                virtualKeys: config.virtualKeys,
+                strictHealthOnly: config.strictNonHealthAuth,
+                telemetryKey: config.telemetryKey
+            ))
         }
         router.add(middleware: JSONNestingLimitMiddleware(zeroCopyBody: config.experimentalZeroCopyBody))
         let readModel = ReadModelSource(orchestrator: orchestrator, defaultModelId: defaultId, pipelines: pipelines, compose: compose)

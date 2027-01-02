@@ -87,16 +87,45 @@ public struct ExpertUtilizationHistogram: Sendable, Codable, Equatable {
         self.meanGateWeights = meanGateWeights
     }
 
+    public func validatedSelectionTotal(context: String = "expert utilization histogram") throws(SoftDisableError) -> Int {
+        guard numExperts > 0 else {
+            throw .dimensionMismatch(expected: 1, actual: numExperts, context: "\(context) numExperts")
+        }
+        guard selectionCounts.count == numExperts else {
+            throw .dimensionMismatch(expected: numExperts, actual: selectionCounts.count, context: "\(context) selectionCounts")
+        }
+        var total = 0
+        for count in selectionCounts {
+            guard count >= 0 else {
+                throw .nonFiniteParameter("\(context) negative selection count \(count)")
+            }
+            let (next, overflow) = total.addingReportingOverflow(count)
+            guard !overflow else {
+                throw .nonFiniteParameter("\(context) selection count total overflow")
+            }
+            total = next
+        }
+        return total
+    }
+
     public var normalizedEntropy: Double {
-        guard numExperts > 1 else { return 0 }
-        let total = Double(selectionCounts.reduce(0, +))
-        guard total > 0 else { return 0 }
+        let totalInt: Int
+        do {
+            totalInt = try validatedSelectionTotal(context: "normalizedEntropy")
+        } catch {
+            return Double.nan
+        }
+        guard numExperts > 1, totalInt > 0 else { return 0 }
+        let total = Double(totalInt)
+        let logExperts = log(Double(numExperts))
+        guard total.isFinite, logExperts.isFinite, logExperts > 0 else { return Double.nan }
         var entropy = 0.0
         for count in selectionCounts where count > 0 {
             let p = Double(count) / total
             entropy -= p * log(p)
         }
-        return entropy / log(Double(numExperts))
+        let normalized = entropy / logExperts
+        return normalized.isFinite ? normalized : Double.nan
     }
 }
 

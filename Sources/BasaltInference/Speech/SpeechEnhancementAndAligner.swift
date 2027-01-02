@@ -91,10 +91,13 @@ public actor MossFormer2Enhancer {
     }
 
     public func enhance(_ samples: [Float], sampleRate: Int = 16_000) throws(BasaltError) -> [Float] {
-        guard sampleRate > 0 else {
-            throw .invalidRequestStructure(details: "MossFormer2 sample rate must be positive")
+        guard AudioChunk.validSampleRateRange.contains(sampleRate) else {
+            throw .invalidRequestStructure(details: "MossFormer2 sample rate must be in \(AudioChunk.validSampleRateRange) Hz")
         }
         guard !samples.isEmpty else { return [] }
+        guard samples.count <= AudioChunk.maxResampledSamples else {
+            throw .invalidRequestStructure(details: "MossFormer2 audio exceeds maximum sample count \(AudioChunk.maxResampledSamples)")
+        }
         let sanitized = samples.map { $0.isFinite ? min(1, max(-1, $0)) : 0 }
         guard sanitized.count >= 16 else { return sanitized }
         guard let module else { throw .modelNotLoaded }
@@ -366,11 +369,18 @@ public actor Qwen3ForcedAligner {
     }
 
     public func align(samples: [Float], sampleRate: Int = 16_000, transcript: String) throws(BasaltError) -> [WordTimestamp] {
-        guard sampleRate > 0 else {
-            throw .invalidRequestStructure(details: "Qwen3ForcedAligner sample rate must be positive")
+        guard AudioChunk.validSampleRateRange.contains(sampleRate) else {
+            throw .invalidRequestStructure(details: "Qwen3ForcedAligner sample rate must be in \(AudioChunk.validSampleRateRange) Hz")
         }
         let words = transcript.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty, !samples.isEmpty else { return [] }
+        guard let projected = AudioChunk.projectedSampleCount(
+            inputSamples: samples.count,
+            sourceRate: sampleRate,
+            targetRate: 16_000
+        ), projected <= AudioChunk.maxResampledSamples else {
+            throw .invalidRequestStructure(details: "Qwen3ForcedAligner audio exceeds maximum resampled sample cap")
+        }
         guard let module else { throw .modelNotLoaded }
 
         let hopSamples = max(1, Int((Double(sampleRate) * frameDurationSeconds).rounded()))
@@ -386,7 +396,7 @@ public actor Qwen3ForcedAligner {
         let frameCount = logProbsTensor.dim(0)
         let flat = logProbsTensor.reshaped(-1).asArray(Float.self)
         let v = vocabSize
-        let actualDt = Double(samples.count) / Double(sampleRate * max(1, frameCount))
+        let actualDt = Double(samples.count) / (Double(sampleRate) * Double(max(1, frameCount)))
 
         let rows: [[Float]] = (0 ..< frameCount).map { f in
             var row = Array(flat[(f * v) ..< ((f + 1) * v)])

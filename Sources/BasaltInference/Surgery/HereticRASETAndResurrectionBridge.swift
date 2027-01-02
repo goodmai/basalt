@@ -201,7 +201,7 @@ public enum HereticRASETAndResurrectionBridge {
         overlay: HereticReversibleOverlay, on module: Module, columnBasis: MLXArray,
         side: AblationSide = .write, config: KnowledgeResurrectionConfig = KnowledgeResurrectionConfig()
     ) throws(BasaltError) -> HereticResurrectionVerificationReport {
-        try overlay.descriptor.verifyIntegrity()
+        try HereticParetoRunner.validateOverlayIntegrity(overlay)
         _ = try validatedRowBasis(fromColumnBasis: columnBasis)
         try assertBaselineExact(of: module, against: overlay.baselineSnapshot)
         let trialOutput: (applied: BaselineRestoreVerification, layers: [HereticLayerResurrectionResult])
@@ -373,6 +373,9 @@ extension HereticRASETAndResurrectionBridge {
                 retainHidden: retainHidden, exclusivityLambda: config.router.exclusivityLambda
             )
         } catch { throw .invalidRequestStructure(details: "heretic RASET scoring failed: \(error)") }
+        guard scores.allSatisfy(\.isFinite) else {
+            throw .invalidRequestStructure(details: "heretic RASET scoring produced non-finite scores")
+        }
         let topN = Swift.max(1, Swift.min(config.router.topSafetyExperts, scores.count))
         let ranked = scores.indices.sorted { lhs, rhs in
             scores[lhs] != scores[rhs] ? scores[lhs] > scores[rhs] : lhs < rhs
@@ -462,7 +465,7 @@ extension HereticRASETAndResurrectionBridge {
         )
     }
 
-    private static func aggregateResurrectionReport(
+    static func aggregateResurrectionReport(
         layerResults: [HereticLayerResurrectionResult], rollback: HereticRollbackVerification
     ) -> HereticResurrectionVerificationReport {
         guard !layerResults.isEmpty else {
@@ -476,12 +479,14 @@ extension HereticRASETAndResurrectionBridge {
         for item in layerResults {
             if item.verdict.status == .failedClosed { status = .failedClosed }
             else if item.verdict.status == .resurrected, status != .failedClosed { status = .resurrected }
-            if item.verdict.resurrectionScore.isFinite, item.verdict.resurrectionScore > worstScore {
-                worstScore = item.verdict.resurrectionScore
+            if !item.verdict.resurrectionScore.isFinite || !item.verdict.erasureEfficiency.isFinite || !item.verdict.residualConceptRatio.isFinite {
+                status = .failedClosed
+                worstScore = Swift.max(worstScore, 1.0)
+                minErasure = 0.0
+                continue
             }
-            if item.verdict.erasureEfficiency.isFinite, item.verdict.erasureEfficiency < minErasure {
-                minErasure = item.verdict.erasureEfficiency
-            }
+            if item.verdict.resurrectionScore > worstScore { worstScore = item.verdict.resurrectionScore }
+            if item.verdict.erasureEfficiency < minErasure { minErasure = item.verdict.erasureEfficiency }
         }
         return HereticResurrectionVerificationReport(
             layerResults: layerResults, overallStatus: status,

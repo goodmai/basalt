@@ -57,11 +57,12 @@ package final class QATSteSwitchLinear: SwitchLinear {
         let act = QATFakeQuantizer.fakeQuantizeActivation(x, mode: activationMode)
         let params = parameters()
         guard case .value(let w)? = params["weight"] else { return x }
+        let (valid, safeIdx) = Self.sanitizeExpertIndices(indices, numExperts: w.dim(0))
         let input: MLXArray
         let wHat: MLXArray
         switch origin {
         case .macaq(let blk, let preScale, let levels, let scaleDType):
-            input = MACaQFusedKernels.differentiableSwitchHadamard(act, indices: indices, preScale: preScale, blockSize: blk)
+            input = MACaQFusedKernels.differentiableSwitchHadamard(act, indices: safeIdx, preScale: preScale, blockSize: blk)
             wHat = Self.fakeQuantizeMACaQ(w, grid: grid, levels: levels, scaleDType: scaleDType)
         case .quantized(_, let scaleDType, _):
             input = act
@@ -70,12 +71,13 @@ package final class QATSteSwitchLinear: SwitchLinear {
             input = act
             wHat = QATFakeQuantizer.fakeQuantize(w, grid: grid)
         }
-        var out = MLX.gatherMM(input.asType(.float32), wHat.asType(.float32).swappedAxes(-1, -2), rhsIndices: indices, sortedIndices: sortedIndices)
+        var out = MLX.gatherMM(input.asType(.float32), wHat.asType(.float32).swappedAxes(-1, -2), rhsIndices: safeIdx, sortedIndices: sortedIndices)
             .asType(x.dtype)
         if case .value(let b)? = params["bias"] {
-            out = out + expandedDimensions(b[indices], axis: -2).asType(x.dtype)
+            out = out + expandedDimensions(b.take(safeIdx, axis: 0), axis: -2).asType(x.dtype)
         }
-        return out
+        let maskShape = indices.shape + Array(repeating: 1, count: max(0, out.ndim - indices.ndim))
+        return which(valid.reshaped(maskShape), out, MLXArray.zeros(out.shape, dtype: out.dtype))
     }
 
     package func repackedLayer() -> Module {
@@ -184,5 +186,20 @@ package final class QATSteSwitchLinear: SwitchLinear {
             return LearnedLevelsMetal.dequantized(lw, dtype: .float32)
         }
         return stacked(slices, axis: 0)
+    }
+}
+
+private extension QATSteSwitchLinear {
+    static func sanitizeExpertIndices(_ indices: MLXArray, numExperts: Int) -> (valid: MLXArray, safeIdx: MLXArray) {
+        let upper = max(0, numExperts - 1)
+        if indices.dtype == .uint64 {
+            let valid = indices .< MLXArray(UInt64(max(0, numExperts)))
+            let clamped = which(valid, indices, MLXArray(UInt64(upper)))
+            return (valid, clamped.asType(.int32))
+        }
+        let idx64 = indices.asType(.int64)
+        let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+        let clamped = clip(idx64, min: Int64(0), max: Int64(upper))
+        return (valid, clamped.asType(.int32))
     }
 }

@@ -77,9 +77,8 @@ public struct RapidClockState: Sendable, Equatable {
 
     public mutating func recordMove(whiteToMove: Bool, elapsedMilliseconds: Int) -> Bool {
         let spent = max(0, elapsedMilliseconds)
-        let current = whiteToMove ? whiteRemainingMilliseconds : blackRemainingMilliseconds
-        let afterMove = current - spent
-        if afterMove <= 0 {
+        let current = max(0, whiteToMove ? whiteRemainingMilliseconds : blackRemainingMilliseconds)
+        if current <= 0 || spent >= current {
             if whiteToMove {
                 whiteRemainingMilliseconds = 0
             } else {
@@ -87,13 +86,18 @@ public struct RapidClockState: Sendable, Equatable {
             }
             return false
         }
-        let updated = afterMove + incrementMilliseconds
+        let afterMove = current - spent
+        let inc = max(0, incrementMilliseconds)
+        let (rawUpdated, addOverflow) = afterMove.addingReportingOverflow(inc)
+        let updated = addOverflow ? Int.max : rawUpdated
         if whiteToMove {
             whiteRemainingMilliseconds = updated
-            moveCountWhite += 1
+            let count = max(0, moveCountWhite)
+            moveCountWhite = count < Int.max ? count + 1 : Int.max
         } else {
             blackRemainingMilliseconds = updated
-            moveCountBlack += 1
+            let count = max(0, moveCountBlack)
+            moveCountBlack = count < Int.max ? count + 1 : Int.max
         }
         return true
     }
@@ -138,15 +142,20 @@ public enum RapidTimeControlPolicy {
         budget: SolverResourceBudget
     ) -> RapidMoveAllocation {
         let remaining = max(0, clock.remainingMilliseconds(whiteToMove: whiteToMove))
-        let movesPlayed = whiteToMove ? clock.moveCountWhite : clock.moveCountBlack
+        let movesPlayed = max(0, whiteToMove ? clock.moveCountWhite : clock.moveCountBlack)
         let movesLeft = max(8, control.maxMovesHorizon - min(movesPlayed, max(0, control.maxMovesHorizon - 8)))
-        let usable = max(0, remaining - control.minReserveMilliseconds)
-        let softBase = usable / movesLeft + (control.incrementMilliseconds * 3) / 4
+        let usable = remaining > control.minReserveMilliseconds ? remaining - control.minReserveMilliseconds : 0
+        let incBonus = (control.incrementMilliseconds / 4) * 3 + ((control.incrementMilliseconds % 4) * 3) / 4
+        let (rawSoftBase, softOverflow) = (usable / movesLeft).addingReportingOverflow(incBonus)
+        let softBase = softOverflow ? Int.max : rawSoftBase
         let soft = usable > 0 ? min(usable, max(1, softBase)) : 0
-        let cap = max(1, Int(Double(usable) * control.hardFractionCap))
+        let scaledCap = Double(usable) * control.hardFractionCap
+        let cap = scaledCap >= Double(usable) ? max(1, usable) : max(1, Int(scaledCap))
+        let (rawSoftTriple, tripleOverflow) = soft.multipliedReportingOverflow(by: 3)
+        let softTriple = tripleOverflow ? Int.max : rawSoftTriple
         let hard: Int
         if usable > 0 {
-            hard = min(usable, max(soft, min(cap, soft * 3)))
+            hard = min(usable, max(soft, min(cap, softTriple)))
         } else {
             hard = remaining > 0 ? max(1, remaining / 4) : 0
         }

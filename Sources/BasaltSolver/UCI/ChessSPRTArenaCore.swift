@@ -338,6 +338,7 @@ public enum ChessSPRTArena: Sendable {
         openings: [ChessArenaOpeningSeed],
         config: ChessArenaMatchConfig = ChessArenaMatchConfig()
     ) async throws -> ChessArenaMatchReport {
+        _ = try validatedTimeControlMilliseconds(config.timeControl)
         var scoreboard = ChessArenaScoreboard()
         var nextIndex = 0
         var stoppedEarly = false
@@ -425,7 +426,7 @@ private extension ChessSPRTArena {
             try Task.checkCancellation()
             let aToMove = position.whiteToMove == aIsWhite
             let selector = aToMove ? engineA : engineB
-            let request = makeRequest(gameId: gameId, position: position, movesUCI: movesUCI, aIsWhite: aIsWhite, config: config, ply: ply)
+            let request = try makeRequest(gameId: gameId, position: position, movesUCI: movesUCI, aIsWhite: aIsWhite, config: config, ply: ply)
             switch await selectAndApplyMove(selector: selector, request: request, position: &position) {
             case .moved(let uci, let ms):
                 movesUCI.append(uci)
@@ -466,7 +467,21 @@ private extension ChessSPRTArena {
     }
 }
 
-private extension ChessSPRTArena {
+extension ChessSPRTArena {
+    static func validatedTimeControlMilliseconds(
+        _ timeControl: LichessTimeControlSpec
+    ) throws -> (initialMs: Int, incrementMs: Int) {
+        guard timeControl.initialSeconds >= 0, timeControl.incrementSeconds >= 0 else {
+            throw UCIChessError.protocolViolation("Negative time control: \(timeControl.label)")
+        }
+        let (rawInitMs, initOverflow) = timeControl.initialSeconds.multipliedReportingOverflow(by: 1_000)
+        let (rawIncMs, incOverflow) = timeControl.incrementSeconds.multipliedReportingOverflow(by: 1_000)
+        guard !initOverflow, !incOverflow else {
+            throw UCIChessError.protocolViolation("Time control overflows milliseconds: \(timeControl.label)")
+        }
+        return (max(100, rawInitMs), rawIncMs)
+    }
+
     static func makeRequest(
         gameId: String,
         position: Chess,
@@ -474,9 +489,8 @@ private extension ChessSPRTArena {
         aIsWhite: Bool,
         config: ChessArenaMatchConfig,
         ply: Int
-    ) -> LichessMoveRequest {
-        let initMs = max(100, config.timeControl.initialSeconds * 1000)
-        let incMs = max(0, config.timeControl.incrementSeconds * 1000)
+    ) throws -> LichessMoveRequest {
+        let (initMs, incMs) = try validatedTimeControlMilliseconds(config.timeControl)
         let state = LichessGameStatePayload(
             moves: movesUCI.joined(separator: " "),
             wtime: initMs,
@@ -485,7 +499,7 @@ private extension ChessSPRTArena {
             binc: incMs,
             status: "started"
         )
-        let clock = LichessGameClock(initial: config.timeControl.initialSeconds, increment: config.timeControl.incrementSeconds)
+        let clock = LichessGameClock(initial: initMs, increment: incMs)
         var req = LichessMoveRequest(
             gameId: gameId,
             position: position,
@@ -498,6 +512,9 @@ private extension ChessSPRTArena {
         req.positionHistoryHashes = [position.zobristHash]
         return req
     }
+}
+
+private extension ChessSPRTArena {
 
     static func forfeitRecord(
         ctx: GameContext,

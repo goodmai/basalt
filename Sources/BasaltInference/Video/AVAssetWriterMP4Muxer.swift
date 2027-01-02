@@ -3,16 +3,17 @@ import AudioToolbox
 import BasaltCore
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 
 package struct AVVideoFrameBuffer: Sendable, Equatable {
-    package var width: Int
-    package var height: Int
-    package var bgraBytes: Data
+    package let width: Int
+    package let height: Int
+    package let bgraBytes: Data
 
     package init(width: Int, height: Int, bgraBytes: Data) throws(BasaltError) {
-        let expected = width * height * 4
-        guard width > 0, height > 0, bgraBytes.count == expected else {
+        let expected = try Self.checkedByteCount(width: width, height: height, bytesPerPixel: 4)
+        guard bgraBytes.count == expected else {
             throw .invalidRequestStructure(
                 details: "video muxer: frame buffer \(width)x\(height) requires \(expected) BGRA bytes, got \(bgraBytes.count)"
             )
@@ -23,11 +24,13 @@ package struct AVVideoFrameBuffer: Sendable, Equatable {
     }
 
     package static func fromRGBFloats(_ rgb: Span<Float>, width: Int, height: Int) throws(BasaltError) -> AVVideoFrameBuffer {
+        let rgbCount = try checkedByteCount(width: width, height: height, bytesPerPixel: 3)
+        let bgraCount = try checkedByteCount(width: width, height: height, bytesPerPixel: 4)
         let pixelCount = width * height
-        guard width > 0, height > 0, rgb.count >= pixelCount * 3 else {
+        guard rgb.count >= rgbCount else {
             throw .invalidRequestStructure(details: "video muxer: insufficient RGB float values for \(width)x\(height)")
         }
-        var out = Data(count: pixelCount * 4)
+        var out = Data(count: bgraCount)
         out.withUnsafeMutableBytes { rawBuf in
             guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
             for idx in 0 ..< pixelCount {
@@ -44,6 +47,18 @@ package struct AVVideoFrameBuffer: Sendable, Equatable {
         return try AVVideoFrameBuffer(width: width, height: height, bgraBytes: out)
     }
 
+    private static func checkedByteCount(width: Int, height: Int, bytesPerPixel: Int) throws(BasaltError) -> Int {
+        guard width > 0, height > 0 else {
+            throw .invalidRequestStructure(details: "video muxer: frame dimensions \(width)x\(height) must be positive")
+        }
+        let (pixels, mulOverflow) = width.multipliedReportingOverflow(by: height)
+        let (total, byteOverflow) = pixels.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !mulOverflow, !byteOverflow, pixels <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "video muxer: frame dimensions \(width)x\(height) exceed capacity")
+        }
+        return total
+    }
+
     private static func quantizeByte(_ value: Float) -> UInt8 {
         guard value.isFinite else { return 0 }
         let clamped = min(1.0, max(0.0, value))
@@ -52,9 +67,9 @@ package struct AVVideoFrameBuffer: Sendable, Equatable {
 }
 
 package struct AVAudioTrackPayload: Sendable, Equatable {
-    package var samplesInt16Interleaved: [Int16]
-    package var sampleRate: Int
-    package var channels: Int
+    package let samplesInt16Interleaved: [Int16]
+    package let sampleRate: Int
+    package let channels: Int
 
     package init(samplesInt16Interleaved: [Int16], sampleRate: Int = 44_100, channels: Int = 2) throws(BasaltError) {
         guard (1 ... 2).contains(channels), sampleRate > 0 else {
@@ -137,10 +152,15 @@ package enum AVAssetWriterMP4Muxer {
         spec: AVMuxingSpec,
         outputURL: URL
     ) async throws(BasaltError) {
-        guard !frames.isEmpty else {
-            throw .invalidRequestStructure(details: "video muxer: at least 1 video frame is required")
+        try validateMuxRequest(frames: frames, spec: spec)
+        guard outputURL.isFileURL else {
+            throw .invalidRequestStructure(details: "video muxer: outputURL must be a file URL")
         }
-        try? FileManager.default.removeItem(at: outputURL)
+        var existing = stat()
+        if Darwin.lstat(outputURL.path, &existing) == 0 {
+            throw .invalidRequestStructure(details: "video muxer: refusing to overwrite preexisting path \(outputURL.path)")
+        }
+        guard !Task.isCancelled else { throw .cancelled }
         let fileType: AVFileType = spec.containerFormat == .mov ? .mov : .mp4
         let writer: AVAssetWriter
         do {
@@ -150,6 +170,25 @@ package enum AVAssetWriterMP4Muxer {
         }
         writer.shouldOptimizeForNetworkUse = true
         try await writeTracks(writer: writer, frames: frames, audio: audio, spec: spec, outputURL: outputURL)
+    }
+
+    private static func validateMuxRequest(
+        frames: [AVVideoFrameBuffer],
+        spec: AVMuxingSpec
+    ) throws(BasaltError) {
+        guard !frames.isEmpty else {
+            throw .invalidRequestStructure(details: "video muxer: at least 1 video frame is required")
+        }
+        guard spec.width > 0, spec.height > 0, spec.fps > 0, CMTimeScale(exactly: spec.fps) != nil else {
+            throw .invalidRequestStructure(details: "video muxer: invalid spec \(spec.width)x\(spec.height) @ \(spec.fps) fps")
+        }
+        let (pixels, overflow) = spec.width.multipliedReportingOverflow(by: spec.height)
+        guard !overflow, pixels <= ImageInput.maxPixels else {
+            throw .invalidRequestStructure(details: "video muxer: spec dimensions \(spec.width)x\(spec.height) exceed capacity")
+        }
+        guard frames.allSatisfy({ $0.width == spec.width && $0.height == spec.height && $0.bgraBytes.count == pixels * 4 }) else {
+            throw .invalidRequestStructure(details: "video muxer: all video frames must match spec dimensions \(spec.width)x\(spec.height)")
+        }
     }
 
     private static func writeTracks(
@@ -182,21 +221,27 @@ package enum AVAssetWriterMP4Muxer {
             }
             await writer.finishWriting()
         } catch is CancellationError {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: outputURL)
+            withTaskCancellationShield {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputURL)
+            }
             throw .cancelled
         } catch let basaltErr as BasaltError {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: outputURL)
+            withTaskCancellationShield {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputURL)
+            }
             throw basaltErr
         } catch {
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: outputURL)
+            withTaskCancellationShield {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: outputURL)
+            }
             throw .modelInferenceError(details: "video muxer: \(error.localizedDescription)")
         }
         guard writer.status == .completed else {
             let reason = writer.error?.localizedDescription ?? "writer status \(writer.status.rawValue)"
-            try? FileManager.default.removeItem(at: outputURL)
+            withTaskCancellationShield { try? FileManager.default.removeItem(at: outputURL) }
             throw .modelInferenceError(details: "video muxer failed: \(reason)")
         }
     }
@@ -205,7 +250,8 @@ package enum AVAssetWriterMP4Muxer {
 extension AVAssetWriterMP4Muxer {
     fileprivate static func makeVideoInput(spec: AVMuxingSpec) -> AVAssetWriterInput {
         let codecType: AVVideoCodecType = spec.videoCodec == .hevc ? .hevc : .h264
-        let bitRate = max(256_000, spec.width * spec.height * spec.fps / 2)
+        let estimated = Double(spec.width) * Double(spec.height) * Double(max(1, spec.fps)) * 0.5
+        let bitRate = max(256_000, Int(min(estimated, Double(Int.max / 2))))
         let settings: [String: Any] = [
             AVVideoCodecKey: codecType,
             AVVideoWidthKey: spec.width,

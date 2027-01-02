@@ -109,9 +109,7 @@ public enum SpeechSafetensorsStore {
     }
 
     public static func isRegularFile(_ url: URL) -> Bool {
-        let resolved = url.resolvingSymlinksInPath()
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) && !isDir.boolValue
+        PosixIO.isRegularFile(path: url.path)
     }
 
     public static func readFile(
@@ -204,10 +202,12 @@ extension SpeechSafetensorsStore {
             g.shape.count == v.shape.count
                 && zip(g.shape, v.shape).allSatisfy { $0 == 1 || $0 == $1 }
         )
-        guard compatible, !v.values.isEmpty else {
+        guard compatible, !g.values.isEmpty, !v.values.isEmpty,
+              g.values.count == g.elementCount, v.values.count == v.elementCount,
+              g.values.allSatisfy(\.isFinite), v.values.allSatisfy(\.isFinite) else {
             throw .weightsCorrupted(
                 path: path,
-                reason: "\(family): incompatible weight_norm shapes for '\(key)': g=\(g.shape), v=\(v.shape)"
+                reason: "\(family): incompatible or non-finite weight_norm tensors for '\(key)': g=\(g.shape), v=\(v.shape)"
             )
         }
         let outer = max(1, v.shape.first ?? 1)
@@ -283,9 +283,9 @@ extension SpeechSafetensorsStore {
 }
 
 private extension SpeechSafetensorsStore {
-    static func readRegularFileData(at url: URL, family: String) throws(BasaltError) -> Data {
-        let resolved = url.resolvingSymlinksInPath()
-        let fd = open(resolved.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    static func readRegularFileData(at url: URL, allowedRoot: URL? = nil, family: String) throws(BasaltError) -> Data {
+        let openPath = try resolveContainedRegularPath(at: url, allowedRoot: allowedRoot, family: family)
+        let fd = open(openPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw .weightsCorrupted(path: url.path, reason: "\(family): missing safetensors file '\(url.lastPathComponent)'")
         }
@@ -315,7 +315,7 @@ private extension SpeechSafetensorsStore {
         in directory: URL,
         family: String
     ) throws(BasaltError) -> [String: SpeechTensor] {
-        let data = try readRegularFileData(at: indexURL, family: family)
+        let data = try readRegularFileData(at: indexURL, allowedRoot: directory, family: family)
         let decoded: ShardedIndex
         do {
             decoded = try JSONDecoder().decode(ShardedIndex.self, from: data)

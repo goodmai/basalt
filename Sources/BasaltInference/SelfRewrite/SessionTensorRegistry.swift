@@ -102,8 +102,19 @@ public struct SessionTensorRegistry: Sendable {
         guard array.size > 0 else {
             throw TensorRegistryError.invalidShape(key: key, detail: "tensor is empty")
         }
-        let frozen = materialize(array)
-        let floats = frozen.asType(.float32).flattened().asArray(Float.self)
+        let frozen = array.dtype == .float64
+            ? Device.withDefaultDevice(.cpu) { materialize(array) }
+            : materialize(array)
+        let floats: [Float]
+        if frozen.dtype == .float64 {
+            floats = Device.withDefaultDevice(.cpu) {
+                let f32 = frozen.asType(.float32).flattened()
+                eval(f32)
+                return f32.asArray(Float.self)
+            }
+        } else {
+            floats = frozen.asType(.float32).flattened().asArray(Float.self)
+        }
         guard floats.allSatisfy(\.isFinite) else {
             throw TensorRegistryError.nonFiniteTensor(key: key)
         }

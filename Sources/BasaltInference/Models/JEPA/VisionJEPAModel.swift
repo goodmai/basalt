@@ -271,6 +271,7 @@ public final class VisionJEPAModel: Module {
         super.init()
         syncTargetEncoderFromContext()
         targetEncoder.freeze()
+        MLX.eval(self)
     }
 
     public func syncTargetEncoderFromContext() {
@@ -344,6 +345,10 @@ extension VisionJEPAModel {
     ) throws(BasaltError) -> (totalLoss: Float, predictionLoss: Float, varianceTerm: Float) {
         let plan = try maskPlan.validated(totalPatches: config.totalPatches)
         _ = try contextEncoder.patchEmbed(input)
+        MLX.eval(self)
+        let wasTraining = training
+        train(true)
+        defer { train(wasTraining) }
         let stepFn = valueAndGrad(model: self) { mod, arrays in
             let out = mod.forwardLossUnchecked(input: arrays[0], plan: plan)
             return [out.totalLoss, out.predictionLoss, out.varianceTerm]

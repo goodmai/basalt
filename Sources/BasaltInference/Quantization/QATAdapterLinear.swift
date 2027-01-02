@@ -197,7 +197,7 @@ extension QATAdapterLinear {
         if let mac = baseLayer as? MACaQQuantizedLinear {
             let noRow: MLXArray
             if let rs = mac.rowScale {
-                let rsf = rs.asType(.float32)
+                let rsf = rs.asType(.float32).expandedDimensions(axis: -1)
                 noRow = wEff / which(abs(rsf) .> Float(1e-6), rsf, MLXArray(Float(1.0)))
             } else {
                 noRow = wEff
@@ -366,7 +366,7 @@ private enum QATCheckpointedCodec {
         let fwd = clip(pre.asType(.float32), min: Float(1e-4), max: Float(1e4))
         var dense = MACaQFusedKernels.differentiableBlockHadamard(
             qRot, scaleVector: MLXArray.ones([qRot.dim(-1)], dtype: .float32), blockSize: config.hadamardBlock) * fwd
-        if let row { dense = dense * row.asType(.float32) }
+        if let row { dense = dense * row.asType(.float32).expandedDimensions(axis: -1) }
         let dt = config.computeDType
         return (dense.dtype == dt ? dense : dense.asType(dt), bias, pre, levels)
     }

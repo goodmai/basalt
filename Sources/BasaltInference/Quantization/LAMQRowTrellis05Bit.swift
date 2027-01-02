@@ -157,12 +157,13 @@ package enum LAMQRowTrellis05Bit {
         let div = params.xDiv ?? (params.sharedInput ? slots : 1)
         let bufs = MatvecBuffers(x: xRotated, codes: codes, scales: scales, lut: lut, expertIDs: expertIDs)
         let n = try validateMatvecInputs(bufs, m: m, div: div)
+        let numExperts = scales.size / m
         let flat = MatvecBuffers(
             x: contiguous(xRotated.asType(.float32, stream: xRotated.dtype == .float64 ? .cpu : .default).reshaped(-1)),
             codes: contiguous(codes.reshaped(-1)),
             scales: contiguous(scales.reshaped(-1)),
             lut: contiguous(lut.reshaped(-1)),
-            expertIDs: contiguous(expertIDs.asType(.uint32).reshaped(-1))
+            expertIDs: sanitizeExpertIDs(expertIDs, numExperts: numExperts)
         )
         guard Device.defaultDevice() == .gpu else {
             return try cpuMatvec(flat, m: m, n: n, div: div)
@@ -171,7 +172,7 @@ package enum LAMQRowTrellis05Bit {
         let chunk = pairs.isMultiple(of: 128) ? 8 : (pairs.isMultiple(of: 64) ? 4 : 2)
         let blocks = slots * ((m + rowsPerHalfWarp - 1) / rowsPerHalfWarp)
         let ntg = max(1, min(maxThreadgroups, (blocks + 2 * simdgroups - 1) / (2 * simdgroups)))
-        let meta = MLXArray([UInt32(m), UInt32(slots), UInt32(div), UInt32(ntg), 0, 0, 0, 0])
+        let meta = MLXArray([UInt32(m), UInt32(slots), UInt32(div), UInt32(ntg), UInt32(numExperts), 0, 0, 0])
         return rtr0p5HalfWarpMatvecKernel(
             [flat.x, flat.codes, flat.scales, flat.lut, flat.expertIDs, meta],
             template: [
@@ -242,6 +243,21 @@ extension LAMQRowTrellis05Bit {
         return n
     }
 
+    private static func sanitizeExpertIDs(_ expertIDs: MLXArray, numExperts: Int) -> MLXArray {
+        if expertIDs.dtype == .int32 || expertIDs.dtype == .uint32 {
+            return contiguous(expertIDs.asType(.uint32).reshaped(-1))
+        }
+        let sentinel = MLXArray(sentinelExpertID)
+        let valid: MLXArray
+        if expertIDs.dtype == .uint64 {
+            valid = expertIDs .< MLXArray(UInt64(max(0, numExperts)))
+        } else {
+            let i64 = expertIDs.asType(.int64)
+            valid = (i64 .>= Int64(0)) .&& (i64 .< Int64(max(0, numExperts)))
+        }
+        return contiguous(which(valid, expertIDs.asType(.uint32), sentinel).reshaped(-1))
+    }
+
     private static func cpuMatvec(_ bufs: MatvecBuffers, m: Int, n: Int, div: Int) throws(BasaltError) -> MLXArray {
         let numExperts = bufs.scales.size / m
         let slots = bufs.expertIDs.size
@@ -259,12 +275,9 @@ extension LAMQRowTrellis05Bit {
         outRows.reserveCapacity(slots)
         for slot in 0 ..< slots {
             let eid = eids[slot]
-            if eid == sentinelExpertID {
+            if eid == sentinelExpertID || Int(eid) >= numExperts {
                 outRows.append(MLXArray.zeros([1, m], dtype: .float32))
                 continue
-            }
-            guard Int(eid) < numExperts else {
-                throw .invalidRequestStructure(details: "rtr0p5: expert id \(eid) out of bounds \(numExperts)")
             }
             let xRow = xMat[slot / div].reshaped([1, n])
             outRows.append(matmul(xRow, weights[Int(eid)].T))
@@ -380,7 +393,7 @@ private let rtr0p5HalfWarpMatvecSource = """
         tg_lut[i] = half2(lut[2u * i], lut[2u * i + 1u]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint m = meta[0], slots = meta[1], x_div = meta[2], ntg = meta[3];
+    const uint m = meta[0], slots = meta[1], x_div = meta[2], ntg = meta[3], num_experts = meta[4];
     const uint bps = (m + R - 1u) / R;
     const uint start = threadgroup_position_in_grid.x * blocks + simd * 2u + (lane >> 4);
     const ulong total_blocks = ulong(slots) * ulong(bps);
@@ -389,7 +402,7 @@ private let rtr0p5HalfWarpMatvecSource = """
         const uint r0 = uint(b % ulong(bps)) * R;
         const uint eid = expert_ids[slot];
         const ulong dst = ulong(slot) * ulong(m) + ulong(r0);
-        if (eid == 0xffffffffu) {
+        if (eid == 0xffffffffu || eid >= num_experts) {
             if (hl == 0u) {
                 for (uint r = 0u; r < R && r0 + r < m; ++r) {
                     y[dst + ulong(r)] = 0.0f;

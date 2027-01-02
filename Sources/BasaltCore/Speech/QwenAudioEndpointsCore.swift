@@ -203,19 +203,15 @@ public enum QwenAudioPayloadAudio: Sendable {
         rawBytes: Data, format: String, sampleRate: Int?
     ) throws(BasaltError) -> ([Float], Int) {
         if format == "wav" {
+            try prevalidateWAVHeader(rawBytes, expectedRate: sampleRate)
             let wav = try WAVEncoder.decode(rawBytes)
-            if let sampleRate, sampleRate != wav.sampleRate {
-                throw .invalidRequestStructure(details: "qwen audio sample_rate (\(sampleRate)) disagrees with WAV header (\(wav.sampleRate))")
-            }
             return (wav.samples, wav.sampleRate)
         }
         if format == "pcm_16k", let sampleRate, sampleRate != targetSampleRate {
             throw .invalidRequestStructure(details: "qwen audio format pcm_16k requires sample_rate \(targetSampleRate), got \(sampleRate)")
         }
         let rate = format == "pcm_16k" ? targetSampleRate : (sampleRate ?? targetSampleRate)
-        guard AudioChunk.validSampleRateRange.contains(rate) else {
-            throw .invalidRequestStructure(details: "qwen audio sample_rate must be in \(AudioChunk.validSampleRateRange) Hz")
-        }
+        try prevalidatePCMBounds(rawBytes.count, sampleRate: rate)
         let chunk = try AudioChunk.decodePCM16LE(rawBytes, sampleRate: rate)
         return (chunk.samples, chunk.sampleRate)
     }
@@ -255,7 +251,8 @@ public struct QwenAudioWordTimestamp: Sendable, Codable, Equatable {
         let lo = max(0.0, startMs.isFinite ? startMs : 0.0)
         let hi = max(lo, endMs.isFinite ? endMs : lo)
         (self.word, self.startMs, self.endMs) = (word, lo, hi)
-        (self.start, self.end, self.speaker, self.confidence) = (lo / 1_000.0, hi / 1_000.0, speaker, confidence)
+        let safeConfidence = confidence.flatMap { $0.isFinite ? $0 : nil }
+        (self.start, self.end, self.speaker, self.confidence) = (lo / 1_000.0, hi / 1_000.0, speaker, safeConfidence)
     }
 
     public init(from aligned: Qwen3AlignedWordTimestamp, speaker: String? = nil, confidence: Double? = nil) {

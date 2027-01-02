@@ -7,7 +7,10 @@ public struct AppleSpeechSynthesizer: SpeechSynthesizer {
     public let sampleRate: Int
 
     public init(sampleRate: Int = SpeechRequest.defaultSampleRate) {
-        self.sampleRate = max(8_000, sampleRate)
+        self.sampleRate = min(
+            AudioChunk.validSampleRateRange.upperBound,
+            max(AudioChunk.validSampleRateRange.lowerBound, sampleRate)
+        )
     }
 
     public var voices: [VoiceSpec] {
@@ -233,11 +236,15 @@ extension AppleSpeechSynthesizer {
     static func validatedConversionCapacity(
         frameLength: AVAudioFrameCount, sourceRate: Double, targetRate: Double
     ) throws(BasaltError) -> AVAudioFrameCount {
-        guard sourceRate.isFinite, sourceRate > 0 else {
-            throw .inferenceError("apple-speech received invalid source sample rate \(sourceRate)")
+        let minRate = Double(AudioChunk.validSampleRateRange.lowerBound)
+        let maxRate = Double(AudioChunk.validSampleRateRange.upperBound)
+        guard sourceRate.isFinite, sourceRate >= minRate, sourceRate <= maxRate,
+              targetRate.isFinite, targetRate >= minRate, targetRate <= maxRate else {
+            throw .inferenceError("apple-speech received invalid sample rate \(sourceRate) -> \(targetRate)")
         }
         let rawCapacity = Double(frameLength) * targetRate / sourceRate + 512
-        guard rawCapacity.isFinite, rawCapacity >= 0, rawCapacity <= Double(AVAudioFrameCount.max) else {
+        let maxCapacity = Double(min(Int(AVAudioFrameCount.max), AudioChunk.maxResampledSamples))
+        guard rawCapacity.isFinite, rawCapacity >= 0, rawCapacity <= maxCapacity else {
             throw .inferenceError("apple-speech output buffer capacity overflow")
         }
         return AVAudioFrameCount(rawCapacity)

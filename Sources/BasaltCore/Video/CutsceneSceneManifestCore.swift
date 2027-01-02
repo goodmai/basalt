@@ -229,21 +229,15 @@ extension CutsceneSafeArtifactLayout {
 extension CutsceneSafeArtifactLayout {
     public static func publishStagedFile(tempName: String, to fileName: String, in directoryURL: URL) throws(BasaltError) -> URL {
         try validateSafeFileName(tempName)
+        try validateSafeFileName(fileName)
+        guard tempName != fileName else {
+            throw .invalidRequestStructure(details: "cutscene: staged entry '\(tempName)' must differ from target '\(fileName)'")
+        }
         let root = try ensureContainedOutputDirectory(directoryURL)
         let targetURL = try resolveContainedFile(named: fileName, in: root)
         try withTaskCancellationShield { () throws(BasaltError) in
             let dirFD = try PosixIO.openDirectory(path: root.path, allowSymlinks: false)
-            var existing = Darwin.stat()
-            if Darwin.fstatat(dirFD.rawValue, fileName, &existing, AT_SYMLINK_NOFOLLOW) == 0,
-               (existing.st_mode & S_IFMT) != S_IFREG {
-                _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0)
-                throw .invalidRequestStructure(details: "cutscene: refusing to overwrite non-regular file '\(fileName)'")
-            }
-            guard Darwin.renameat(dirFD.rawValue, tempName, dirFD.rawValue, fileName) == 0 else {
-                _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0)
-                throw .invalidRequestStructure(details: "cutscene: renameat failed for '\(fileName)'")
-            }
-            _ = Darwin.fsync(dirFD.rawValue)
+            try publishStaged(tempName: tempName, to: fileName, inDirFD: dirFD, unlinkTempOnFailure: false)
         }
         return targetURL
     }
@@ -255,7 +249,7 @@ extension CutsceneSafeArtifactLayout {
         mode: mode_t = S_IRUSR | S_IWUSR
     ) throws(BasaltError) -> URL {
         let root = try ensureContainedOutputDirectory(directoryURL)
-        _ = try resolveContainedFile(named: fileName, in: root)
+        let targetURL = try resolveContainedFile(named: fileName, in: root)
         let tempName = ".tmp-\(UUID().uuidString)"
         try withTaskCancellationShield { () throws(BasaltError) in
             let dirFD = try PosixIO.openDirectory(path: root.path, allowSymlinks: false)
@@ -273,8 +267,37 @@ extension CutsceneSafeArtifactLayout {
                 _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0)
                 throw error
             }
+            try publishStaged(tempName: tempName, to: fileName, inDirFD: dirFD, unlinkTempOnFailure: true)
         }
-        return try publishStagedFile(tempName: tempName, to: fileName, in: root)
+        return targetURL
+    }
+
+    private static func publishStaged(
+        tempName: String,
+        to fileName: String,
+        inDirFD dirFD: borrowing PosixFileDescriptor,
+        unlinkTempOnFailure: Bool
+    ) throws(BasaltError) {
+        var staged = Darwin.stat()
+        guard Darwin.fstatat(dirFD.rawValue, tempName, &staged, AT_SYMLINK_NOFOLLOW) == 0,
+              (staged.st_mode & S_IFMT) == S_IFREG else {
+            throw .invalidRequestStructure(details: "cutscene: staged entry '\(tempName)' must be a regular file")
+        }
+        var existing = Darwin.stat()
+        if Darwin.fstatat(dirFD.rawValue, fileName, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            if (existing.st_mode & S_IFMT) != S_IFREG {
+                if unlinkTempOnFailure { _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0) }
+                throw .invalidRequestStructure(details: "cutscene: refusing to overwrite non-regular file '\(fileName)'")
+            }
+            if existing.st_dev == staged.st_dev && existing.st_ino == staged.st_ino {
+                throw .invalidRequestStructure(details: "cutscene: staged entry '\(tempName)' aliases target '\(fileName)'")
+            }
+        }
+        guard Darwin.renameat(dirFD.rawValue, tempName, dirFD.rawValue, fileName) == 0 else {
+            if unlinkTempOnFailure { _ = Darwin.unlinkat(dirFD.rawValue, tempName, 0) }
+            throw .invalidRequestStructure(details: "cutscene: renameat failed for '\(fileName)'")
+        }
+        _ = Darwin.fsync(dirFD.rawValue)
     }
 }
 

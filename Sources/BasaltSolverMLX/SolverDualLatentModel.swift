@@ -56,6 +56,7 @@ public final class SolverDualLatentModel: Module {
         _predictor.wrappedValue = SolverPredictor(config: config)
         super.init()
         emaCondEncoder.freeze()
+        eval(self)
     }
 
     public func syncEMAFromOnline() {

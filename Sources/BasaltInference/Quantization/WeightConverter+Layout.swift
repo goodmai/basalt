@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -58,8 +59,7 @@ struct SourceLayout {
         let entries = (config["raon_global_scaled_linears"] as? [String]) ?? []
         var out: Set<String> = []
         for entry in entries {
-            out.insert(entry)
-            out.insert(entry.hasPrefix("model.") ? String(entry.dropFirst("model.".count)) : "model.\(entry)")
+            out.formUnion(LayerPathCandidates.candidates(for: entry))
         }
         return out
     }

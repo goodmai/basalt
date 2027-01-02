@@ -67,12 +67,17 @@ extension MCPServer {
         }
     }
 
+    static func sanitizedHITLArgumentsSummary(_ args: [String: Any]?) -> String {
+        let rawSummary = args
+            .flatMap { JSONSerialization.isValidJSONObject($0) ? (try? JSONSerialization.data(withJSONObject: $0)) : nil }
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return String(SecretRedactor.redact(rawSummary).prefix(256))
+    }
+
     func enforceHITLApproval(toolName: String, args: [String: Any]?) async throws(MCPFailure) {
         guard let approvals = hitlApprovals, await approvals.requiresApproval(toolName: toolName) else { return }
         let requestId = UUID().uuidString
-        let summary = args.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .map { String($0.prefix(256)) } ?? "{}"
+        let summary = Self.sanitizedHITLArgumentsSummary(args)
         do throws(BasaltError) {
             _ = try await approvals.enqueue(
                 id: requestId,

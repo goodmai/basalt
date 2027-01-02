@@ -9,10 +9,13 @@ package enum Tucker3DNativeLoader {
         let configURL = directory.appending(component: "config.json")
         guard let data = try? Data(contentsOf: configURL),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let raw = json[Tucker3DGaugeConfig.configKey] else {
+              let raw = json[Tucker3DGaugeConfig.configKey],
+              !(raw is NSNull) else {
             return nil
         }
-        guard let manifestData = try? JSONSerialization.data(withJSONObject: raw),
+        guard raw is [String: Any],
+              JSONSerialization.isValidJSONObject(raw),
+              let manifestData = try? JSONSerialization.data(withJSONObject: raw),
               let decoded = try? JSONDecoder().decode(Tucker3DManifest.self, from: manifestData),
               decoded.version == 1,
               decoded.surgeryType == Tucker3DGaugeConfig.surgeryType else {
@@ -52,15 +55,20 @@ package enum Tucker3DNativeLoader {
 
     package static func installPlaceholders(manifest: Tucker3DManifest, in model: Module) throws(BasaltError) {
         let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        var swapped = false
+        defer {
+            if swapped { model.invalidateCompiledTraces() }
+        }
         for layer in manifest.layers.values.sorted(by: { $0.layerIndex < $1.layerIndex }) {
             if layer.kFactored {
                 try replaceWithPlaceholder(path: layer.kProjPath, rank: layer.ranks.rInK, named: named, root: model)
+                swapped = true
             }
             if layer.vFactored {
                 try replaceWithPlaceholder(path: layer.vProjPath, rank: layer.ranks.rInV, named: named, root: model)
+                swapped = true
             }
         }
-        model.invalidateCompiledTraces()
     }
 
     private static func replaceWithPlaceholder(

@@ -341,7 +341,7 @@ package enum LTX25RealLoader {
                 return
             }
         }
-        LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: dirs, module: model)
+        try LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: dirs, module: model)
     }
 
     private static func stripPrefix(_ raw: String) -> String {

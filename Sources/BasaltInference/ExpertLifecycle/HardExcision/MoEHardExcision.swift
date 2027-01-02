@@ -212,9 +212,19 @@ public enum MoEHardExcision {
         guard array.size > 0 else {
             throw .shapeMismatch(expected: "non-empty tensor \(name)", actual: "\(array.shape)")
         }
-        let check = MLX.all(MLX.isFinite(array))
-        eval(check)
-        guard check.item(Bool.self) else {
+        let allFinite: Bool
+        if array.dtype == .float64 {
+            allFinite = Device.withDefaultDevice(.cpu) {
+                let check = MLX.all(MLX.isFinite(array))
+                eval(check)
+                return check.item(Bool.self)
+            }
+        } else {
+            let check = MLX.all(MLX.isFinite(array))
+            eval(check)
+            allFinite = check.item(Bool.self)
+        }
+        guard allFinite else {
             throw .nonFiniteTensor(name: name)
         }
     }

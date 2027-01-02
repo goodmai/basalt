@@ -48,6 +48,8 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
         [
             "/v1/models/load", "/v1/models/download", "/v1/models/publish",
             "/v1/models/sleep", "/v1/models/wake", "/v1/memory/cap",
+            "/v1/vram", "/v1/memory/elastic",
+            "/v1/world/simready/inspect",
             "/v1/cale/cartridges/swap", "/v1/cale/cartridges/compose", "/v1/cartridges/activate",
             "/api/v1/cale/cartridges/swap", "/api/v1/cale/cartridges/compose", "/api/v1/cartridges/activate",
             "/v1/models/compose", "/api/v1/models/compose",
@@ -84,7 +86,8 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/containers", "/v1/containers/", "/api/v1/containers", "/api/v1/containers/",
             "/v1/xray/", "/api/v1/xray/",
             "/v1/additive/", "/api/v1/additive/",
-            "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado",
+            "/v1/solver/chess",
+            "/api/v1/datasets", "/api/v1/publish/postiz", "/api/v1/adapters/vikado", "/api/v1/adapters/cutstorm",
             "/admin", "/admin/",
         ]
     }

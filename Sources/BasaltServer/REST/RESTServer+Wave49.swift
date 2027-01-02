@@ -2,7 +2,7 @@ import Hummingbird
 
 extension RESTServer {
     func addWave49Routes(to oai: RouterGroup<BasicRequestContext>) {
-        CaleCartridgesController(control: caleCartridges, allowedOrigins: config.allowedOrigins).add(to: oai)
+        CaleCartridgesController(control: caleCartridges, allowedOrigins: config.allowedOrigins, listener: listener).add(to: oai)
         MicroJevController(control: microJev ?? Self.defaultMicroJevControl(orchestrator: orchestrator)).add(to: oai)
         CaleEpistemicController().add(to: oai)
         Monograph10ComposeController().add(to: oai)

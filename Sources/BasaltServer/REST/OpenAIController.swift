@@ -59,7 +59,11 @@ extension OpenAIController {
         }
         do {
             let report = try await orchestrator.research { model throws(BasaltError) in try await ResearchCall.lab(model).score(dto) }
-            return makeDataResponse(try JSONEncoder().encode(report))
+            let encoder = JSONEncoder()
+            encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+            )
+            return makeDataResponse(try encoder.encode(report))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/score")
         }

@@ -43,8 +43,15 @@ enum GraphQLQueryLimits {
                     throw .invalidRequestStructure(details: "basalt_query accepts query operations only; use basalt_mutate for mutations")
                 }
                 var rootFields = 0
+                var visits = 0
                 var active: Set<String> = []
-                try countRootFields(in: operation.selectionSet, fragments: fragments, active: &active, count: &rootFields)
+                try countRootFields(
+                    in: operation.selectionSet,
+                    fragments: fragments,
+                    active: &active,
+                    count: &rootFields,
+                    visits: &visits
+                )
             }
             let context = WalkContext(
                 fragments: fragments,
@@ -86,16 +93,27 @@ enum GraphQLQueryLimits {
         in selectionSet: SelectionSet,
         fragments: [String: FragmentDefinition],
         active: inout Set<String>,
-        count: inout Int
+        count: inout Int,
+        visits: inout Int
     ) throws(BasaltError) {
         for selection in selectionSet.selections {
+            visits += 1
+            guard visits <= maxSelectedFields else {
+                throw .invalidRequestStructure(details: "GraphQL query selected fields exceed limit of \(maxSelectedFields)")
+            }
             if selection is Field {
                 count += 1
                 guard count <= 1 else {
                     throw .invalidRequestStructure(details: "GraphQL mutations allow at most 1 root field per request")
                 }
             } else if let inline = selection as? InlineFragment {
-                try countRootFields(in: inline.selectionSet, fragments: fragments, active: &active, count: &count)
+                try countRootFields(
+                    in: inline.selectionSet,
+                    fragments: fragments,
+                    active: &active,
+                    count: &count,
+                    visits: &visits
+                )
             } else if let spread = selection as? FragmentSpread {
                 let name = spread.name.value
                 guard active.insert(name).inserted else {
@@ -103,7 +121,13 @@ enum GraphQLQueryLimits {
                 }
                 defer { active.remove(name) }
                 if let fragment = fragments[name] {
-                    try countRootFields(in: fragment.selectionSet, fragments: fragments, active: &active, count: &count)
+                    try countRootFields(
+                        in: fragment.selectionSet,
+                        fragments: fragments,
+                        active: &active,
+                        count: &count,
+                        visits: &visits
+                    )
                 }
             }
         }

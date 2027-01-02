@@ -71,12 +71,14 @@ public enum Qwen4AuTGGUFKeyMapper: Sendable {
     public static func needsConv2dOIHWToOHWITranspose(
         localKey: String,
         tensorShape: [Int],
-        audioConfig: Qwen3ASRAudioConfig
+        audioConfig: Qwen3ASRAudioConfig,
+        checkpointIsOIHW: Bool? = nil
     ) -> Bool {
         Qwen3ASRWeightKeyMapper.needsConv2dOIHWToOHWITranspose(
             canonicalKey: "audio_tower." + localKey,
             tensorShape: tensorShape,
-            audioConfig: audioConfig
+            audioConfig: audioConfig,
+            checkpointIsOIHW: checkpointIsOIHW
         )
     }
 
@@ -139,7 +141,7 @@ extension Qwen4AuTGGUFKeyMapper {
         if boolMeta(metadata, key: "clip.has_audio_encoder") == false {
             throw .modelConfigurationInvalid(path: path, reason: "GGUF projector declares clip.has_audio_encoder = false")
         }
-        let inferred = inferDimsFromTensors(tensorDims)
+        let inferred = try inferDimsFromTensors(tensorDims, path: path)
         var config = Qwen3ASRAudioConfig()
         config.modelType = "qwen3_omni_moe_audio_encoder"
         config.numMelBins = intMeta(metadata, keys: ["clip.audio.num_mel_bins"]) ?? 128
@@ -161,7 +163,17 @@ extension Qwen4AuTGGUFKeyMapper {
             config.layerNormEps = eps
         }
         config.activationFunction = activationMeta(metadata)
-        return try config.validated(path: path)
+        let validated = try config.validated(path: path)
+        if let availableCount = inferred.layerCount {
+            let expectedLayers = Set(0 ..< validated.encoderLayers)
+            guard availableCount == validated.encoderLayers, inferred.layerIndices == expectedLayers else {
+                throw .modelConfigurationInvalid(
+                    path: path,
+                    reason: "GGUF audio block_count (\(validated.encoderLayers)) does not match available layers (\(inferred.layerIndices.sorted()))"
+                )
+            }
+        }
+        return validated
     }
 
     private static func defaultWindowInfer(for nWindow: Int) -> Int {
@@ -179,9 +191,13 @@ extension Qwen4AuTGGUFKeyMapper {
         var ffnDim: Int?
         var outputDim: Int?
         var layerCount: Int?
+        var layerIndices: Set<Int> = []
     }
 
-    private static func inferDimsFromTensors(_ tensorDims: [String: [Int]]) -> InferredTensorDims {
+    private static func inferDimsFromTensors(
+        _ tensorDims: [String: [Int]],
+        path: String
+    ) throws(BasaltError) -> InferredTensorDims {
         var out = InferredTensorDims()
         var maxLayer = -1
         for (rawKey, dims) in tensorDims {
@@ -196,21 +212,33 @@ extension Qwen4AuTGGUFKeyMapper {
                 out.outputDim = dims[1]
             }
             if let layerIdx = layerIndex(fromLocalKey: local) {
+                guard layerIdx >= 0, layerIdx < Qwen3ASRAudioConfig.maxEncoderLayers else {
+                    throw .modelConfigurationInvalid(path: path, reason: "GGUF audio layer index \(layerIdx) exceeds bound")
+                }
+                out.layerIndices.insert(layerIdx)
                 maxLayer = max(maxLayer, layerIdx)
             }
         }
-        if maxLayer >= 0 { out.layerCount = maxLayer + 1 }
+        if maxLayer >= 0 {
+            let (count, overflow) = maxLayer.addingReportingOverflow(1)
+            guard !overflow else {
+                throw .modelConfigurationInvalid(path: path, reason: "GGUF audio layer count overflowed")
+            }
+            out.layerCount = count
+        }
         return out
     }
+}
 
-    private static func layerIndex(fromLocalKey local: String) -> Int? {
+private extension Qwen4AuTGGUFKeyMapper {
+    static func layerIndex(fromLocalKey local: String) -> Int? {
         guard local.hasPrefix("layers.") else { return nil }
         let rest = local.dropFirst("layers.".count)
         guard let dot = rest.firstIndex(of: ".") else { return nil }
         return Int(rest[..<dot])
     }
 
-    private static func isO4NativeMetadata(_ metadata: [String: GGUFValue]) -> Bool {
+    static func isO4NativeMetadata(_ metadata: [String: GGUFValue]) -> Bool {
         for key in ["general.architecture", "clip.projector_type", "general.name"] {
             if case .string(let raw) = metadata[key] {
                 let lower = raw.lowercased()
@@ -222,12 +250,12 @@ extension Qwen4AuTGGUFKeyMapper {
         return false
     }
 
-    private static func boolMeta(_ metadata: [String: GGUFValue], key: String) -> Bool? {
+    static func boolMeta(_ metadata: [String: GGUFValue], key: String) -> Bool? {
         if case .bool(let value) = metadata[key] { return value }
         return nil
     }
 
-    private static func intMeta(_ metadata: [String: GGUFValue], keys: [String]) -> Int? {
+    static func intMeta(_ metadata: [String: GGUFValue], keys: [String]) -> Int? {
         for key in keys {
             guard let raw = metadata[key] else { continue }
             switch raw {
@@ -239,7 +267,7 @@ extension Qwen4AuTGGUFKeyMapper {
         return nil
     }
 
-    private static func floatMeta(_ metadata: [String: GGUFValue], keys: [String]) -> Float? {
+    static func floatMeta(_ metadata: [String: GGUFValue], keys: [String]) -> Float? {
         for key in keys {
             guard let raw = metadata[key] else { continue }
             switch raw {
@@ -252,10 +280,8 @@ extension Qwen4AuTGGUFKeyMapper {
         return nil
     }
 
-    private static func activationMeta(_ metadata: [String: GGUFValue]) -> String {
-        if case .string(let act) = metadata["clip.audio.activation_function"], !act.isEmpty {
-            return act
-        }
+    static func activationMeta(_ metadata: [String: GGUFValue]) -> String {
+        if case .string(let act) = metadata["clip.audio.activation_function"], !act.isEmpty { return act }
         if case .bool(true) = metadata["clip.audio.use_silu"] { return "silu" }
         return "gelu"
     }

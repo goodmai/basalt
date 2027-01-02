@@ -7,10 +7,21 @@ extension TFQ6MetalSource {
         uint row = threadgroup_position_in_grid.z;
         uint sg = simdgroup_index_in_threadgroup;
         uint lane = thread_index_in_simdgroup;
-        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5];
+        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5], numExperts = meta[6];
         uint nbr = R >> 7, n_bc = C >> 7, r0 = rb * 128u;
         if (row >= rows || slot >= topK || r0 >= R) return;
         uint e = uint(expert_inds[ulong(row) * topK + slot]);
+        if (e >= numExperts) {
+            if (sg == 0u) {
+                device T* dst = out + (ulong(row) * topK + slot) * origR;
+                uint o0 = r0 + lane, o1 = o0 + 32u, o2 = o0 + 64u, o3 = o0 + 96u;
+                if (o0 < origR) dst[o0] = static_cast<T>(0.0f);
+                if (o1 < origR) dst[o1] = static_cast<T>(0.0f);
+                if (o2 < origR) dst[o2] = static_cast<T>(0.0f);
+                if (o3 < origR) dst[o3] = static_cast<T>(0.0f);
+            }
+            return;
+        }
         uint r2g = uint(rates[ulong(e) * nbr + rb]);
         uint twg = 4u * r2g;
         float ug = tfq6_unit_f32(r2g);
@@ -83,7 +94,7 @@ extension TFQ6MetalSource {
         uint row = threadgroup_position_in_grid.y;
         uint sg = simdgroup_index_in_threadgroup;
         uint lane = thread_index_in_simdgroup;
-        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5];
+        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5], numExperts = meta[6];
         uint nbr = R >> 7, n_bc = C >> 7, r0 = rb * 128u;
         if (row >= rows || r0 >= R) return;
         threadgroup float sm_x[128], sm_out[128];
@@ -91,6 +102,7 @@ extension TFQ6MetalSource {
         float4 sum_v = float4(0.0f);
         for (uint slot = 0u; slot < topK; ++slot) {
             uint e = uint(expert_inds[ulong(row) * topK + slot]);
+            if (e >= numExperts) { continue; }
             float wt = float(router_weights[ulong(row) * topK + slot]);
             uint r2 = uint(rates[ulong(e) * nbr + rb]);
             uint tw = 4u * r2;
@@ -156,11 +168,22 @@ extension TFQ6MetalSource {
         uint row = threadgroup_position_in_grid.z;
         uint sg = simdgroup_index_in_threadgroup;
         uint lane = thread_index_in_simdgroup;
-        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5], xPerSlot = meta[6];
+        uint rows = meta[0], topK = meta[1], R = meta[2], C = meta[3], origR = meta[4], origC = meta[5], xPerSlot = meta[6], numExperts = meta[7];
         uint nbr = R >> 7, n_bc = C >> 7, r0 = rb * 128u;
         if (row >= rows || slot >= topK || r0 >= R) return;
         ulong flatSlot = ulong(row) * topK + slot;
         uint e = uint(expert_inds[flatSlot]);
+        if (e >= numExperts) {
+            if (sg == 0u) {
+                device T* yr = out + flatSlot * origR;
+                uint o0 = r0 + lane, o1 = o0 + 32u, o2 = o0 + 64u, o3 = o0 + 96u;
+                if (o0 < origR) yr[o0] = static_cast<T>(0.0f);
+                if (o1 < origR) yr[o1] = static_cast<T>(0.0f);
+                if (o2 < origR) yr[o2] = static_cast<T>(0.0f);
+                if (o3 < origR) yr[o3] = static_cast<T>(0.0f);
+            }
+            return;
+        }
         uint r2 = uint(rates[ulong(e) * nbr + rb]);
         uint tw = 4u * r2;
         float unit = tfq6_unit_f32(r2);

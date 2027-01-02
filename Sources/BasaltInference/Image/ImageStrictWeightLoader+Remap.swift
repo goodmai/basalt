@@ -4,10 +4,10 @@ import MLXNN
 import BasaltCore
 
 extension ImageStrictWeightLoader {
-    struct MLXQuantSpec {
-        let bits: Int
-        let groupSize: Int
-        let mode: QuantizationMode
+    package struct MLXQuantSpec {
+        package let bits: Int
+        package let groupSize: Int
+        package let mode: QuantizationMode
     }
 
     static func collectScaleModulePaths(batches: [ComponentBatch]) -> Set<String> {
@@ -34,13 +34,14 @@ extension ImageStrictWeightLoader {
         let rootDirs = [directory.appending(component: "transformer"), directory]
         let rootHasMACaQ = try installMACaQManifestIfPresent(in: rootDirs, into: module)
         if !rootHasMACaQ {
-            if let rootSpec = readQuantizationSpec(in: rootDirs) {
-                applyMLXQuantization(
+            if let rootSpec = try readQuantizationSpec(in: rootDirs) {
+                try applyMLXQuantization(
                     to: module,
                     spec: rootSpec,
                     scaleModulePaths: scaleModulePaths,
                     keyPrefix: "",
-                    requiredPathPrefix: nil
+                    requiredPathPrefix: nil,
+                    path: directory.path
                 )
             }
             let textDirs = [
@@ -48,13 +49,14 @@ extension ImageStrictWeightLoader {
                 directory.appending(component: "text_encoder_2"),
             ]
             for textDir in textDirs {
-                if let textSpec = readQuantizationSpec(in: [textDir]) {
-                    applyMLXQuantization(
+                if let textSpec = try readQuantizationSpec(in: [textDir]) {
+                    try applyMLXQuantization(
                         to: module,
                         spec: textSpec,
                         scaleModulePaths: scaleModulePaths,
                         keyPrefix: "",
-                        requiredPathPrefix: "text_enc."
+                        requiredPathPrefix: "text_enc.",
+                        path: textDir.path
                     )
                 }
             }
@@ -66,13 +68,14 @@ extension ImageStrictWeightLoader {
             [directory.appending(component: "vae")]
         }
         let vaeHasMACaQ = try installMACaQManifestIfPresent(in: vaeDirs, into: vaeModule, stripPrefix: "vae.")
-        if !vaeHasMACaQ, let vaeSpec = readQuantizationSpec(in: vaeDirs) {
-            applyMLXQuantization(
+        if !vaeHasMACaQ, let vaeSpec = try readQuantizationSpec(in: vaeDirs) {
+            try applyMLXQuantization(
                 to: vaeModule,
                 spec: vaeSpec,
                 scaleModulePaths: scaleModulePaths,
                 keyPrefix: "vae.",
-                requiredPathPrefix: nil
+                requiredPathPrefix: nil,
+                path: directory.path
             )
         }
     }
@@ -85,45 +88,125 @@ extension ImageStrictWeightLoader {
     ) throws(BasaltError) -> Bool {
         for candidate in candidates {
             if let manifest = try MACaQNativeLoader.manifest(in: candidate) {
-                let modules: [String: MACaQLayerSpec]
-                if let stripPrefix {
-                    modules = Dictionary(uniqueKeysWithValues: manifest.modules.map { key, spec in
-                        let clean = key.hasPrefix(stripPrefix) ? String(key.dropFirst(stripPrefix.count)) : key
-                        return (clean, spec)
-                    })
-                } else {
-                    modules = manifest.modules
-                }
+                let modules = try resolveMACaQModules(manifest.modules, stripPrefix: stripPrefix, path: candidate.path)
                 try MACaQNativeLoader.install(modules, in: module)
                 return true
             }
         }
         return false
     }
+}
 
-    private static func readQuantizationSpec(in directories: [URL]) -> MLXQuantSpec? {
+extension ImageStrictWeightLoader {
+    private static func resolveMACaQModules(
+        _ rawModules: [String: MACaQLayerSpec],
+        stripPrefix: String?,
+        path: String
+    ) throws(BasaltError) -> [String: MACaQLayerSpec] {
+        guard let stripPrefix else { return rawModules }
+        var stripped: [String: MACaQLayerSpec] = [:]
+        stripped.reserveCapacity(rawModules.count)
+        for (key, spec) in rawModules {
+            let clean = key.hasPrefix(stripPrefix) ? String(key.dropFirst(stripPrefix.count)) : key
+            guard stripped[clean] == nil else {
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "macaq: duplicate module '\(clean)' after stripping '\(stripPrefix)'"
+                )
+            }
+            stripped[clean] = spec
+        }
+        return stripped
+    }
+
+    package static func readQuantizationSpec(in directories: [URL]) throws(BasaltError) -> MLXQuantSpec? {
         for dir in directories {
             let cfgURL = dir.appending(component: "config.json")
-            guard isRegularFile(cfgURL),
-                  let data = try? Data(contentsOf: cfgURL.resolvingSymlinksInPath()),
+            guard let data = try? PosixIO.readRegularFile(path: cfgURL.path, maxBytes: 16 * 1024 * 1024, allowSymlinks: true),
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) else {
                 continue
             }
-            let rawBits = quant["bits"] as? Int
-            let rawGroup = quant["group_size"] as? Int
-            guard rawBits != nil || rawGroup != nil else { continue }
-            let bits = max(2, min(8, rawBits ?? 4))
-            let groupSize = max(16, rawGroup ?? 64)
-            let modeStr = (quant["mode"] as? String)?.lowercased() ?? "affine"
-            let mode: QuantizationMode = switch modeStr {
-            case "mxfp4": .mxfp4
-            case "nvfp4": .nvfp4
-            default: .affine
+            let hasMode = quant["mode"] != nil
+            let hasBits = quant["bits"] != nil
+            let hasGroup = quant["group_size"] != nil
+            guard hasMode || hasBits || hasGroup else { continue }
+            let mode = try parseStrictQuantMode(quant["mode"], path: cfgURL.path)
+            let rawBits = try parseOptionalStrictInt(quant["bits"], field: "bits", path: cfgURL.path)
+            let rawGroup = try parseOptionalStrictInt(quant["group_size"], field: "group_size", path: cfgURL.path)
+            let defaultBits = mode == .mxfp8 ? 8 : 4
+            let defaultGroup = switch mode {
+            case .mxfp4, .mxfp8: 32
+            case .nvfp4: 16
+            case .affine: 64
             }
-            return MLXQuantSpec(bits: bits, groupSize: groupSize, mode: mode)
+            return try validateMLXQuantSpec(
+                mode: mode,
+                bits: rawBits ?? defaultBits,
+                groupSize: rawGroup ?? defaultGroup,
+                path: cfgURL.path
+            )
         }
         return nil
+    }
+
+    package static func validateMLXQuantSpec(
+        mode: QuantizationMode,
+        bits: Int,
+        groupSize: Int,
+        path: String
+    ) throws(BasaltError) -> MLXQuantSpec {
+        let valid: Bool
+        switch mode {
+        case .affine:
+            valid = [32, 64, 128].contains(groupSize) && [1, 2, 3, 4, 5, 6, 8].contains(bits)
+        case .mxfp4:
+            valid = bits == 4 && groupSize == 32
+        case .mxfp8:
+            valid = bits == 8 && groupSize == 32
+        case .nvfp4:
+            valid = bits == 4 && groupSize == 16
+        @unknown default:
+            valid = false
+        }
+        guard valid else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "unsupported MLX quantization spec mode=\(mode) bits=\(bits) group_size=\(groupSize)"
+            )
+        }
+        return MLXQuantSpec(bits: bits, groupSize: groupSize, mode: mode)
+    }
+
+    private static func parseStrictQuantMode(_ raw: Any?, path: String) throws(BasaltError) -> QuantizationMode {
+        guard let raw else { return .affine }
+        guard let text = raw as? String else {
+            throw .modelConfigurationInvalid(path: path, reason: "quantization mode must be a string")
+        }
+        switch text.lowercased() {
+        case "affine": return .affine
+        case "mxfp4": return .mxfp4
+        case "mxfp8": return .mxfp8
+        case "nvfp4": return .nvfp4
+        default:
+            throw .modelConfigurationInvalid(path: path, reason: "unsupported MLX quantization mode '\(text)'")
+        }
+    }
+
+    private static func parseOptionalStrictInt(
+        _ raw: Any?,
+        field: String,
+        path: String
+    ) throws(BasaltError) -> Int? {
+        guard let raw else { return nil }
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+            throw .modelConfigurationInvalid(path: path, reason: "quantization \(field) must be an integer")
+        }
+        let d = num.doubleValue
+        guard d.isFinite, d.rounded() == d, let exact = Int(exactly: d) else {
+            throw .modelConfigurationInvalid(path: path, reason: "quantization \(field) must be an exact integer")
+        }
+        return exact
     }
 
     private static func applyMLXQuantization(
@@ -131,16 +214,21 @@ extension ImageStrictWeightLoader {
         spec: MLXQuantSpec,
         scaleModulePaths: Set<String>,
         keyPrefix: String,
-        requiredPathPrefix: String?
-    ) {
-        quantize(model: module, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode) { path, mod in
-            guard type(of: mod) == Linear.self, let lin = mod as? Linear else { return false }
-            guard lin.weight.dim(-1).isMultiple(of: spec.groupSize) else { return false }
-            if let requiredPathPrefix, !path.hasPrefix(requiredPathPrefix) { return false }
-            if scaleModulePaths.isEmpty { return true }
-            let fullPath = keyPrefix.isEmpty ? path : (keyPrefix + path)
-            return scaleModulePaths.contains(fullPath) || scaleModulePaths.contains(path)
+        requiredPathPrefix: String?,
+        path: String
+    ) throws(BasaltError) {
+        var updates: [(String, Module)] = []
+        for (modPath, leaf) in module.leafModules().flattened() {
+            guard type(of: leaf) == Linear.self, let lin = leaf as? Linear else { continue }
+            guard lin.weight.dim(-1).isMultiple(of: spec.groupSize) else { continue }
+            if let requiredPathPrefix, !modPath.hasPrefix(requiredPathPrefix) { continue }
+            if !scaleModulePaths.isEmpty {
+                let fullPath = keyPrefix.isEmpty ? modPath : (keyPrefix + modPath)
+                guard scaleModulePaths.contains(fullPath) || scaleModulePaths.contains(modPath) else { continue }
+            }
+            updates.append((modPath, QuantizedLinear(lin, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)))
         }
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: module)
     }
 }
 

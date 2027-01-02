@@ -170,37 +170,6 @@ public final class Qwen3ASRAudioTower: Module {
         return concatenated([MLX.sin(scaled), MLX.cos(scaled)], axis: 1).asType(dtype)
     }
 
-    public static func sanitizeAudioTowerWeights(
-        _ weights: [String: MLXArray],
-        config: Qwen3ASRAudioConfig
-    ) -> [String: MLXArray] {
-        var sanitized: [String: MLXArray] = [:]
-        sanitized.reserveCapacity(weights.count)
-        for (rawKey, rawValue) in weights {
-            let prefixedKey = rawKey.hasPrefix("audio_tower.")
-                || rawKey.hasPrefix("model.")
-                || rawKey.hasPrefix("thinker.")
-                || rawKey.hasPrefix("multi_modal_projector.")
-                ? rawKey
-                : "audio_tower." + rawKey
-            guard let canonical = Qwen3ASRWeightKeyMapper.canonicalize(prefixedKey),
-                  canonical.hasPrefix("audio_tower.") else {
-                continue
-            }
-            var value = rawValue
-            if Qwen3ASRWeightKeyMapper.needsConv2dOIHWToOHWITranspose(
-                canonicalKey: canonical,
-                tensorShape: value.shape,
-                audioConfig: config
-            ) {
-                value = value.transposed(0, 2, 3, 1)
-            }
-            let localKey = String(canonical.dropFirst("audio_tower.".count))
-            sanitized[localKey] = value
-        }
-        return sanitized
-    }
-
     private func normalizeMelInput(_ mel: MLXArray) -> MLXArray {
         if mel.ndim == 2 {
             let oriented = (mel.dim(0) != config.numMelBins && mel.dim(1) == config.numMelBins)
@@ -298,5 +267,52 @@ public final class Qwen3ASRAudioTower: Module {
             current = layer(current)
         }
         return current
+    }
+}
+
+extension Qwen3ASRAudioTower {
+    public static func sanitizeAudioTowerWeights(
+        _ weights: [String: MLXArray],
+        config: Qwen3ASRAudioConfig
+    ) -> [String: MLXArray] {
+        var canonicalized: [(String, MLXArray)] = []
+        canonicalized.reserveCapacity(weights.count)
+        var convShapes: [String: [Int]] = [:]
+        for (rawKey, rawValue) in weights {
+            let prefixedKey = rawKey.hasPrefix("audio_tower.")
+                || rawKey.hasPrefix("model.")
+                || rawKey.hasPrefix("thinker.")
+                || rawKey.hasPrefix("multi_modal_projector.")
+                ? rawKey
+                : "audio_tower." + rawKey
+            guard let canonical = Qwen3ASRWeightKeyMapper.canonicalize(prefixedKey),
+                  canonical.hasPrefix("audio_tower.") else {
+                continue
+            }
+            if canonical.hasPrefix("audio_tower.conv2d"), canonical.hasSuffix(".weight") {
+                convShapes[canonical] = rawValue.shape
+            }
+            canonicalized.append((canonical, rawValue))
+        }
+        let checkpointIsOIHW = Qwen3ASRWeightKeyMapper.inferConv2dOIHWLayout(
+            shapesByCanonicalKey: convShapes,
+            audioConfig: config
+        )
+        var sanitized: [String: MLXArray] = [:]
+        sanitized.reserveCapacity(canonicalized.count)
+        for (canonical, rawValue) in canonicalized {
+            var value = rawValue
+            if Qwen3ASRWeightKeyMapper.needsConv2dOIHWToOHWITranspose(
+                canonicalKey: canonical,
+                tensorShape: value.shape,
+                audioConfig: config,
+                checkpointIsOIHW: checkpointIsOIHW
+            ) {
+                value = value.transposed(0, 2, 3, 1)
+            }
+            let localKey = String(canonical.dropFirst("audio_tower.".count))
+            sanitized[localKey] = value
+        }
+        return sanitized
     }
 }

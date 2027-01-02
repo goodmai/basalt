@@ -62,7 +62,8 @@ public enum BasaltDualStreamFP32MPPGemm {
             return MLXArray.zeros([a.ndim == 2 ? a.dim(0) : 0, b.ndim == 2 ? b.dim(0) : 0], dtype: .float32)
         }
         let (m, k, n) = (a.dim(0), a.dim(1), b.dim(0))
-        guard useMetal, Device.defaultDevice() == .gpu, LAMQMetal4DenseAndMoEKernels.supportsMetal4 else {
+        guard useMetal, Device.defaultDevice() == .gpu, LAMQMetal4DenseAndMoEKernels.supportsMetal4,
+              a.size >= 8, b.size >= 8 else {
             return matmul(a.asType(.float32), b.asType(.float32).T)
         }
         let dims = MLXArray([Int32(m), Int32(n), Int32(k), 0, 0, 0, 0, 0])

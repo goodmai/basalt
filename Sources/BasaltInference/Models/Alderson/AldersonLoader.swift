@@ -202,23 +202,32 @@ extension AldersonLoader {
               let perLayer = base.perLayerQuantization else {
             return didQuantize
         }
-        let scaleKeys = collectScaleKeys(in: shards)
-        if !scaleKeys.isEmpty {
-            try MACaQNativeLoader.installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
+        let quantKeys = collectQuantizationKeys(in: shards)
+        if !quantKeys.scaleKeys.isEmpty {
+            try MACaQNativeLoader.installUntouchedQuantized(
+                perLayer: perLayer,
+                scaleKeys: quantKeys.scaleKeys,
+                globalScaleKeys: quantKeys.globalScaleKeys,
+                in: model)
             didQuantize = true
         }
         return didQuantize
     }
 
-    private static func collectScaleKeys(in shards: [URL]) -> Set<String> {
+    private static func collectQuantizationKeys(
+        in shards: [URL]
+    ) -> (scaleKeys: Set<String>, globalScaleKeys: Set<String>) {
         var scaleKeys: Set<String> = []
+        var globalScaleKeys: Set<String> = []
         for shard in shards {
-            let size = (try? FileManager.default.attributesOfItem(atPath: shard.path)[.size] as? Int64) ?? 0
-            if case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: size) {
+            guard let fd = try? PosixIO.openRegularReadOnly(path: shard.path),
+                  let info = try? fd.stat() else { continue }
+            if case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: Int64(info.st_size)) {
                 scaleKeys.formUnion(header.tensors.keys.filter { $0.hasSuffix(".scales") })
+                globalScaleKeys.formUnion(header.tensors.keys.filter { $0.hasSuffix(".global_scale") })
             }
         }
-        return scaleKeys
+        return (scaleKeys, globalScaleKeys)
     }
 }
 

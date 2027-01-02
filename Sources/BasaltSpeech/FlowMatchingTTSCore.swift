@@ -466,9 +466,9 @@ extension FlowMatchingTTSModel {
         sampling: FlowMatchingSamplingConfig = FlowMatchingSamplingConfig(),
         bounds: WAVQualityBounds = WAVQualityBounds()
     ) throws(BasaltError) -> (samples: [Float], report: WAVValidationReport) {
-        guard !textTokens.isEmpty, frameCount > 0 else {
-            throw .invalidRequestStructure(details: "\(spec.family.rawValue): textTokens and frameCount must be non-empty")
-        }
+        guard !textTokens.isEmpty, frameCount > 0, AudioChunk.validSampleRateRange.contains(sampling.sampleRate) else { throw .invalidRequestStructure(details: "\(spec.family.rawValue): invalid textTokens, frameCount, or sampleRate") }
+        let (totalSamples, overflow) = frameCount.multipliedReportingOverflow(by: spec.hopSamples)
+        guard !overflow, totalSamples <= AudioChunk.maxResampledSamples else { throw .invalidRequestStructure(details: "\(spec.family.rawValue): requested waveform length exceeds sample cap") }
         let melDim = spec.melBins
         let condMel = normalizedReferenceMel(referenceMel, melDim: melDim)
         let textVec = pooledTextEmbedding(textTokens)
@@ -482,7 +482,7 @@ extension FlowMatchingTTSModel {
             throw .modelNotLoaded
         }
         var waveform: [Float] = []
-        waveform.reserveCapacity(frameCount * spec.hopSamples)
+        waveform.reserveCapacity(totalSamples)
         let zeroCond = Array(repeating: Float(0), count: melDim)
         let zeroText = Array(repeating: Float(0), count: spec.hiddenDim)
         for frame in 0 ..< frameCount {

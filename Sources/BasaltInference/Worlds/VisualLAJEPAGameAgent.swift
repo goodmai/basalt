@@ -297,8 +297,9 @@ public struct LAJEPAMPCPlanner: Sendable, Codable, Equatable {
     public init(_ configure: (inout Self) -> Void = { _ in }) { configure(&self) }
 
     public func validated() throws(BasaltError) -> Self {
-        guard horizon >= 1, populationSize >= 2, eliteCount >= 1, eliteCount <= populationSize, iterations >= 1 else {
-            throw .invalidRequestStructure(details: "lajepa: planner requires horizon >= 1, populationSize >= 2, 1 <= eliteCount <= populationSize, iterations >= 1")
+        guard horizon >= 1, populationSize >= 2, eliteCount >= 1, eliteCount <= populationSize, iterations >= 1,
+              LAJEPATensorValidation.fitsFloatMatrix(populationSize, horizon) else {
+            throw .invalidRequestStructure(details: "lajepa: planner requires valid horizon/population/elite/iterations within tensor bounds")
         }
         guard initialStd.isFinite, initialStd > 0.0, minStd.isFinite, minStd > 0.0, minStd <= initialStd,
               actionBound.isFinite, actionBound > 0.0, cosineEnergyWeight.isFinite, cosineEnergyWeight >= 0.0 else {
@@ -351,6 +352,7 @@ public struct LAJEPAMPCPlanner: Sendable, Codable, Equatable {
         seed: UInt64 = 42
     ) throws(BasaltError) -> LAJEPAPlanResult {
         let cfg = try validated()
+        guard LAJEPATensorValidation.fitsFloatMatrix(cfg.populationSize * cfg.horizon, predictor.actionDim), LAJEPATensorValidation.fitsFloatMatrix(cfg.populationSize, predictor.latentDim) else { throw .invalidRequestStructure(details: "lajepa: planner rollout dimensions exceed tensor bounds") }
         let (initial, goal, goalText) = try cfg.preparePlanningInputs(predictor: predictor, initialLatent: initialLatent, goalLatent: goalLatent, textGoal: textGoal)
         return try cfg.runCEMLoop(predictor: predictor, initial: initial, goal: goal, textGoal: goalText, seed: seed)
     }
@@ -473,7 +475,7 @@ public final class VisualLAJEPAGameAgent: Module {
         self._worldPredictor.wrappedValue = try LAJEPAWorldPredictor(
             latentDim: validated.latentDim, actionDim: validated.actionDim, textDim: validated.textDim, hiddenDim: validated.hiddenDim
         )
-        super.init()
+        super.init(); MLX.eval(self)
     }
 }
 

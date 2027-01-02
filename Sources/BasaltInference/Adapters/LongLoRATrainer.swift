@@ -59,7 +59,7 @@ public enum LongLoRATrainer {
                 for (_, param) in module.parameters().flattened() { normParams += param.size }
                 if config.unfreezeNorms { module.unfreeze(recursive: false) }
             }
-            if module is Embedding, !(module is Quantized) {
+            if module is Embedding, !FullRankTrainer.isQuantizedModule(module) {
                 for (_, param) in module.parameters().flattened() { embeddingParams += param.size }
                 if config.unfreezeEmbeddings { module.unfreeze(recursive: false) }
             }
@@ -70,7 +70,7 @@ public enum LongLoRATrainer {
     }
 
     private static func isNormModule(path: String, module: Module) -> Bool {
-        guard !(module is Quantized) else { return false }
+        guard !FullRankTrainer.isQuantizedModule(module) else { return false }
         if module is RMSNorm || module is LayerNorm { return true }
         let suffix = path.split(separator: ".").last ?? ""
         return suffix.contains("norm") && module.parameters().flattened().contains { $0.1.ndim == 1 && $0.1.dtype.isFloatingPoint }
@@ -104,10 +104,12 @@ public enum LongLoRATrainer {
     ) throws(BasaltError) -> LongLoRATrainingOutcome {
         let graph = try trainingGraph(model, config: config, hints: hints, sequences: sequences, steps: schedule.steps)
         let module: Module = model
+        let wasTraining = module.training
+        module.train(true)
+        defer { module.train(wasTraining) }
         let budget = configureTrainableParameters(in: module, config: config)
         let optimizer = TrainingOptimizerFactory.make(options: schedule.optimizerOptions, learningRate: schedule.learningRate)
-        var (startStep, losses) = try loadCheckpointIfNeeded(
-            schedule: schedule, module: module, optimizer: optimizer, directory: checkpointDirectory)
+        var (startStep, losses) = try loadCheckpointIfNeeded(schedule: schedule, module: module, optimizer: optimizer, directory: checkpointDirectory)
         let lossAndGrad = valueAndGrad(model: module) { _, arrays -> [MLXArray] in
             let input = arrays[0]
             let logits = graph.forward(tokens: input[0..., ..<(input.dim(1) - 1)], cache: nil, sparseGroupSize: config.groupSize).asType(.float32)
@@ -146,10 +148,8 @@ public enum LongLoRATrainer {
             clearCheckpoint(checkpointDirectory)
         }
         return LongLoRATrainingOutcome(
-            losses: losses,
-            normParamsUnfrozen: budget.trainableNormParams,
-            embeddingParamsUnfrozen: budget.trainableEmbeddingParams,
-            loraParams: budget.trainableLoRAParams
+            losses: losses, normParamsUnfrozen: budget.trainableNormParams,
+            embeddingParamsUnfrozen: budget.trainableEmbeddingParams, loraParams: budget.trainableLoRAParams
         )
     }
 

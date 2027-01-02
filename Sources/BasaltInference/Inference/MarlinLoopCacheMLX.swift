@@ -15,8 +15,10 @@ public enum MarlinCausalMaskMLX {
         }
         let batch = attentionMask.dim(0)
         let seqLen = attentionMask.dim(1)
-        guard batch > 0, seqLen > 0 else {
-            throw .invalidRequestStructure(details: "marlin makeCausal4DMask requires positive [B, L] dimensions")
+        let (sq, sqOv) = seqLen.multipliedReportingOverflow(by: seqLen)
+        let (total, totOv) = batch.multipliedReportingOverflow(by: sq)
+        guard batch > 0, seqLen > 0, seqLen <= Int(Int32.max), !sqOv, !totOv, total <= Int(Int32.max) else {
+            throw .invalidRequestStructure(details: "marlin makeCausal4DMask requires positive [B, L] dimensions within Int32 bounds")
         }
         let coreDType = try maskDType(for: dtype)
         let fill = try MarlinCausalMaskCore.resolveMaskedValue(maskedValue, dtype: coreDType)
@@ -134,16 +136,19 @@ public final class MarlinLoopCacheMLX {
         try Self.validate4DKV(keys: keys, values: values)
         if let existing = layers[layerIndex] {
             try Self.validateCompatibleGeometry(existing: existing, incomingKeys: keys)
+            guard existing.keys.dim(2) <= Int(Int32.max) - keys.dim(2) else {
+                throw .invalidRequestStructure(details: "marlin loop cache sequence length exceeds Int32.max")
+            }
             let mergedK = concatenated([existing.keys, keys.asType(existing.keys.dtype)], axis: 2)
             let mergedV = concatenated([existing.values, values.asType(existing.values.dtype)], axis: 2)
             let entry = LayerKV(keys: mergedK, values: mergedV)
-            layers[layerIndex] = entry
             try state.recordUpdate(layerIndex: layerIndex, newSequenceLength: mergedK.dim(2))
+            layers[layerIndex] = entry
             return entry
         }
         let entry = LayerKV(keys: keys, values: values)
-        layers[layerIndex] = entry
         try state.recordUpdate(layerIndex: layerIndex, newSequenceLength: keys.dim(2))
+        layers[layerIndex] = entry
         return entry
     }
 
@@ -220,8 +225,9 @@ extension MarlinLoopCacheMLX {
         referenceRMS: Float,
         eps: Float = 1e-12
     ) throws(BasaltError) -> Double {
-        guard slotTensor.size > 0, slotTensor.ndim >= 1 else {
-            throw .invalidRequestStructure(details: "marlin computeRMSScalingRatio requires non-empty slotTensor")
+        guard slotTensor.size > 0, slotTensor.ndim >= 1,
+              MarlinManifoldProjection.isRealInferenceFloat(slotTensor.dtype) else {
+            throw .invalidRequestStructure(details: "marlin computeRMSScalingRatio requires non-empty real-float slotTensor")
         }
         guard referenceRMS.isFinite, referenceRMS > 0 else {
             throw .invalidRequestStructure(details: "marlin referenceRMS must be finite and > 0")
@@ -229,11 +235,13 @@ extension MarlinLoopCacheMLX {
         guard eps.isFinite, eps > 0 else {
             throw .invalidRequestStructure(details: "marlin eps must be finite and > 0")
         }
-        let meanSq = slotTensor.asType(.float32).square().mean(axis: -1)
+        let slot32 = slotTensor.asType(.float32)
+        let allFinite = MLX.all(MLX.isFinite(slot32))
+        let meanSq = slot32.square().mean(axis: -1)
         let slotRMS = MLX.sqrt(MLX.maximum(meanSq, MLXArray(eps))).mean()
-        eval(slotRMS)
+        eval(allFinite, slotRMS)
         let value = slotRMS.item(Float.self)
-        guard value.isFinite else {
+        guard allFinite.item(Bool.self), value.isFinite else {
             throw .nonFiniteLogits
         }
         return Double(value) / Double(referenceRMS)

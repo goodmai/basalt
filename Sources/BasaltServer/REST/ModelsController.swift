@@ -73,16 +73,38 @@ struct ModelsController: Sendable {
         return makeJSONResponse(["object": "list", "data": entries])
     }
 
-    // MARK: — GET /v1/models/current
+    private static func currentStorage(of owner: isolated any ModelOrchestrating) -> (id: String, bytes: Int64?) {
+        let id = owner.currentModelId
+        guard id.hasPrefix("/") || id.hasPrefix(".") else {
+            return (id, owner.cachedModels().first { $0.id == id }?.sizeBytes)
+        }
+        let path = owner.modelPath
+        guard !path.isEmpty, id == path || URL(fileURLWithPath: id, isDirectory: false).standardizedFileURL.path == path else {
+            return (id, nil)
+        }
+        return (id, ModelCache.localModelSize(at: path))
+    }
+
+    private static func currentSnapshot(
+        of owner: isolated any ModelOrchestrating
+    ) async -> (HealthResponse, ModelRoPEStatus, (id: String, bytes: Int64?))? {
+        for _ in 0 ..< 2 {
+            let binding = owner.activeModelBinding()
+            let health = await owner.healthSnapshot(modelId: nil)
+            guard binding == owner.activeModelBinding() else { continue }
+            let rope = await owner.ropeStatus
+            guard binding == owner.activeModelBinding() else { continue }
+            return (health, rope, currentStorage(of: owner))
+        }
+        return nil
+    }
 
     @Sendable
     func currentModel(request: Request, context: BasicRequestContext) async throws -> Response {
-        let snapshot = await orchestrator.healthSnapshot(modelId: nil)
-        let loadedId = await orchestrator.currentModelId
-        let rope     = await orchestrator.ropeStatus
-        let cached   = await orchestrator.cachedModels()
-        let sizeInfo = cached.first(where: { $0.id == loadedId })
-        let hfId     = loadedId.isEmpty ? defaultModelId : loadedId
+        guard let (snapshot, rope, storage) = await Self.currentSnapshot(of: orchestrator) else {
+            return makeErrorResponse(status: .serviceUnavailable, message: "The active model changed. Retry the request.")
+        }
+        let hfId = storage.id.isEmpty ? defaultModelId : storage.id
 
         var payload: [String: Any] = [
             "id":           claudeLocalId(from: hfId),
@@ -92,8 +114,8 @@ struct ModelsController: Sendable {
             "owned_by":     "basalt",
             "is_ready":     snapshot.isReady,
             "status":       snapshot.status,
-            "size_bytes":   sizeInfo?.sizeBytes ?? 0,
-            "size_human":   sizeInfo?.sizeFormatted ?? "unknown",
+            "size_bytes":   storage.bytes ?? 0,
+            "size_human":   storage.bytes.map(formatRAMBytes) ?? "unknown",
         ]
         Self.applyRoPEFields(rope, to: &payload)
         return makeJSONResponse(payload)

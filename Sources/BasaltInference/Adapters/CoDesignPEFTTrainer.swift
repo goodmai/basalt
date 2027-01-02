@@ -92,6 +92,14 @@ enum CoDesignPEFTTrainer {
         )
         let module = stepContext.module
         let optimizer = stepContext.optimizer
+        let wasModelTraining = stepContext.model.training
+        let wasModuleTraining = module.training
+        stepContext.model.train(true)
+        module.train(true)
+        defer {
+            stepContext.model.train(wasModelTraining)
+            module.train(wasModuleTraining)
+        }
         let peftKeys = Set(module.trainableParameters().flattened().map(\.0))
         input.ulmfit?.prepareStep(input.batch.index, model: module, optimizer: optimizer, peftKeys: peftKeys)
         defer { input.ulmfit?.restorePEFTUnfrozen(model: module, peftKeys: peftKeys) }

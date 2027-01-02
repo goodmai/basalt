@@ -102,16 +102,7 @@ enum BasisLayerSupport: Sendable {
                 globalScale: extras.globalScale
             )
         }
-        let base = dequantized(
-            layer.weight,
-            scales: layer.scales,
-            biases: layer.biases,
-            groupSize: layer.groupSize,
-            bits: layer.bits,
-            mode: layer.mode,
-            globalScale: extras.globalScale,
-            dtype: .float32
-        )
+        let base = extras.baseDenseWeight(of: layer)
         let updated = base + deltaWeight.asType(.float32)
         let nextGlobalScale: MLXArray? = extras.globalScale != nil
             ? maximum(abs(updated).max(), MLXArray(Float(1e-12)))

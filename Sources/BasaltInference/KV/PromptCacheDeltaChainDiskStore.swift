@@ -124,26 +124,33 @@ extension PromptCacheDeltaSnapshot {
             if !slot.arrays.isEmpty { guard slot.arrays.count == 2 else { throw .corruptEntry("\(slot.kind) needs 2 tensors") }; c.state = slot.arrays }
             if slot.kind == "ChunkedKVCache", slot.metaState.count == 2 { c.metaState = slot.metaState }
             c.offset = slot.offset; return c
-        case "QuantizedKVCache":
-            guard slot.metaState.count >= 4, let gs = Int(slot.metaState[2]), let bits = Int(slot.metaState[3]) else { throw .corruptEntry("bad QuantizedKVCache meta") }
-            let c = QuantizedKVCache(groupSize: gs, bits: bits, mode: slot.metaState.count >= 5 ? (QuantizationMode(rawValue: slot.metaState[4]) ?? .affine) : .affine)
-            if !slot.arrays.isEmpty { guard slot.arrays.count == 4 || slot.arrays.count == 6 else { throw .corruptEntry("bad QuantizedKVCache state") }; c.state = slot.arrays }
-            c.metaState = Array(slot.metaState.prefix(4)); c.offset = slot.offset; return c
+        case "QuantizedKVCache": return try instantiateQuantizedSlot(slot)
         case "RotatingKVCache":
-            guard (5 ... 7).contains(slot.metaState.count), let maxSize = Int(slot.metaState[1]) else { throw .corruptEntry("bad RotatingKVCache meta") }
+            guard (5 ... 7).contains(slot.metaState.count), let maxSize = Int(slot.metaState[1]), maxSize > 0 else { throw .corruptEntry("bad RotatingKVCache meta") }
             let c = RotatingKVCache(maxSize: maxSize)
             if !slot.arrays.isEmpty { guard slot.arrays.count == 2 else { throw .corruptEntry("RotatingKVCache needs 2 tensors") }; c.state = slot.arrays }
             c.metaState = slot.metaState; return c
-        case "MambaCache", "ArraysCache":
-            let count = slot.metaState.first.flatMap(Int.init) ?? slot.arrays.count
-            let ints = { (i: Int) -> [Int] in slot.metaState.indices.contains(i) ? slot.metaState[i].split(separator: ",").compactMap { Int($0) } : [] }
-            let present = slot.metaState.count >= 2 ? ints(1) : Array(0 ..< slot.arrays.count), pad = ints(2), lengths = ints(3)
-            let c = slot.kind == "MambaCache" ? MambaCache(leftPadding: pad.isEmpty ? nil : pad) : ArraysCache(size: count, leftPadding: pad.isEmpty ? nil : pad)
-            for (arrIdx, slotIdx) in present.enumerated() where slotIdx < count && arrIdx < slot.arrays.count { c[slotIdx] = slot.arrays[arrIdx] }
-            if !lengths.isEmpty { c.prepare(lengths: lengths) }
-            c.offset = slot.offset; return c
+        case "MambaCache", "ArraysCache": return try instantiateArraysSlot(slot)
         default: throw .unsupportedCacheLayer(slot.kind)
         }
+    }
+    private static func instantiateQuantizedSlot(_ slot: DeltaChainSlotSnapshot) throws(PromptCacheDeltaChainError) -> any KVCache {
+        guard slot.metaState.count >= 4, let gs = Int(slot.metaState[2]), gs > 0, let bits = Int(slot.metaState[3]), bits > 0 else { throw .corruptEntry("bad QuantizedKVCache meta") }
+        let c = QuantizedKVCache(groupSize: gs, bits: bits, mode: slot.metaState.count >= 5 ? (QuantizationMode(rawValue: slot.metaState[4]) ?? .affine) : .affine)
+        if !slot.arrays.isEmpty { guard slot.arrays.count == 4 || slot.arrays.count == 6 else { throw .corruptEntry("bad QuantizedKVCache state") }; c.state = slot.arrays }
+        c.metaState = Array(slot.metaState.prefix(4)); c.offset = slot.offset; return c
+    }
+    private static func instantiateArraysSlot(_ slot: DeltaChainSlotSnapshot) throws(PromptCacheDeltaChainError) -> any KVCache {
+        let count = slot.metaState.first.flatMap(Int.init) ?? slot.arrays.count
+        let slotLimit = slot.kind == "MambaCache" ? 2 : count
+        guard count >= 0, count <= 1024, slot.offset >= 0 else { throw .corruptEntry("bad \(slot.kind) meta") }
+        let ints = { (i: Int) -> [Int] in slot.metaState.indices.contains(i) ? slot.metaState[i].split(separator: ",").compactMap { Int($0) } : [] }
+        let present = slot.metaState.count >= 2 ? ints(1) : Array(0 ..< slot.arrays.count), pad = ints(2), lengths = ints(3)
+        guard present.allSatisfy({ $0 >= 0 && $0 < slotLimit }), present.count <= slot.arrays.count else { throw .corruptEntry("out-of-range \(slot.kind) slot") }
+        let c = slot.kind == "MambaCache" ? MambaCache(leftPadding: pad.isEmpty ? nil : pad) : ArraysCache(size: count, leftPadding: pad.isEmpty ? nil : pad)
+        for (arrIdx, slotIdx) in present.enumerated() { c[slotIdx] = slot.arrays[arrIdx] }
+        if !lengths.isEmpty { c.prepare(lengths: lengths) }
+        c.offset = slot.offset; return c
     }
 }
 
@@ -518,14 +525,17 @@ extension PromptCacheDeltaChainDiskStore {
         return (removed, freed)
     }
     private func purgeBrokenChain(_ chain: [PromptCacheDeltaEntry]) {
-        for step in chain where (try? DeltaChainDiskIO.containedURL(entryId: step.entryId, ext: "safetensors", in: directory))
-            .flatMap({ try? DeltaChainDiskIO.readAndVerifySafetensors($0, under: directory, entry: step, maxBytes: DeltaChainDiskIO.maxTensorBytes) }) == nil
-        {
-            let victims = core.removeCascade(entryId: step.entryId)
-            core.orphanCleanups += victims.count
-            for v in victims { DeltaChainDiskIO.removeFiles(entryId: v.entryId, in: directory) }
-            return
-        }
+        for step in chain where !stepFilesIntact(step) { cascadePurge(entryId: step.entryId); return }
+        if let leaf = chain.last { cascadePurge(entryId: leaf.entryId) }
+    }
+    private func stepFilesIntact(_ step: PromptCacheDeltaEntry) -> Bool {
+        let metaOK = (try? DeltaChainDiskIO.containedURL(entryId: step.entryId, ext: "meta.json", in: directory)).flatMap({ try? DeltaChainDiskIO.readMeta($0, under: directory) })?.matchesContent(step) == true
+        let dataOK = (try? DeltaChainDiskIO.containedURL(entryId: step.entryId, ext: "safetensors", in: directory)).flatMap({ try? DeltaChainDiskIO.readAndVerifySafetensors($0, under: directory, entry: step, maxBytes: DeltaChainDiskIO.maxTensorBytes) }) != nil
+        return metaOK && dataOK
+    }
+    private func cascadePurge(entryId: String) {
+        let victims = core.removeCascade(entryId: entryId); core.orphanCleanups += victims.count
+        for v in victims { DeltaChainDiskIO.removeFiles(entryId: v.entryId, in: directory) }
     }
     private func materializeChain(_ chain: [PromptCacheDeltaEntry]) throws(PromptCacheDeltaChainError) -> RestoredPromptCacheDelta {
         guard let leaf = chain.last else { throw .corruptEntry("empty delta chain") }

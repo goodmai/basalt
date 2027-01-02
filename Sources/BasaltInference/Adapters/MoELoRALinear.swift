@@ -311,7 +311,8 @@ struct QuantizedAdapterExtras {
     func apply(to baseOut: MLXArray) -> MLXArray {
         var out = baseOut
         if let globalScale {
-            out = (out * (globalScale / Float(448 * 6))).asType(out.dtype)
+            let scalar = globalScale.asType(.float32).reshaped([])
+            out = (out.asType(.float32) * (scalar / Float(448 * 6))).asType(out.dtype)
         }
         if let bias {
             out = out + bias
@@ -319,11 +320,20 @@ struct QuantizedAdapterExtras {
         return out
     }
 
-    func fusedLinear(layer: QuantizedLinear, delta: MLXArray) -> QuantizedLinear {
-        let base = dequantized(
-            layer.weight, scales: layer.scales, biases: layer.biases,
-            groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode, globalScale: globalScale, dtype: .float32
+    func baseDenseWeight(of layer: QuantizedLinear) -> MLXArray {
+        let q = BaseConfiguration.Quantization(groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode)
+        return UniversalSourceReader.dequantizeWithGlobalScale(
+            layer.weight,
+            scales: layer.scales,
+            biases: layer.biases,
+            globalScale: globalScale,
+            quantization: q,
+            dtype: .float32
         )
+    }
+
+    func fusedLinear(layer: QuantizedLinear, delta: MLXArray) -> QuantizedLinear {
+        let base = baseDenseWeight(of: layer)
         let updated = base + delta.asType(.float32)
         let newGlobalScale: MLXArray? = globalScale != nil
             ? maximum(abs(updated).max(), MLXArray(Float(1e-12)))

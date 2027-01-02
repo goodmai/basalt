@@ -256,6 +256,7 @@ public extension AldersonConfiguration {
     func validated(path: String = "alderson") throws(BasaltError) -> AldersonConfiguration {
         try validateEncoderDims(path: path)
         try validateStateDims(path: path)
+        try validateThresholds(path: path)
         try validateEncoderExtents(path: path)
         try validateStateExtents(path: path)
         return self
@@ -287,6 +288,21 @@ public extension AldersonConfiguration {
             && fuseHidden1 >= 1 && fuseHidden2 >= 1
         guard validState && validHidden else {
             throw .modelConfigurationInvalid(path: path, reason: "invalid Alderson state-step dimensions")
+        }
+    }
+
+    private func validateThresholds(path: String) throws(BasaltError) {
+        let thresholds = [
+            defaultThreshold,
+            inlineThreshold,
+            inlineNeuralBlockThreshold,
+            inlineNeuralSoloThreshold,
+            prefilterSafeThreshold,
+            prefilterConcordanceThreshold,
+            stageProbThreshold,
+        ]
+        guard thresholds.allSatisfy(\.isFinite), (0.0 ... 1.0).contains(stageProbThreshold) else {
+            throw .modelConfigurationInvalid(path: path, reason: "invalid Alderson decision or stage thresholds")
         }
     }
 

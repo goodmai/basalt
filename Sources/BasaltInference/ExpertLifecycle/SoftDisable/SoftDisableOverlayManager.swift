@@ -135,6 +135,10 @@ public enum SoftDisableOverlayManager {
                 throw .liveModuleMismatch(path: entry.fullPath)
             }
         }
+        var restoredAny = false
+        defer {
+            if restoredAny { model.invalidateCompiledTraces() }
+        }
         for entry in session.installedLayers.reversed() {
             guard let parent = resolveModule(pathComponents: entry.parentPath, in: model) else {
                 throw .liveModuleMismatch(path: entry.fullPath)
@@ -144,11 +148,13 @@ public enum SoftDisableOverlayManager {
                     modules: ModuleChildren.unflattened([(entry.childKey, entry.originalModule as Module)]),
                     verify: .noUnusedKeys
                 )
+                restoredAny = true
             } catch {
                 throw .liveModuleMismatch(path: "\(entry.fullPath): \(error.localizedDescription)")
             }
         }
         model.invalidateCompiledTraces()
+        restoredAny = false
         session.markUndone()
         let mismatches = session.baselineFingerprint.verify(against: model)
         if !mismatches.isEmpty {

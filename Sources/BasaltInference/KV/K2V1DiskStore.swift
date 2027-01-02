@@ -480,6 +480,7 @@ public actor K2V1DiskStore {
     public func appendChunk(startPos: Int, chunk: K2V1DiskHostChunk, commit: Bool = true) async throws(BasaltError) {
         try await finishPrefetch()
         guard !slot.isClosed else { throw .inferenceHardwareFailure(reason: "k2v1_disk file already closed") }
+        epoch &+= 1
         try slot.appendChunk(startPos: startPos, chunk: chunk, commit: commit)
     }
 
@@ -545,12 +546,14 @@ public actor K2V1DiskStore {
         try await finishPrefetch()
         guard !slot.isClosed else { throw .inferenceHardwareFailure(reason: "k2v1_disk file already closed") }
         let startEpoch = epoch
+        let snapshotCore = slot.core
+        let snapshotLength = slot.diskLength
         let copyStore = try K2V1DiskStore(layout: slot.layout, config: slot.config, tempDirectory: slot.tempDirectory)
         let total = slot.diskBytes
         var off: Int64 = 0
         while off < total {
             guard epoch == startEpoch, !slot.isClosed else {
-                await copyStore.close()
+                await withTaskCancellationShield { await copyStore.close() }
                 throw .inferenceHardwareFailure(reason: "k2v1_disk mutated during clone")
             }
             let n = Int(min(16 * 1024 * 1024, total - off))
@@ -558,16 +561,16 @@ public actor K2V1DiskStore {
                 let chunk = try K2V1UnlinkedTempFile.preadAll(descriptor: slot.fileDescriptor, count: n, offset: off)
                 try await copyStore.writeRawChunk(chunk, offset: off)
             } catch {
-                await copyStore.close()
+                await withTaskCancellationShield { await copyStore.close() }
                 throw error
             }
             off += Int64(n)
         }
         guard epoch == startEpoch, !slot.isClosed else {
-            await copyStore.close()
+            await withTaskCancellationShield { await copyStore.close() }
             throw .inferenceHardwareFailure(reason: "k2v1_disk mutated during clone")
         }
-        await copyStore.restoreClonedState(core: slot.core, diskLength: slot.diskLength)
+        await copyStore.restoreClonedState(core: snapshotCore, diskLength: snapshotLength)
         return copyStore
     }
 

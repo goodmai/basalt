@@ -30,16 +30,32 @@ public struct DetachedTensorSnapshot: Sendable, Equatable {
     }
 
     public func materialize() -> MLXArray {
-        MLX.stopGradient(bytes.isEmpty ? MLXArray.zeros(shape, dtype: dtype) : MLXArray(bytes, shape, dtype: dtype))
+        if dtype == .float64 {
+            return Device.withDefaultDevice(.cpu) {
+                let arr = bytes.isEmpty ? MLXArray.zeros(shape, dtype: .float64) : MLXArray(bytes, shape, dtype: .float64)
+                eval(arr)
+                return MLX.stopGradient(arr)
+            }
+        }
+        return MLX.stopGradient(bytes.isEmpty ? MLXArray.zeros(shape, dtype: dtype) : MLXArray(bytes, shape, dtype: dtype))
     }
 
     public func verify(against current: MLXArray) -> (exact: Bool, maxAbsDiff: Double) {
         eval(current)
         guard current.shape == shape, current.dtype == dtype else { return (false, Double.infinity) }
         if current.asData(access: .copy).data == bytes { return (true, 0.0) }
-        let diff = MLX.max(MLX.abs(current.asType(.float32) - materialize().asType(.float32)))
-        eval(diff)
-        let numeric = Double(diff.item(Float.self))
+        let numeric: Double
+        if dtype == .float64 {
+            numeric = Device.withDefaultDevice(.cpu) {
+                let diff = MLX.max(MLX.abs(current.asType(.float64) - materialize().asType(.float64)))
+                eval(diff)
+                return diff.item(Double.self)
+            }
+        } else {
+            let diff = MLX.max(MLX.abs(current.asType(.float32) - materialize().asType(.float32)))
+            eval(diff)
+            numeric = Double(diff.item(Float.self))
+        }
         return (false, numeric == 0.0 ? Double.leastNonzeroMagnitude : numeric)
     }
 }
@@ -307,14 +323,13 @@ extension MPOAAndARASurgeryEngine {
     }
 
     private static func resolveValidatedTarget(handle: SurgeryRollbackHandle, explicit: Linear?) throws(MPOASurgeryError) -> Linear {
-        let target: Linear
-        if let explicit {
-            if let captured = handle.targetLinear, captured !== explicit { throw .rollbackTargetMismatch(detail: "provided Linear does not match original surgery target") }
-            target = explicit
-        } else {
-            guard let captured = handle.targetLinear else { throw .rollbackTargetMismatch(detail: "original Linear target was deallocated") }
-            target = captured
+        guard let captured = handle.targetLinear else {
+            throw .rollbackTargetMismatch(detail: "original Linear target was deallocated")
         }
+        if let explicit, captured !== explicit {
+            throw .rollbackTargetMismatch(detail: "provided Linear does not match original surgery target")
+        }
+        let target = captured
         guard target.weight.shape == handle.weightSnapshot.shape, target.weight.dtype == handle.weightSnapshot.dtype else {
             throw .rollbackTargetMismatch(detail: "target weight shape or dtype changed since snapshot")
         }

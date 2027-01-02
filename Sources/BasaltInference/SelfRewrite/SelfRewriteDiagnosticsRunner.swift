@@ -459,7 +459,7 @@ enum SelfRewriteDiagnosticOps {
         }
     }
 
-    private static func buildConstantArray(values: [Float], shape: [Int]?, key: String) throws -> MLXArray {
+    static func buildConstantArray(values: [Float], shape: [Int]?, key: String) throws -> MLXArray {
         guard !values.isEmpty, values.allSatisfy(\.isFinite) else {
             throw TensorRegistryError.nonFiniteTensor(key: key)
         }
@@ -467,7 +467,14 @@ enum SelfRewriteDiagnosticOps {
         guard shape.allSatisfy({ $0 > 0 }) else {
             throw TensorRegistryError.invalidShape(key: key, detail: "shape dimensions must be positive")
         }
-        let product = shape.reduce(1, *)
+        var product = 1
+        for dim in shape {
+            let (next, overflow) = product.multipliedReportingOverflow(by: dim)
+            guard !overflow else {
+                throw TensorRegistryError.invalidShape(key: key, detail: "shape \(shape) element count overflows Int")
+            }
+            product = next
+        }
         guard product == values.count else {
             throw TensorRegistryError.invalidShape(key: key, detail: "shape \(shape) expects \(product) values, got \(values.count)")
         }
