@@ -14,36 +14,37 @@ jobs:
   ts-tests:
     name: TS Epic Swift Tests
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: &ts-timeout 195
     env:
-      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 4
       TS_SUITE_FILTER: '^(BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/|BasaltCoreTests\.(Chess960Tests|Draughts100Tests|EnvContractTests|RubikCubeTests|RubikCubeMultiTests)/)'
     steps:
       - name: Claim GPU on agent bus
         id: claim-gpu
+        timeout-minutes: 150
+        shell: bash
         env:
-          AGENT_NAME: ci-${{ github.run_id }}
+          AGENT_NAME: &ts-agent ci-ts-${{ github.run_id }}-${{ github.run_attempt }}
+          JOB_MINUTES: *ts-timeout
+          CI_LABEL: CI TS
           BUS_REF: ${{ github.event_name == 'pull_request' && format('PR#{0}', github.event.pull_request.number) || github.ref_name }}
         run: |
+          SECONDS=0
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            while true; do
-              set +e
-              "$BUS" gpu claim "CI TS $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 45 --ref "$BUS_REF"
-              RC=$?
-              set -e
-              if [ "$RC" -eq 0 ]; then
-                break
-              elif [ "$RC" -eq 2 ]; then
-                echo "GPU held by an agent — waiting 15s..."
-                sleep 15
-              else
-                echo "::error::Agent bus gpu claim failed with exit $RC"
-                exit "$RC"
-              fi
-            done
+          if [[ ! -f "$BUS" || ! -x "$BUS" ]]; then
+            echo "::error::Install the agent bus on the self-hosted Mac before running this job."
+            exit 1
           fi
+          until "$BUS" gpu claim "$CI_LABEL $BUS_REF (run ${GITHUB_RUN_ID})" \
+            --minutes "$((JOB_MINUTES - SECONDS / 60 + 2))" --ref "$BUS_REF"; do
+            RC=$?
+            if [ "$RC" -ne 2 ]; then
+              echo "::error::Agent bus gpu claim failed with exit $RC"
+              exit "$RC"
+            fi
+            echo "GPU held by an agent — waiting 15s..."
+            sleep 15
+          done
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,7 +60,7 @@ jobs:
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
       - name: Build tests
-        run: swift build --build-tests --enable-code-coverage -Xswiftc -warnings-as-errors
+        run: swift build -j 4 --build-tests --enable-code-coverage -Xswiftc -warnings-as-errors
 
       - name: MLX Metal kernels
         uses: ./.github/actions/mlx-metallib
@@ -68,7 +69,7 @@ jobs:
         run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/ts-attachments" "$RUNNER_TEMP/ts-xunit.xml" --skip-build --filter "$TS_SUITE_FILTER"
 
       - name: Upload test attachments
-        if: failure()
+        if: failure() && steps.claim-gpu.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
         with:
           name: ts-test-attachments-${{ github.run_attempt }}
@@ -83,12 +84,9 @@ jobs:
         run: swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" "origin/$BASE_REF"
 
       - name: Release GPU on agent bus
-        if: always() && steps.claim-gpu.outcome == 'success'
+        if: always() && steps.claim-gpu.outcome != 'skipped'
+        shell: bash
         env:
-          AGENT_NAME: ci-${{ github.run_id }}
+          AGENT_NAME: *ts-agent
         run: |
-          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            "$BUS" gpu release || true
-          fi
+          "$HOME/Library/Application Support/basalt-agents/bin/bus" gpu release

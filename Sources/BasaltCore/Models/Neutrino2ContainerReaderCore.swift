@@ -121,33 +121,14 @@ public enum Neutrino2ContainerReader: Sendable {
     public static let maxHeaderByteLimit: UInt64 = 64 * 1024 * 1024
     public static let maxTensorReadByteLimit: UInt64 = 512 * 1024 * 1024
 
-    public static func parsePrefix(
-        _ raw: RawSpan, fileSize: UInt64, maxHeaderBytes: UInt64 = maxHeaderByteLimit
-    ) throws(Neutrino2ContainerError) -> Neutrino2ContainerPrefix {
-        let (cap, available) = (min(maxHeaderBytes, maxHeaderByteLimit), min(UInt64(raw.byteCount), fileSize))
-        guard cap > 0 else { throw .headerTooLarge(length: 1, limit: 0) }
-        guard available >= prefixByteCount else { throw .truncated(expected: prefixByteCount, actual: available) }
-        let magic = (0 ..< Neutrino2ContainerKind.magicByteCount).map { raw.unsafeLoadUnaligned(fromByteOffset: $0, as: UInt8.self) }
-        guard let kind = Neutrino2ContainerKind(magicBytes: magic) else { throw .invalidMagic(formatMagicBytes(magic)) }
-        let version = UInt32(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: 8, as: UInt32.self))
-        guard kind.supportedVersions.contains(version) else { throw .unsupportedVersion(kind: kind, version: version) }
-        let headerLength = UInt64(littleEndian: raw.unsafeLoadUnaligned(fromByteOffset: 12, as: UInt64.self))
-        guard headerLength > 0 else { throw .malformedHeader("JSON header length must be positive") }
-        guard headerLength <= cap else { throw .headerTooLarge(length: headerLength, limit: cap) }
-        let (headerEnd, overflow) = prefixByteCount.addingReportingOverflow(headerLength)
-        guard !overflow else { throw .headerTooLarge(length: headerLength, limit: cap) }
-        guard headerEnd <= fileSize else { throw .truncated(expected: headerEnd, actual: fileSize) }
-        return Neutrino2ContainerPrefix(kind: kind, version: version, headerLength: headerLength, headerEndOffset: headerEnd)
-    }
-
     public static func parseHeader(
         prefix rawPrefix: RawSpan, headerJSON: Data, fileSize: UInt64, maxHeaderBytes: UInt64 = maxHeaderByteLimit
     ) throws(Neutrino2ContainerError) -> Neutrino2ContainerHeader {
         let prefix = try parsePrefix(rawPrefix, fileSize: fileSize, maxHeaderBytes: maxHeaderBytes)
         guard UInt64(headerJSON.count) == prefix.headerLength else {
-            throw .truncated(expected: prefix.headerEndOffset, actual: prefixByteCount + UInt64(headerJSON.count))
+            throw .truncated(expected: prefix.headerEndOffset, actual: prefix.headerEndOffset - prefix.headerLength + UInt64(headerJSON.count))
         }
-        let tensors = try parseTensorDirectory(from: headerJSON, headerEndOffset: prefix.headerEndOffset, fileSize: fileSize)
+        let tensors = try parseTensorDirectory(from: headerJSON, prefix: prefix, fileSize: fileSize)
         return Neutrino2ContainerHeader(prefix: prefix, fileSize: fileSize, tensors: tensors)
     }
 
@@ -159,12 +140,13 @@ public enum Neutrino2ContainerReader: Sendable {
     public static func readHeader(filename: String, in directory: URL, maxHeaderBytes: UInt64 = maxHeaderByteLimit) throws(Neutrino2ContainerError) -> Neutrino2ContainerHeader {
         let descriptor = try openRegularFile(filename: filename, in: directory)
         let (fileSize, _) = try statRegularFile(descriptor, filename: filename)
-        guard fileSize >= prefixByteCount else { throw .truncated(expected: prefixByteCount, actual: fileSize) }
-        let prefixBytes = try preadExact(from: descriptor, offset: 0, count: Int(prefixByteCount), filename: filename)
+        let count = Int(min(fileSize, prefixByteCount))
+        let prefixBytes = try preadExact(from: descriptor, offset: 0, count: count, filename: filename)
         let prefix = try parsePrefix(prefixBytes.span.bytes, fileSize: fileSize, maxHeaderBytes: maxHeaderBytes)
         guard let headerCount = Int(exactly: prefix.headerLength) else { throw .headerTooLarge(length: prefix.headerLength, limit: min(maxHeaderBytes, maxHeaderByteLimit)) }
-        let jsonBytes = try preadExact(from: descriptor, offset: prefixByteCount, count: headerCount, filename: filename)
-        let tensors = try parseTensorDirectory(from: Data(jsonBytes), headerEndOffset: prefix.headerEndOffset, fileSize: fileSize)
+        let offset = prefix.headerEndOffset - prefix.headerLength
+        let jsonBytes = try preadExact(from: descriptor, offset: offset, count: headerCount, filename: filename)
+        let tensors = try parseTensorDirectory(from: Data(jsonBytes), prefix: prefix, fileSize: fileSize)
         return Neutrino2ContainerHeader(prefix: prefix, fileSize: fileSize, tensors: tensors)
     }
 
@@ -263,11 +245,6 @@ extension Neutrino2ContainerReader {
         }
         return .ioFailure(name: name, reason: error.localizedDescription)
     }
-
-    private static func formatMagicBytes(_ bytes: [UInt8]) -> String {
-        if bytes.allSatisfy({ (0x20 ... 0x7E).contains($0) }), let text = String(bytes: bytes, encoding: .ascii) { return text }
-        return bytes.map { String(format: "%02x", $0) }.joined()
-    }
 }
 
 extension Neutrino2ContainerReader {
@@ -314,11 +291,14 @@ extension Neutrino2ContainerReader {
     }
 
     private static func parseTensorDirectory(
-        from jsonData: Data, headerEndOffset: UInt64, fileSize: UInt64
+        from jsonData: Data, prefix: Neutrino2ContainerPrefix, fileSize: UInt64
     ) throws(Neutrino2ContainerError) -> [Neutrino2TensorDescriptor] {
+        if prefix.headerEndOffset - prefix.headerLength == NeutrinoFV51Constants.prefixBytes {
+            return try nativeDirectory(jsonData, kind: prefix.kind, fileSize: fileSize)
+        }
         let fields = try parseUniqueFields(try parseStrictJSONObject(jsonData), skippingChildCheckFor: "tensors")
         guard let tensorsNode = fields["tensors"] else { throw .malformedHeader("missing required 'tensors' directory") }
-        return try parseTensorsNode(tensorsNode, headerEndOffset: headerEndOffset, fileSize: fileSize)
+        return try parseTensorsNode(tensorsNode, headerEndOffset: prefix.headerEndOffset, fileSize: fileSize)
     }
 
     private static func parseTensorsNode(

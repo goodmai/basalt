@@ -128,9 +128,20 @@ struct Inkling2Configuration: Decodable, Sendable, Equatable {
                 throw Invalid(description: "loop core \(loop.coreStart)..<\(loop.coreEnd) × \(loop.numPasses) passes in \(layers) layers")
             }
         }
-        if let draftTaps, draftTaps.isEmpty || zip(draftTaps, draftTaps.dropFirst()).contains(where: { $0 >= $1 }) || !draftTaps.allSatisfy({ (0 ... visitOrder.count).contains($0) }) {
-            throw Invalid(description: "mtp_config.target_layer_ids \(draftTaps) outside 0...\(visitOrder.count) or not strictly increasing")
+        let count = try checkedVisitCount()
+        if let draftTaps, draftTaps.isEmpty || zip(draftTaps, draftTaps.dropFirst()).contains(where: { $0 >= $1 })
+            || !draftTaps.allSatisfy({ (0 ... count).contains($0) }) {
+            throw Invalid(description: "mtp_config.target_layer_ids \(draftTaps) outside 0...\(count) or not strictly increasing")
         }
         return self
+    }
+
+    private func checkedVisitCount() throws(Invalid) -> Int {
+        var count = Int128(layers)
+        if let loop {
+            count += Int128(loop.numPasses - 1) * Int128(loop.coreEnd - loop.coreStart)
+        }
+        guard count <= Int32.max else { throw Invalid(description: "Inkling-2 visit count exceeds Int32") }
+        return Int(count)
     }
 }

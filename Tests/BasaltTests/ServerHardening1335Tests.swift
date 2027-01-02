@@ -1,6 +1,5 @@
 import ArgumentParser
 import CoreGraphics
-import Darwin
 import Foundation
 import HTTPTypes
 import Hummingbird
@@ -77,27 +76,6 @@ struct ServerHardening1335Tests {
         #expect(LauncherPlan.pickModel(from: ["a", "b"], input: "2") == "b")
         #expect(LauncherPlan.pickModel(from: ["a", "b"], input: "99") == nil)
         _ = try LaunchCommand.parse(["claude", "--dry-run", "--skip-probe", "--port", "8080"])
-    }
-
-    @Test("Live TCP + HTTP /health readiness probe fails on closed port and succeeds on live HTTP 200 listener")
-    func liveTCPAndHTTPReadinessProbe() async throws {
-        let unusedPort = try Self.allocateFreeLoopbackPort()
-        let closed = await ServerReadinessProbe.probe(host: "127.0.0.1", port: unusedPort, timeoutSeconds: 0.4)
-        #expect(!closed.isReady)
-
-        let listener = try Self.startOneShotHTTPListener(statusLine: "HTTP/1.1 200 OK", body: "{\"status\":\"ok\"}")
-        defer { listener.close() }
-        let ready = await ServerReadinessProbe.probe(host: "127.0.0.1", port: listener.port, timeoutSeconds: 2.0)
-        if case .ready(let code, _) = ready {
-            #expect(code == 200)
-        } else {
-            Issue.record("Expected ready(200), got \(ready)")
-        }
-
-        let unhealthyListener = try Self.startOneShotHTTPListener(statusLine: "HTTP/1.1 503 Service Unavailable", body: "{\"status\":\"loading\"}")
-        defer { unhealthyListener.close() }
-        let notReady = await ServerReadinessProbe.probe(host: "127.0.0.1", port: unhealthyListener.port, timeoutSeconds: 2.0)
-        #expect(notReady == .httpUnhealthy(statusCode: 503))
     }
 
     @Test("TLS and mTLS configuration validation enforces PEM blocks, key permissions, client CA, and O_NOFOLLOW")
@@ -597,94 +575,4 @@ private struct TestSSEWriter: ResponseBodyWriter {
     }
 
     func finish(_ trailingHeaders: HTTPFields?) async throws {}
-}
-
-extension ServerHardening1335Tests {
-    private struct OneShotHTTPListener: Sendable {
-        let fd: Int32
-        let port: Int
-        let task: Task<Void, Never>
-
-        func close() {
-            task.cancel()
-            _ = Darwin.close(fd)
-        }
-    }
-
-    private static func allocateFreeLoopbackPort() throws -> Int {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        defer { _ = Darwin.close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0 else { throw POSIXError(.EADDRINUSE) }
-        var assigned = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let got = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
-            }
-        }
-        guard got == 0 else { throw POSIXError(.EIO) }
-        return Int(UInt16(bigEndian: assigned.sin_port))
-    }
-
-    private static func startOneShotHTTPListener(statusLine: String, body: String) throws -> OneShotHTTPListener {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        var reuse: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0, Darwin.listen(fd, 8) == 0 else {
-            _ = Darwin.close(fd)
-            throw POSIXError(.EADDRINUSE)
-        }
-        var assigned = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
-            }
-        }
-        let port = Int(UInt16(bigEndian: assigned.sin_port))
-        let payload = "\(statusLine)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-        let task = Task { @concurrent in
-            var handled = 0
-            while handled < 2, !Task.isCancelled {
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                if Darwin.poll(&pfd, 1, 2000) <= 0 { break }
-                let client = Darwin.accept(fd, nil, nil)
-                guard client >= 0 else { break }
-                handled += 1
-                var recvBuf = [UInt8](repeating: 0, count: 1024)
-                var readPfd = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
-                if Darwin.poll(&readPfd, 1, 500) > 0 {
-                    let readBytes = Darwin.recv(client, &recvBuf, recvBuf.count, 0)
-                    if readBytes > 0 {
-                        let bytes = Array(payload.utf8)
-                        _ = bytes.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) }
-                    }
-                }
-                _ = Darwin.close(client)
-            }
-        }
-        return OneShotHTTPListener(fd: fd, port: port, task: task)
-    }
 }

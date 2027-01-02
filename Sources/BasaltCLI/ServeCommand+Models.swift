@@ -4,6 +4,15 @@ import BasaltCore
 import BasaltInference
 
 extension ServeCommand {
+    mutating func prepareGGUF(_ path: String) throws -> GGUFServeCheckpoint? {
+        let staged = try GGUFServeCheckpoint.stageIfNeeded(path)
+        stagedGGUF = staged != nil
+        if experimental.dflash, experimental.dflashPack == nil, speculative.mtpModel == nil {
+            experimental.dflashPack = staged?.glimmerDraftDirectory?.path
+        }
+        return staged
+    }
+
     func load(_ orchestrator: some ModelOrchestrating, from path: String) async throws {
         let modelDirectory = URL(fileURLWithPath: path)
         try validateResidualAdapter(at: modelDirectory)

@@ -3,6 +3,7 @@ import Foundation
 
 package struct GGUFServeCheckpoint {
     private let root: URL
+    package private(set) var glimmerDraftDirectory: URL?
 
     package var directory: URL { root.appending(component: "checkpoint") }
 
@@ -28,7 +29,7 @@ package struct GGUFServeCheckpoint {
         }
         let root = fm.temporaryDirectory.appending(component: "basalt-gguf-\(UUID().uuidString)")
         try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let stage = Self(root: root)
+        var stage = Self(root: root)
         do {
             let template = try stage.copyTemplate(from: parent)
             try stage.importWeights(from: source, template: template)
@@ -65,10 +66,16 @@ package struct GGUFServeCheckpoint {
         return template
     }
 
-    private func importWeights(from source: URL, template: URL) throws {
+    private mutating func importWeights(from source: URL, template: URL) throws {
+        let file = try GGUFFile(url: source)
+        if file.metadata["general.architecture"] == .string("muse-glimmer") {
+            try GGUFMuseGlimmerServe.stage(file: file, template: template, output: directory)
+            let parent = source.deletingLastPathComponent()
+            if DFlash2GlimmerLoader.discoverGGUFSidecar(in: parent) != nil { glimmerDraftDirectory = parent }
+            return
+        }
         let config = template.appending(component: "config.json")
         let export = try GGUFHFNameMapper.resolveArchitecture(configURL: config)
-        let file = try GGUFFile(url: source)
         guard file.metadata["general.architecture"] == .string(export.ggufArch),
               let architecture = GGUFGenericArchitecture(rawValue: export.ggufArch),
               file.gyroTrellisTensors.isEmpty, file.ikLlamaTensors.isEmpty else {

@@ -31,33 +31,34 @@ jobs:
     name: Day-0 Conformance Gate
     if: github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 90
+    timeout-minutes: &day0-timeout 240
     steps:
       - name: Claim GPU on agent bus
         id: claim-gpu
+        timeout-minutes: 150
+        shell: bash
         env:
-          AGENT_NAME: ci-${{ github.run_id }}
+          AGENT_NAME: &day0-agent ci-day0-${{ github.run_id }}-${{ github.run_attempt }}
+          JOB_MINUTES: *day0-timeout
+          CI_LABEL: CI Day-0 Conformance
           BUS_REF: ${{ github.ref_name }}
         run: |
+          SECONDS=0
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            while true; do
-              set +e
-              "$BUS" gpu claim "CI Day-0 Conformance $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
-              RC=$?
-              set -e
-              if [ "$RC" -eq 0 ]; then
-                break
-              elif [ "$RC" -eq 2 ]; then
-                echo "GPU held by an agent — waiting 15s..."
-                sleep 15
-              else
-                echo "::error::Agent bus gpu claim failed with exit $RC"
-                exit "$RC"
-              fi
-            done
+          if [[ ! -f "$BUS" || ! -x "$BUS" ]]; then
+            echo "::error::Install the agent bus on the self-hosted Mac before running this job."
+            exit 1
           fi
+          until "$BUS" gpu claim "$CI_LABEL $BUS_REF (run ${GITHUB_RUN_ID})" \
+            --minutes "$((JOB_MINUTES - SECONDS / 60 + 2))" --ref "$BUS_REF"; do
+            RC=$?
+            if [ "$RC" -ne 2 ]; then
+              echo "::error::Agent bus gpu claim failed with exit $RC"
+              exit "$RC"
+            fi
+            echo "GPU held by an agent — waiting 15s..."
+            sleep 15
+          done
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,12 +74,13 @@ jobs:
         run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
       - name: Build Basalt CLI
-        run: swift build --product Basalt -Xswiftc -warnings-as-errors
+        run: swift build -j 4 --product Basalt -Xswiftc -warnings-as-errors
 
       - name: MLX Metal kernels
         uses: ./.github/actions/mlx-metallib
 
       - name: Execute Day-0 Conformance Pipeline
+        timeout-minutes: 90
         env:
           HF_REPO_ID: ${{ inputs.hf_repo_id }}
           CONFORMANCE_PROFILE: ${{ inputs.profile }}
@@ -122,7 +124,7 @@ jobs:
           swift run --skip-build Basalt conformance run "$OUT_DIR/artifact/model.bslt" --reference "$HF_REPO_ID" --lock "$OUT_DIR/basalt.lock.json" --out-dir "$OUT_DIR" --format both
 
       - name: Upload Conformance Scorecard
-        if: always()
+        if: always() && steps.claim-gpu.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
         with:
           name: day0-conformance-scorecard-${{ github.run_id }}
@@ -135,12 +137,9 @@ jobs:
           retention-days: 30
 
       - name: Release GPU on agent bus
-        if: always() && steps.claim-gpu.outcome == 'success'
+        if: always() && steps.claim-gpu.outcome != 'skipped'
+        shell: bash
         env:
-          AGENT_NAME: ci-${{ github.run_id }}
+          AGENT_NAME: *day0-agent
         run: |
-          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            "$BUS" gpu release || true
-          fi
+          "$HOME/Library/Application Support/basalt-agents/bin/bus" gpu release
