@@ -37,6 +37,7 @@ struct ExpertLayout: Sendable {
     var bias: ExpertTensor?
     var globalScales: [Float]?
     var quantization: (groupSize: Int, bits: Int, mode: QuantizationMode)?
+    var affineZeroPoint: Float? = nil
     var ggmlType: GGMLType? = nil
     var macaq: MACaQExpertLayout? = nil
 
@@ -189,20 +190,21 @@ final class LayerState {
         self.group = group
         self.parent = parent
         self.modules = modules
-        let parts = parent.split(separator: ".")
-        layer = parts.dropLast(2).last.flatMap { Int($0) } ?? group
+        layer = Self.layerNumber(of: parent) ?? group
         entry = modules.first {
             let path = layouts[$0].path
-            return path.hasSuffix(".up_proj") || path.hasSuffix(".gate_up_proj") || path.hasSuffix(".fc1")
+            return path.hasSuffix(".up_proj") || path.hasSuffix(".gate_up_proj") || path.hasSuffix(".fc1") || path.hasSuffix(".experts_gate_proj")
         } ?? modules[0]
         exit = modules.first {
             let path = layouts[$0].path
-            return path.hasSuffix(".down_proj") || path.hasSuffix(".fc2")
+            return path.hasSuffix(".down_proj") || path.hasSuffix(".fc2") || path.hasSuffix(".experts_down_proj")
         } ?? modules[modules.count - 1]
     }
 
     static func layerNumber(of parent: String) -> Int? {
-        parent.split(separator: ".").dropLast(2).last.flatMap { Int($0) }
+        let parts = parent.split(separator: ".")
+        if parts.last == "mlp", let index = parts.dropLast().last.flatMap({ Int($0) }) { return index }
+        return parts.dropLast(2).last.flatMap { Int($0) }
     }
 
     static func partition(_ layouts: [ExpertLayout]) -> (groups: [LayerState], groupOfModule: [Int]) {
@@ -544,7 +546,9 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
         var result =
             if let quantization, let scales = experts.scales {
                 MLX.gatherQuantizedMM(
-                    x, experts.weight, scales: scales, biases: experts.biases, rhsIndices: indices, transpose: true,
+                    x, experts.weight, scales: scales,
+                    biases: experts.biases ?? layout.affineZeroPoint.map { (scales.asType(.float32) * (-$0)).asType(scales.dtype) },
+                    rhsIndices: indices, transpose: true,
                     groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode, globalScale: experts.globalScale, sortedIndices: sorted)
             } else {
                 MLX.gatherMM(x, experts.weight.swappedAxes(-1, -2), rhsIndices: indices, sortedIndices: sorted)

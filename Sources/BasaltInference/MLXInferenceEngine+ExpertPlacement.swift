@@ -13,14 +13,14 @@ extension MLXInferenceEngine {
         let profile = loadExpertProfile(url, key: key)
         let started = ContinuousClock.now
         let warmed = await container.performEvaluating(nonSendable: ()) { context, _ in
-            guard let store = ExpertStreamingLoader.store(in: context.model) else { return Int?.none }
+            guard let store = ExpertStreamingLoader.store(in: context.model), store.warmStart else { return Int?.none }
             let fromProfile = store.enablePlacement(
                 decay: settings.decay, swapsPerStep: settings.swapsPerStep, profile: profile)
             return fromProfile > 0 ? fromProfile : store.prewarmSequential()
         }
         guard epoch == modelEpoch else { return }
         guard let warmed else {
-            logger.info("--expert-profile: \(directory.lastPathComponent) loads resident, so there is no expert cache to place")
+            logger.info("--expert-profile: \(directory.lastPathComponent) has no expert cache eligible for placement")
             return
         }
         if profile != nil {
@@ -78,7 +78,8 @@ extension MLXInferenceEngine {
     private func prewarmSequentialSlots(_ container: ModelContainer, epoch: ModelEpoch) async {
         let started = ContinuousClock.now
         let warmed = await container.performEvaluating(nonSendable: ()) { context, _ in
-            ExpertStreamingLoader.store(in: context.model)?.prewarmSequential() ?? 0
+            guard let store = ExpertStreamingLoader.store(in: context.model), store.warmStart else { return 0 }
+            return store.prewarmSequential()
         }
         guard epoch == modelEpoch, warmed > 0 else { return }
         logger.info(String(

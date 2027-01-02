@@ -272,6 +272,11 @@ extension MemoryEvaluator {
                 residentWeights: edge0.residentWeights, expertBytes: edge0.expertBytes, kv: kvBytes,
                 host: ExpertArenaHost(resources: resources), streaming: selectedStreaming)
             footprint.admitsStreaming = expertStreaming != nil || (!disableExpertStreaming && !ExpertStreaming.isDisabledByEnvironment())
+        } else if !disableExpertStreaming, let hy = ModelFitAnalyzer.hyV4FlashStreamingFootprint(
+            in: directory, streaming: expertStreaming, kv: kvBytes, host: ExpertArenaHost(resources: resources)
+        ) {
+            footprint.streaming = hy
+            footprint.admitsStreaming = true
         } else if let stacked = ModelFitAnalyzer.stackedExperts(in: directory) {
             footprint.streaming = ExpertStreamingFootprint(
                 residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: kvBytes,

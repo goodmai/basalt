@@ -43,6 +43,56 @@ struct W45HYV4FlashCompressedIndexerTests {
         )
     }
 
+    @Test(arguments: [10_000, 10_000_000])
+    func rotaryChannelsUseAdjacentPairs(theta: Int) {
+        let channels = (0..<64).map { Float($0 - 31) / 32 }
+        let input = MLXArray(channels, [1, 1, 1, 64])
+        let positions = HYV4FlashMRoPE.defaultPositions(batchSize: 1, seqLen: 1, offset: 17)
+        let actual = HYV4FlashMRoPE.apply(input, positions: positions, mropeSection: [12, 10, 10], theta: Float(theta))
+        var expected: [Float] = []
+        for i in stride(from: 0, to: 64, by: 2) {
+            let angle = 17 / pow(Double(theta), Double(i) / 64)
+            let c = Float(cos(angle)), s = Float(sin(angle))
+            expected.append(channels[i] * c - channels[i + 1] * s)
+            expected.append(channels[i] * s + channels[i + 1] * c)
+        }
+        #expect(abs(actual - MLXArray(expected)).max().item(Float.self) < 2e-6)
+    }
+
+    @Test func rotaryAxesUseIndependentAngles() {
+        let input = MLXArray([Float(1), 0, 1, 0, 1, 0], [1, 1, 1, 6])
+        let positions = MLXArray([Int32(1), 2, 3], [3, 1, 1])
+        let actual = HYV4FlashMRoPE.apply(input, positions: positions, mropeSection: [1, 1, 1], theta: 1000)
+        let angles: [Double] = [1, 0.2, 0.03]
+        let expected = angles.flatMap { [Float(cos($0)), Float(sin($0))] }
+        #expect(abs(actual - MLXArray(expected)).max().item(Float.self) < 1e-6)
+    }
+
+    @Test func sparseIndexerRotatesEachPairOnce() throws {
+        let config = HYV4FlashCompressedIndexerConfig {
+            $0.numHeads = 1
+            $0.headDim = 6
+            $0.ropeHeadDim = 4
+            $0.compressRatio = 1
+            $0.groupTopK = 2
+            $0.candidateTopK = 2
+            $0.keyPooling = "mean"
+        }
+        let indexer = HYV4FlashCompressedIndexer(hiddenSize: 6, config: config)
+        let identity = MLXArray((0..<36).map { $0 % 7 == 0 ? Float(1) : 0 }, [6, 6])
+        let q = MLXArray([Float(0), 0, 1, 0, 0, 0], [1, 1, 6])
+        try indexer.update(parameters: ModuleParameters.unflattened([
+            "query_projection.weight": identity, "token_key_projection.weight": identity,
+            "key_value_projection.weight": identity, "head_weight_projection.weight": q.reshaped(1, 6),
+        ]), verify: [.noUnusedKeys, .shapeMismatch])
+        let keys = MLXArray([Float(0), 0, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0], [1, 3, 6])
+        let out = indexer.selectCandidates(queriesHidden: q, keysHidden: keys, queryOffset: 2)
+        let scores = [-cos(2.0), sin(1.0)]
+        let best = scores[1] > scores[0] ? Int32(1) : Int32(0)
+        #expect(Set(out.candidateIndices.asArray(Int32.self)) == [2, best])
+        #expect(out.candidateMask.asArray(Float.self) == [-1e9, 0, 0])
+    }
+
     @Test("HYV4FlashMRoPE preserves shapes, dtypes, and L2 norms for 1D and 3D interleaved positions and matches identically when T == H == W")
     func mRoPE1DAnd3DShapeNormAndDiagonalIdentity() {
         let pos2D = HYV4FlashMRoPE.defaultPositions(batchSize: 2, seqLen: 6, offset: 4)

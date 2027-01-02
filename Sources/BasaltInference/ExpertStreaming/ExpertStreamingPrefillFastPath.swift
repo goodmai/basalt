@@ -144,6 +144,9 @@ extension ExpertStore {
         if mode == .prefill && input.module == state.entry && input.module == groups[0].entry {
             stats.prefillChunks += 1
         }
+        if layout.affineZeroPoint != nil {
+            return forwardOffsetAffine(input, routed: routed, ids: ids, project: project)
+        }
         if let split = canUseSplitDecodeOverlap(input: input, routed: routed, ids: ids),
            let splitOutput = executeSplitDecodeOverlap(input: input, routed: routed, ids: ids, split: split, project: project) {
             if state.inFlight != nil || input.module == state.exit { asyncEval(splitOutput) }

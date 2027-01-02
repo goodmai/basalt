@@ -38,8 +38,8 @@ extension HYV4FlashMixedLoader {
         return array.dtype == .bfloat16 || array.dtype == .float32
     }
 
-    static func checkBudget(_ weights: [String: MLXArray], budget: ByteCount) throws(BasaltError) {
-        var required = ModelFitAnalyzer.defaultNGramRowCacheBytes
+    static func decodedBytes(_ weights: [String: MLXArray]) -> ByteCount {
+        var required = ByteCount.zero
         for (key, value) in weights {
             let bytes = ByteCount(Int64(value.nbytes))
             required = CoResidentExpertBudget.saturatingAdd(required, bytes)
@@ -47,6 +47,11 @@ extension HYV4FlashMixedLoader {
                 required = CoResidentExpertBudget.saturatingAdd(required, bytes)
             }
         }
+        return required
+    }
+
+    static func checkBudget(_ weights: [String: MLXArray], budget: ByteCount) throws(BasaltError) {
+        let required = CoResidentExpertBudget.saturatingAdd(decodedBytes(weights), ModelFitAnalyzer.defaultNGramRowCacheBytes)
         guard required <= budget else {
             throw .inferenceError("Hy4.1 mixed weights and Engram cache require \(required.rawValue) bytes after decoding; available budget \(budget.rawValue) bytes")
         }

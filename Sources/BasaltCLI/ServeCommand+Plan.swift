@@ -110,6 +110,9 @@ extension ServeCommand {
             disabled: expertStreaming.disabled
         )
         if let resolvedStreaming {
+            if let hy = ModelFitAnalyzer.hyV4FlashStreamingFootprint(in: chatDirectory, streaming: expertStreaming.setting, kv: kvBytes, host: host) {
+                return hy.residentWeights + hy.expertCache
+            }
             if let stacked = ModelFitAnalyzer.stackedExperts(in: chatDirectory),
                let footprint = ExpertStreamingFootprint(
                    residentWeights: stacked.residentWeights,
