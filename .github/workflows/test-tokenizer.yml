@@ -29,33 +29,36 @@ jobs:
     name: Tokenizer & Chat Template Gate
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 30
+    timeout-minutes: &tokenizer-timeout 180
     env:
-      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 4
     steps:
       - name: Claim GPU on agent bus
         id: claim-gpu
+        timeout-minutes: 150
+        shell: bash
         env:
-          AGENT_NAME: ci-tokenizer-${{ github.run_id }}
+          AGENT_NAME: &tokenizer-agent ci-tokenizer-${{ github.run_id }}-${{ github.run_attempt }}
+          JOB_MINUTES: *tokenizer-timeout
+          CI_LABEL: CI tokenizer
           BUS_REF: ${{ github.ref_name }}
         run: |
+          SECONDS=0
           BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            while true; do
-              set +e
-              "$BUS" gpu claim "CI tokenizer $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 30 --ref "$BUS_REF"
-              RC=$?
-              set -e
-              if [ "$RC" -eq 0 ]; then
-                break
-              elif [ "$RC" -eq 2 ]; then
-                sleep 15
-              else
-                exit "$RC"
-              fi
-            done
+          if [[ ! -f "$BUS" || ! -x "$BUS" ]]; then
+            echo "::error::Install the agent bus on the self-hosted Mac before running this job."
+            exit 1
           fi
+          until "$BUS" gpu claim "$CI_LABEL $BUS_REF (run ${GITHUB_RUN_ID})" \
+            --minutes "$((JOB_MINUTES - SECONDS / 60 + 2))" --ref "$BUS_REF"; do
+            RC=$?
+            if [ "$RC" -ne 2 ]; then
+              echo "::error::Agent bus gpu claim failed with exit $RC"
+              exit "$RC"
+            fi
+            echo "GPU held by an agent — waiting 15s..."
+            sleep 15
+          done
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +70,7 @@ jobs:
         uses: ./.github/actions/xcode-toolchain
 
       - name: Build tests
-        run: swift build --build-tests -Xswiftc -warnings-as-errors
+        run: swift build -j 4 --build-tests -Xswiftc -warnings-as-errors
 
       - name: MLX Metal kernels
         uses: ./.github/actions/mlx-metallib
@@ -76,12 +79,9 @@ jobs:
         run: swift test --skip-build --parallel --filter 'TokenizerRegexCompatibilityTests|RWKVWorldTokenizerTests|MetaspaceBoundaryTokenizerTests|ControlTokenGuardTests|ControlTokenPolicyTests|UniversalControlTokens1311Tests|SwiftTransformersCompatibilityTests|TemplateGoldenTests'
 
       - name: Release GPU on agent bus
-        if: always() && steps.claim-gpu.outcome == 'success'
+        if: always() && steps.claim-gpu.outcome != 'skipped'
+        shell: bash
         env:
-          AGENT_NAME: ci-tokenizer-${{ github.run_id }}
+          AGENT_NAME: *tokenizer-agent
         run: |
-          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
-          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
-          if [ -x "$BUS" ]; then
-            "$BUS" gpu release || true
-          fi
+          "$HOME/Library/Application Support/basalt-agents/bin/bus" gpu release
