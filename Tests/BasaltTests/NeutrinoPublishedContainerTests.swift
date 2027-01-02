@@ -1,4 +1,4 @@
-import BasaltCore
+@testable import BasaltCore
 @testable import BasaltInference
 import Foundation
 import Testing
