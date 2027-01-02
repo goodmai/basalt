@@ -562,7 +562,7 @@ extension NGramRowStore {
         return DiskPLESetup(stores: stores, placeholders: placeholders)
     }
 
-    private static func collectPLEPlaceholders(
+    static func collectPLEPlaceholders(
         layerIdx: Int, dtype: DType, named: [String: Module], into placeholders: inout [String: MLXArray]
     ) {
         let stub = MLXArray.zeros([1], dtype: dtype)
