@@ -16,13 +16,20 @@ extension ExpertStore {
                 let batch = Array(ids[first..<min(first + cut, ids.count)])
                 var end = start
                 while end < routed.count, routed[end] <= batch[batch.count - 1] { end += 1 }
-                let ranks = mapRouted(module: module, Array(routed[start..<end]), ids: batch, slots: nil)
+                var ranks = mapRouted(module: module, Array(routed[start..<end]), ids: batch, slots: nil)
+                var x = input.x[start..<end]
+                let rows = end - start
+                let padding = sorted && x.ndim == 3 && x.dim(1) == 1 ? max(16, 4 * batch.count) - rows : 0
+                if padding > 0 {
+                    x = padded(x, widths: [IntOrPair((0, padding)), 0, 0])
+                    ranks.append(contentsOf: repeatElement(UInt32(batch.count - 1), count: padding))
+                }
                 let result = project(StreamedProjectCall(
-                    x: input.x[start..<end], experts: read(module: module, batch), slotIndices: MLXArray(ranks),
+                    x: x, experts: read(module: module, batch), slotIndices: MLXArray(ranks),
                     expertIndices: nil, sorted: sorted
                 ))
                 eval(result)
-                outputs.append(result)
+                outputs.append(padding > 0 ? result[..<rows] : result)
                 start = end
             }
             return concatenated(outputs, axis: 0)
